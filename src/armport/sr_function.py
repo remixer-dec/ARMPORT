@@ -2439,14 +2439,30 @@ def _carry_over_sampled(function, percent):
     return int.from_bytes(digest[:4], 'little') % 100 < percent
 
 
-def _cross_pc_store_pairs(text, counters):
+def _cross_pc_store_pairs(text, counters, records):
     from .sr_size_rewrites import cross_pc_store_pairs_may_change
     return cross_pc_store_pairs_may_change(text, counters)
 
 
+_THUMB_COVERAGE_TEXT = re.compile(
+    r'^\s*(?:brk #1|stlxr w16, x5, \[x12\])\s*$', re.MULTILINE)
+
+
+def _thumb_coverage(text, counters, records):
+    """Whether the Thumb IT, integer and exclusive forms can change an emission.
+
+    New decodes change the analyses of any Thumb function. An A32 function
+    changes only where SDIV or UDIV trapped (``brk #1``) or where STREXD
+    stored the wrong high word.
+    """
+    return (any(record['isa'] != 'A32' for record in records)
+            or _THUMB_COVERAGE_TEXT.search(text) is not None)
+
+
 # Translator changes a carry-over may name: each predicate tells, from a
 # function's earlier emission, whether the change can alter it.
-CARRY_OVER_CHANGES = {'cross-pc-store-pairs-first': _cross_pc_store_pairs}
+CARRY_OVER_CHANGES = {'cross-pc-store-pairs-first': _cross_pc_store_pairs,
+                      'thumb-it-integer-exclusives': _thumb_coverage}
 
 
 @legacy_optimizer_keywords
@@ -2749,7 +2765,7 @@ def emit_library(
                     item = previous_cache.restore(function, symbol)
                     if item is None:
                         carry_over_counts['missing'] += 1
-                    elif may_change(item['text'], item['counters']):
+                    elif may_change(item['text'], item['counters'], item['records']):
                         carry_over_counts['affected'] += 1
                         item = None
                     elif _carry_over_sampled(function, sample_percent):

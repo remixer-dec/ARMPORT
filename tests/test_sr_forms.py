@@ -72,11 +72,24 @@ class SrFormCensusTests(unittest.TestCase):
             if item["instance_key"]["encoding"] == "401c"
         ]
         self.assertEqual(len(adds), 2)
+        blocks = [item["form_key"] for item in instances
+                  if item["form_key"]["base_mnemonic"] == "it"]
+        self.assertEqual([key["condition_class"] for key in blocks], ["AL"])
         by_condition = {item["instance_key"]["it_cond"]: item for item in adds}
         self.assertTrue(by_condition[None]["form_key"]["s_bit"])
         self.assertEqual(by_condition[None]["form_key"]["condition_class"], "AL")
         self.assertFalse(by_condition["eq"]["form_key"]["s_bit"])
         self.assertEqual(by_condition["eq"]["form_key"]["condition_class"], "COND")
+
+    def test_it_blocks_of_every_length_share_one_family(self) -> None:
+        import capstone
+        from armport.sr_forms import _base_mnemonic
+        decoder = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
+        decoder.detail = True
+        for raw in ("08bf", "04bf", "0cbf", "02bf", "01bf", "19bf", "ccbf"):
+            instruction = next(decoder.disasm(bytes.fromhex(raw), 0x1000))
+            name = decoder.insn_name(instruction.id).lower()
+            self.assertEqual(_base_mnemonic(instruction, name), "it", instruction.mnemonic)
 
     def test_form_key_preserves_alias_patterns_and_pc_sp_roles(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -1252,6 +1252,20 @@ class ImageConstantExecution(unittest.TestCase):
         body.append(f'.Lg_{START+4*count:08x}:')
         return folds, relied_in, assemble_template(TemplateResult(lines=tuple(body)))
 
+    def test_thumb_adr_folds_from_the_word_aligned_pc(self):
+        from types import SimpleNamespace
+        from armport.sr_decode import decode
+        from armport.sr_image_constants import _evaluate
+        for isa, encoding, expected in (
+                ('T16', '01a0', 0x1008),        # adr r0, #4
+                ('T32', '0ff20400', 0x1008),    # adr.w r0, #+4
+                ('T32', 'aff20800', 0x0FFC),    # adr.w r0, #-8
+                ('T16', '7844', 0x1016)):       # add r0, pc is not aligned
+            instruction = decode(isa, bytes.fromhex(encoding), 0x1002)
+            fold = _evaluate(SimpleNamespace(isa=isa), instruction, {0: 0x10}, None)
+            with self.subTest(encoding=encoding):
+                self.assertEqual((fold.register, fold.value), (0, expected))
+
     def test_shortest_folded_encodings_preserve_guest_registers_and_flags(self):
         from armport.sr_image_constants import Fold, fold_lines
 

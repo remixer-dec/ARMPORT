@@ -29,9 +29,11 @@ from armport.sr_function import (
 from armport.sr_template_core import TemplateContext, TemplateInstance, TemplateResult, trap_immediate
 from armport.sr_templates_ctl import control_template
 from armport.sr_decode import decode
+from armport.sr_forms import _CONDITION_NAMES, _base_mnemonic, _decode_exact, _next_it_state
 from armport.sr_call_idioms import bind_source_indirect_calls, reject_source_call_entry_joins
 from armport.sr_jump_tables import bind_source_jump_tables, balanced_jump_dispatch
 from armport.errors import InputError
+import capstone
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UcError, UC_HOOK_CODE, UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn import arm_const, arm64_const
@@ -93,6 +95,17 @@ class ColdBranchRelaxationTests(unittest.TestCase):
 
 def _word(value: int) -> bytes:
     return value.to_bytes(4, "little")
+
+
+def _family(pc):
+    """The census name of an instruction: Capstone's spelling (ADDW, not ADD)."""
+    if pc.isa == 'A32':
+        return decode(pc.isa, pc.encoding, BASE+pc.rva).mnemonic
+    decoder = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
+    decoder.detail = True
+    instruction = _decode_exact(decoder, pc.encoding, BASE+pc.rva, source_mode='thumb',
+                                it_cond=pc.it_cond)
+    return _base_mnemonic(instruction, decoder.insn_name(instruction.id).lower())
 
 
 def _function(ordinal: int, start: int, words: list[int], **facts) -> _Function:
@@ -546,9 +559,9 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         census = {}
         for f in functions:
             for pc in f.pcs:
-                census[(pc.isa, pc.encoding.hex(), None)] = dict(
-                    instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=None),
-                    form_key=dict(base_mnemonic=decode(pc.isa, pc.encoding, BASE+pc.rva).mnemonic))
+                census[(pc.isa, pc.encoding.hex(), pc.it_cond)] = dict(
+                    instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=pc.it_cond),
+                    form_key=dict(base_mnemonic=_family(pc)))
         emitters = [_FunctionEmitter(resolver, f, census, product_registry(), get_sr_contract(),
                                     **emitter_options)
                     for f in functions]
@@ -633,7 +646,8 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             host=get_sr_contract()['register_map']['guest_core'][f'r{i}'].replace('w','X')
             target.reg_write(getattr(arm64_const,f'UC_ARM64_REG_{host}'),value)
         source_pcs=[];source.hook_add(UC_HOOK_CODE,lambda uc,pc,size,user:source_pcs.append(pc))
-        source.emu_start(image_base+entry,image_base+0x800,count=5000)
+        thumb=any(pc.rva==entry and pc.isa!='A32' for f in functions for pc in f.pcs)
+        source.emu_start(image_base+entry|int(thumb),image_base+0x800,count=5000)
         self.assertEqual(source.reg_read(arm_const.UC_ARM_REG_PC),image_base+0x800)
         target.emu_start(symbols[f'sr_f_{image_base+entry:08x}'],symbols['finish'],count=30000)
         self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_PC),symbols['finish'])
@@ -1238,6 +1252,65 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             inputs=[value]+[0]*12;inputs[3]=4;inputs[4]=0x8c00
             self.compare_arm(functions,0x1400,text,symbols,inputs,
                              memory=[(0x8c04,_word(BASE+0x2801))])
+
+    def test_thumb_it_blocks_match_arm(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, code = Path(temporary)/'it.s', Path(temporary)/'it.bin'
+            source.write_text('''.syntax unified
+                .arch armv7-a
+                .thumb
+                cmp r0, #10
+                ittee lt
+                addlt r1, #1            @ inside a block this sets no flags
+                ldrlt r2, [r3]          @ r3 is not mapped when r0 >= 10
+                movge r2, #5
+                addwge r4, r1, #3000
+                cmp r1, r2
+                itt ne
+                cmpne r0, #3            @ rewrites the flags the block tests
+                addne r5, r5, #1
+                itet hi
+                bfihi r6, r1, #4, #8
+                bfcls r6, #4, #8
+                ornhi r7, r6, r2
+                it eq
+                moveq r8, #0x55
+                tst r0, #1
+                it ne
+                bxne lr
+                adr r9, 1f
+                sub.w r9, r9, r5
+                1: bx lr
+            ''')
+            built = subprocess.run(['arm-linux-gnueabihf-as', '-o', f'{code}.o', str(source)],
+                                   capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            subprocess.run(['arm-linux-gnueabihf-objcopy', '-O', 'binary', f'{code}.o', str(code)],
+                           check=True)
+            raw = code.read_bytes()
+        pcs, offset, state = [], 0, 0
+        while offset < len(raw):
+            size = 4 if raw[offset + 1] >> 3 >= 0x1D else 2
+            encoding = raw[offset:offset + size]
+            pcs.append(_Pc(0x1000 + offset, 'T16' if size == 2 else 'T32', size, encoding,
+                           _CONDITION_NAMES[state >> 4] if state else None, 'owned_packet'))
+            state = _next_it_state(state, encoding, size, 'thumb')
+            offset += size
+        returns = {pc.rva for pc in pcs if pc.encoding == bytes.fromhex('7047')}
+        self.assertEqual(len(returns), 2)
+        function = _Function(0, 'lib:it', 'it', 0x1000, 'thumb', pcs,
+                             [(0x1000, 'thumb', 'primary_function_entry')], returns=returns)
+        resolver = _Resolver(self.library_for_calls(), [function], {}, {})
+        resolver.build()
+        text, symbols = self.assemble([function], resolver)
+        self.assertNotIn(bytes.fromhex('200020d4'), text)  # brk #1
+        for first in (0, 2, 3, 4, 9, 10, 11, 0x80000000, 0xffffffff):
+            for second in (0, 4, 5, 0x7fffffff):
+                with self.subTest(first=first, second=second):
+                    mapped = (first ^ 0x80000000) < 0x8000000a
+                    inputs = [first, second, 1, 0x8d00 if mapped else 0x40000000]
+                    self.compare_arm([function], 0x1000, text, symbols, inputs,
+                                     memory=[(0x8d00, _word(second + 1))])
 
     def test_indexed_calls_use_updated_lr_or_guest_sp_as_the_base(self):
         for base,offset,address in ((13,32,0x8f18),(14,(0x8d00-(BASE+0x140c))&0xffffffff,0x8d00)):

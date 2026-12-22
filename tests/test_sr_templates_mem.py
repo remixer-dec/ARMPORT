@@ -27,9 +27,10 @@ from armport.sr_templates_fp import emit_fp
 from armport.sr_memory_alignment import memory_alignment_guard, structure_memory_alignment
 
 
-def _instance(encoding: str, mnemonic: str, *, isa: str = "A32") -> TemplateInstance:
+def _instance(encoding: str, mnemonic: str, *, isa: str = "A32",
+              condition: str | None = None) -> TemplateInstance:
     return TemplateInstance(
-        isa, bytes.fromhex(encoding), None,
+        isa, bytes.fromhex(encoding), condition,
         {"isa": isa, "base_mnemonic": mnemonic}, "fixture.so",
     )
 
@@ -53,6 +54,7 @@ class SrMemoryTemplateTests(unittest.TestCase):
         *,
         page: bytes | None = None,
         address: int = 0x0002_0000,
+        exclusive_address: int | None = None,
         exclusive_value: int = 0,
         exclusive_width: int = 0,
         exclusive_valid: int = 0,
@@ -66,7 +68,7 @@ class SrMemoryTemplateTests(unittest.TestCase):
         state = SrExecutionState(
             core, 0xA, base.fpscr, base.q_flag, base.ge_bits, base.vectors,
             tpidruro=tpidruro,
-            exclusive_address=address,
+            exclusive_address=address if exclusive_address is None else exclusive_address,
             exclusive_value=exclusive_value,
             exclusive_width=exclusive_width,
             exclusive_valid=exclusive_valid,
@@ -363,6 +365,54 @@ class SrMemoryTemplateTests(unittest.TestCase):
         unmapped = self._execute(_instance("932f81e1", "strex"), tuple(core))
         self.assertEqual((unmapped.outcome, unmapped.signal_number), (3, 11))
         self.assertEqual(unmapped.fault_guest_address, 0x01000000)
+
+    def test_exclusive_forms_transfer_every_width_in_both_isas(self) -> None:
+        address = 0x0002_0000
+        contents = bytes(range(0x81, 0x91)) + bytes(4080)
+        # r0/r5 <- [r1]; r0 = status, stored values r2/r7, address [r1, #offset]
+        loads = (("ldrex", "T32", "51e8020f", 8, 4), ("ldrexb", "T32", "d1e84f0f", 0, 1),
+                 ("ldrexh", "T32", "d1e85f0f", 0, 2), ("ldrexd", "T32", "d1e87f05", 0, 8),
+                 ("ldrexd", "A32", "9f4fb1e1", 0, 8))
+        stores = (("strex", "T32", "41e80220", 8, 4), ("strexb", "T32", "c1e8402f", 0, 1),
+                  ("strexh", "T32", "c1e8502f", 0, 2), ("strexd", "T32", "c1e87027", 0, 8),
+                  ("strexd", "A32", "920fa1e1", 0, 8))
+        core = [0] * 15
+        core[1], core[2], core[3], core[7] = address, 0xA1B2C3D4, 0x55667788, 0x11223344
+        for name, isa, encoding, offset, width in loads:
+            with self.subTest(name=name, isa=isa):
+                loaded = self._execute(_instance(encoding, name, isa=isa), tuple(core),
+                                       page=contents)
+                expected = int.from_bytes(contents[offset:offset + width], "little")
+                low, high = (0, 5) if isa == "T32" else (4, 5)
+                self.assertEqual(loaded.core[low], expected & 0xFFFFFFFF)
+                if width == 8:
+                    self.assertEqual(loaded.core[high], expected >> 32)
+                self.assertEqual(loaded.nzcv, 0xA)
+        for name, isa, encoding, offset, width in stores:
+            value = core[2]
+            if width == 8:
+                value |= core[7 if isa == "T32" else 3] << 32
+            stored = (value & (1 << 8 * width) - 1).to_bytes(width, "little")
+            observed = int.from_bytes(contents[offset:offset + width], "little")
+            for state, status in (((observed, width, 1), 0), ((observed ^ 1, width, 1), 1),
+                                  ((observed, width, 0), 1)):
+                with self.subTest(name=name, isa=isa, state=state):
+                    result = self._execute(
+                        _instance(encoding, name, isa=isa), tuple(core), page=contents,
+                        exclusive_address=address + offset, exclusive_value=state[0],
+                        exclusive_width=state[1], exclusive_valid=state[2])
+                    self.assertEqual((result.core[0], result.nzcv), (status, 0xA))
+                    self.assertEqual(dict(result.memory_delta), {} if status else {
+                        address + offset + index: byte for index, byte in enumerate(stored)
+                        if contents[offset + index] != byte})
+
+    def test_conditional_thumb_exclusives_are_skipped(self) -> None:
+        core = [0x20000] * 15
+        for encoding, name in (("51e8020f", "ldrex"), ("41e80220", "strex")):
+            for condition, runs in (("ne", True), ("eq", False)):  # the entry NZCV has Z clear
+                instance = _instance(encoding, name, isa="T32", condition=condition)
+                result = self._execute(instance, tuple(core), page=bytes(4096))
+                self.assertEqual(result.core[0] != core[0], runs, (name, condition))
 
     def test_store_exclusive_retry_keeps_address_separate_from_status(self) -> None:
         cases = (

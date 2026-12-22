@@ -42,12 +42,12 @@ class SemanticsChecklist(unittest.TestCase):
                 states.append(replace(state, core=tuple(core), nzcv=nzcv, fpscr=0x10))
         return states
 
-    def compare(self, isa, encoding, *, pc=CODE_PAGE, states=None, literal=b''):
+    def compare(self, isa, encoding, *, pc=CODE_PAGE, states=None, literal=b'', family=None):
         import unicorn
         from unicorn import arm_const as arm
         instance = TemplateInstance(isa, encoding, None, {})
         instruction = decode_instance(instance, pc)
-        instance = replace(instance, form_key={'base_mnemonic': instruction.mnemonic})
+        instance = replace(instance, form_key={'base_mnemonic': family or instruction.mnemonic})
         result = self.registry.emit(instance, TemplateContext.create(1, guest_pc=pc))
         self.assertIsNone(result.trap_code, instruction.mnemonic)
         page = bytearray(4096)
@@ -114,15 +114,16 @@ class SemanticsChecklist(unittest.TestCase):
                     self.compare('T16' if len(encoding) == 2 else 'T32', encoding, pc=CODE_PAGE + offset,
                                  states=states, literal=literal)
 
-    def test_thumb_adr_fails_closed(self):
-        # ADR reads Align(PC, 4); the Thumb PC source is unaligned, so the
-        # templates leave ADR unsupported (a trap) rather than fold it.
-        for isa, encoding in (('T16', '04a0'), ('T32', '0ff20800')):   # adr r0, #16; addw r0, pc, #8
-            for mnemonic in ('adr', 'add', 'addw'):
-                result = self.registry.emit(TemplateInstance(isa, bytes.fromhex(encoding), None,
-                                                             {'base_mnemonic': mnemonic}),
-                                            TemplateContext.create(1, guest_pc=CODE_PAGE + 2))
-                self.assertEqual(result.trap_code, 'SR_UNSUPPORTED_INSTANCE', (isa, mnemonic))
+    def test_thumb_adr_reads_the_aligned_pc(self):
+        # ADR reads Align(PC, 4), unlike ADD (register), whose PC is unaligned.
+        states = [deterministic_selftest_state(index) for index in range(4)]
+        for isa, encoding, mnemonic in (('T16', '04a0', 'adr'),        # adr r0, #16
+                                        ('T32', '0ff20800', 'addw'),   # adr.w r0, #+8
+                                        ('T32', 'aff20800', 'subw')):  # adr.w r0, #-8
+            for offset in (0x10, 0x12):
+                with self.subTest(encoding=encoding, offset=offset):
+                    self.compare(isa, bytes.fromhex(encoding), pc=CODE_PAGE + offset,
+                                 states=states, family=mnemonic)
 
     def test_fpscr_qc_round_trips_through_vmsr_and_vmrs(self):
         states = []

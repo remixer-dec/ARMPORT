@@ -69,7 +69,7 @@ _COPROCESSOR_MNEMONICS: Final = (
 # Spin-wait hints keep their AArch64 meaning: guest LDREX/WFE ... DSB/SEV
 # lock loops wake on the same host events (and the kernel event stream).
 _HINT_MNEMONICS: Final = ("sev", "wfe", "yield")
-RESIDUAL_MNEMONICS: Final = ("fldmiax", "fstmiax", "movs", "nop", "udf", *_HINT_MNEMONICS,
+RESIDUAL_MNEMONICS: Final = ("fldmiax", "fstmiax", "it", "movs", "nop", "udf", *_HINT_MNEMONICS,
                              *(name for name in _COPROCESSOR_MNEMONICS if name != "mrc"))
 # The Android AArch32-on-ARMv8 execution profile has no Intel WMMX
 # coprocessors (CP0/CP1). VFP CP10/11 and system/debug CP14/15 are deliberately
@@ -430,6 +430,9 @@ def emit_residual(instance: TemplateInstance, context: TemplateContext) -> Templ
     try:
         if decoded.mnemonic in {"nop", *_HINT_MNEMONICS} and not decoded.operands:
             result = TemplateResult(lines=(decoded.mnemonic,))
+        elif decoded.mnemonic == "it":
+            # Each instruction in the block carries its own condition.
+            result = TemplateResult(lines=("nop",))
         elif decoded.mnemonic == "mov" and decoded.setflags:
             result = _residual_movs(decoded)
         elif decoded.mnemonic in {"fldmiax", "fstmiax"}:

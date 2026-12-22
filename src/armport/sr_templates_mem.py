@@ -586,7 +586,8 @@ def _emit_strex(decoded: Any, instance: TemplateInstance, context: TemplateConte
     for source_lines, _ in values:
         lines.extend(source_lines)
     if width == 8:
-        lines.extend((f"mov w5, {values[0][1]}", f"bfi x5, x6, #32, #32"))
+        lines.extend((f"mov w5, {values[0][1]}", f"mov w6, {values[1][1]}",
+                      "bfi x5, x6, #32, #32"))
         new_value = "x5"
     else:
         new_value = str(values[0][1])

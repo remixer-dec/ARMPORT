@@ -903,6 +903,15 @@ class LibraryLayout(unittest.TestCase):
                     self.emit(directory, functions, cache=cache, name='other', carry_over={
                         **change, 'binding': {**bindings[0], 'parameters': {}}})
 
+    def test_carry_over_reemits_thumb_and_strexd_functions(self):
+        from armport.sr_function import CARRY_OVER_CHANGES
+        may_change = CARRY_OVER_CHANGES['thumb-it-integer-exclusives']
+        arm, thumb = {'isa': 'A32'}, {'isa': 'T16'}
+        self.assertTrue(may_change('ret', {}, [arm, thumb]))
+        self.assertTrue(may_change('nop\n\tbrk #1\n\t.word 0x7\n', {}, [arm]))
+        self.assertTrue(may_change('  stlxr w16, x5, [x12]\n', {}, [arm]))
+        self.assertFalse(may_change('brk #10\nstlxr w16, w5, [x12]\n', {}, [arm]))
+
     def test_layout_is_declared_with_its_changed_pcs(self):
         with tempfile.TemporaryDirectory() as temporary:
             summary, output = self.emit(Path(temporary), self.FUNCTIONS)

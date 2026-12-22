@@ -1157,7 +1157,7 @@ def build_form_key(
     }
 
 
-_A32_BIT20_FLAG_MNEMONICS = frozenset({
+_FLAG_BIT_MNEMONICS = frozenset({
     "add", "adc", "sub", "sbc", "rsb", "rsc", "cmp", "cmn",
     "and", "eor", "orr", "bic", "mov", "mvn", "tst", "teq",
     "lsl", "lsr", "asr", "ror", "rrx",
@@ -1171,12 +1171,14 @@ def _form_updates_flags(
     decoded: Any,
     raw: bytes,
 ) -> bool:
-    """Derive A32 integer S from exact bytes where decoder metadata is lossy."""
+    """Derive integer S from exact bytes where decoder metadata is lossy."""
 
-    if isa == "A32" and base_mnemonic in _A32_BIT20_FLAG_MNEMONICS:
+    if isa == "A32" and base_mnemonic in _FLAG_BIT_MNEMONICS:
         if len(raw) != 4:
             raise InputError("A32 instruction must be exactly four bytes")
         return bool(int.from_bytes(raw, "little") & (1 << 20))
+    if isa == "T32" and base_mnemonic in _FLAG_BIT_MNEMONICS:
+        return bool(raw[0] & (1 << 4))
     return bool(getattr(decoded, "update_flags", False))
 
 
@@ -1191,10 +1193,13 @@ def _base_mnemonic(decoded: Any, decoder_name: str) -> str:
     """
 
     stem = str(decoded.mnemonic).lower().split(".", 1)[0]
+    if stem.startswith("it") and len(stem) <= 5 and set(stem[2:]) <= {"t", "e"}:
+        # IT blocks of every length are one family; the mask is an operand.
+        return "it"
     condition = int(getattr(decoded, "cc", getattr(arm_const, "ARM_CC_INVALID", 0)))
     invalid = int(getattr(arm_const, "ARM_CC_INVALID", 0))
     always = int(getattr(arm_const, "ARM_CC_AL", 15))
-    if condition not in {invalid, always} and stem != "it":
+    if condition not in {invalid, always}:
         for suffix in _CAPSTONE_CONDITION_SUFFIXES.get(condition, ()):
             if stem.endswith(suffix):
                 stem = stem[:-len(suffix)]

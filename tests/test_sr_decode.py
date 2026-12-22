@@ -216,12 +216,37 @@ class ControlTests(unittest.TestCase):
             (0xF9CE, 0x383F),  # vst1.32 {d19[0]}, [lr :32]
             (0xF3BF, 0x8F5B),  # dmb ish
             (0xF3BF, 0x8F2F),  # clrex
+            (0xF20F, 0x0004),  # addw r0, pc, #4
+            (0xF2AF, 0x090B),  # subw r9, pc, #11
+            (0xF2AD, 0x0D64),  # subw sp, sp, #100
+            (0xEA71, 0x00F2),  # orns r0, r1, r2, ror #3
+            (0xF361, 0x100B),  # bfi r0, r1, #4, #8
+            (0xF36F, 0x100B),  # bfc r0, #4, #8
+            (0xFA91, 0xF081),  # rev.w r0, r1
+            (0xFA91, 0xF091),  # rev16.w r0, r1
+            (0xFA91, 0xF0A1),  # rbit r0, r1
+            (0xFA91, 0xF0B1),  # revsh.w r0, r1
+            (0xFB11, 0x3012),  # smlabt r0, r1, r2, r3
+            (0xFB11, 0xF022),  # smultb r0, r1, r2
+            (0xFB51, 0xF002),  # smmul r0, r1, r2
+            (0xFB51, 0x3002),  # smmla r0, r1, r2, r3
+            (0xFB91, 0xF0F2),  # sdiv r0, r1, r2
+            (0xFBB1, 0xF9F2),  # udiv r9, r1, r2
+            (0xE851, 0x0FFF),  # ldrex r0, [r1, #1020]
+            (0xE842, 0x1001),  # strex r0, r1, [r2, #4]
+            (0xE8D1, 0x0F4F),  # ldrexb r0, [r1]
+            (0xE8D1, 0x0F5F),  # ldrexh r0, [r1]
+            (0xE8D2, 0x057F),  # ldrexd r0, r5, [r2]
+            (0xE8C2, 0x1F40),  # strexb r0, r1, [r2]
+            (0xE8C2, 0x1F50),  # strexh r0, r1, [r2]
+            (0xE8C4, 0x2770),  # strexd r0, r2, r7, [r4]
         )
         instances = [
             ("T32", first.to_bytes(2, "little") + second.to_bytes(2, "little"), None)
             for first, second in words
         ]
         instances.append(("T32", bytes.fromhex("21ef0208"), "eq"))  # vaddeq.i32
+        instances.append(("T16", bytes.fromhex("01a0"), None))  # adr r0
         failures = [row for row in compare_with_gnu(instances) if row.status != "match"]
         self.assertEqual([(row.gnu, row.sr, row.status) for row in failures], [])
 
@@ -234,6 +259,15 @@ class ControlTests(unittest.TestCase):
             (0xFBA6, 0x4407),  # long multiply destinations overlap
             (0xFB05, 0xF416),  # MLS cannot use PC as the addend
             (0xFA1F, 0xFD82),  # extend cannot write SP on ARMv7
+            (0xF361, 0x1002),  # bfi with its last bit below its first
+            (0xF361, 0x0D07),  # bfi cannot write SP
+            (0xFA91, 0xF082),  # rev.w needs the same source in both fields
+            (0xFB91, 0x30F2),  # sdiv with a register in the fixed field
+            (0xE842, 0x1101),  # strex r1, r1: the status overlaps the value
+            (0xE842, 0x1200),  # strex r2, r1, [r2]: the status overlaps the base
+            (0xE8D2, 0x007F),  # ldrexd needs two registers
+            (0xE8D1, 0x0F6F),  # unallocated exclusive width
+            (0xE85F, 0x0F00),  # ldrex has no literal form
         ):
             with self.subTest(first=first, second=second), self.assertRaises(UnsupportedEncoding):
                 t32(first, second)
@@ -331,6 +365,9 @@ class GnuCrossCheckTests(unittest.TestCase):
             ("T32", "5ff808f0", None, "ldr"), ("T32", "bde81080", None, "pop"),
             ("T32", "48f20103", None, "movw"), ("T32", "4ff4db71", None, "mov"),
             ("T32", "cde90189", None, "strd"), ("T32", "5fed037b", "ne", "vldr"),
+            ("T16", "01a0", None, "adr"), ("T32", "01f2e830", "eq", "addw"),
+            ("T32", "71eaf200", None, "orn"), ("T32", "91fbf2f0", None, "sdiv"),
+            ("T32", "d2e87f05", None, "ldrexd"), ("T32", "42e80110", None, "strex"),
         )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -344,7 +381,7 @@ class GnuCrossCheckTests(unittest.TestCase):
             summary = run_decode_gate([census], root / "gate")
         self.assertEqual(summary["decision"], "PASS")
         self.assertEqual(summary["status_counts"], {"agree": len(fixture)})
-        self.assertEqual(summary["template_routes"], {"control": 5, "family": 9})
+        self.assertEqual(summary["template_routes"], {"control": 5, "family": 15})
         self.assertEqual(summary["distinct_encodings"], len(fixture))
         self.assertEqual(sum(form["exact_pcs"] for form in summary["form_coverage"]), len(fixture))
 

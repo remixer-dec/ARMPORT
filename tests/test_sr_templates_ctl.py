@@ -161,6 +161,14 @@ class BindingTests(unittest.TestCase):
         wfi = registry.emit(_instance("A32", "03f020e3", "wfi"), context)
         self.assertIsNotNone(wfi.trap_code)
 
+    def test_it_blocks_of_every_length_emit_a_nop(self) -> None:
+        for raw in ("08bf", "04bf", "02bf", "01bf", "ccbf", "19bf", "e8bf"):
+            with self.subTest(raw=raw):
+                result = product_registry().emit(_instance("T16", raw, "it"),
+                                                 TemplateContext.create(1, guest_pc=0x10002000))
+                self.assertIsNone(result.trap_code)
+                self.assertEqual(result.lines, ("nop",))
+
     def test_other_coprocessors_and_mismatched_forms_fail_closed(self) -> None:
         registry = product_registry()
         for raw, family in (("10021fee", "mrc"), ("0202f0ec", "ldcl"),

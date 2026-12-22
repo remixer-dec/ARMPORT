@@ -150,7 +150,7 @@ def capstone_record(isa: str, encoding: bytes, address: int,
     word = int.from_bytes(encoding, "little")
     base = stem
     if setflags and stem.endswith("s") and stem[:-1] in _DP | {
-            "mov", "mvn", "mul", "mla", "lsl", "lsr", "asr", "ror", "rrx", "umull",
+            "mov", "mvn", "orn", "mul", "mla", "lsl", "lsr", "asr", "ror", "rrx", "umull",
             "smull", "umlal", "smlal", "neg"}:
         base = stem[:-1]
     if base == "neg":
@@ -166,6 +166,10 @@ def capstone_record(isa: str, encoding: bytes, address: int,
         base, cond, operands = "it", None, [Imm(first), Imm(mask)]
     else:
         operands = _convert_operands(ins, base, ops, isa)
+        if isa != "A32" and base in {"adr", "addw", "subw"}:
+            if base == "adr":
+                operands.insert(1, Reg(15))
+            base = "sub" if base == "subw" else "add"
     writeback = bool(ins.writeback)
     if base in {"push", "pop"}:
         writeback = True

@@ -72,7 +72,9 @@ _GUEST_REGISTER_ALIASES = {
 }
 
 _ARITHMETIC = frozenset({"add", "adc", "sub", "sbc", "rsb", "rsc", "cmp", "cmn"})
-_LOGICAL = frozenset({"and", "eor", "orr", "bic", "mov", "mvn", "tst", "teq"})
+# Capstone's Thumb names for ADR and the plain 12-bit immediate ADD and SUB.
+_PLAIN_IMMEDIATE = frozenset({"adr", "addw", "subw"})
+_LOGICAL = frozenset({"and", "eor", "orr", "orn", "bic", "mov", "mvn", "tst", "teq"})
 _SHIFT_ALIASES = frozenset({"lsl", "lsr", "asr", "ror", "rrx"})
 _MOV_HALF = frozenset({"movw", "movt"})
 _BITFIELD = frozenset({"ubfx", "sbfx", "bfi", "bfc"})
@@ -86,9 +88,10 @@ _MULTIPLY = frozenset({
     "smlabb", "smlabt", "smlatb", "smlatt",
     "smulbb", "smulbt", "smultb", "smultt", "smmul", "smmla",
 })
+_DIVIDE = frozenset({"sdiv", "udiv"})
 INTEGER_MNEMONICS = tuple(sorted(
-    _ARITHMETIC | _LOGICAL | _SHIFT_ALIASES | _MOV_HALF | _BITFIELD |
-    _REVERSE | _EXTEND | _MULTIPLY
+    _ARITHMETIC | _PLAIN_IMMEDIATE | _LOGICAL | _SHIFT_ALIASES | _MOV_HALF | _BITFIELD |
+    _REVERSE | _EXTEND | _MULTIPLY | _DIVIDE
 ))
 
 
@@ -159,6 +162,8 @@ def emit_integer(instance: TemplateInstance, context: TemplateContext) -> Templa
         if mapped is None:
             return emit_unsupported_trap(instance, context)
         return _mov_half(family, decoded.cond, mapped, immediate.value)
+    if family in _PLAIN_IMMEDIATE:
+        return _emit_plain_immediate(instance, context)
 
     decoded = _decode(instance, context)
     if decoded is None or decoded.mnemonic != family:
@@ -180,6 +185,8 @@ def emit_integer(instance: TemplateInstance, context: TemplateContext) -> Templa
             result = _emit_extend(decoded, instance, context)
         elif decoded.mnemonic in _MULTIPLY:
             result = _emit_multiply(decoded, instance, context)
+        elif decoded.mnemonic in _DIVIDE:
+            result = _emit_divide(decoded, instance, context)
         else:
             return emit_unsupported_trap(instance, context)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, CsError) as error:
@@ -228,8 +235,9 @@ def _updates_flags(decoded: _Decoded, instance: TemplateInstance) -> bool:
     Capstone 5 reports ``update_flags`` for some A32 carry-consuming
     instructions even when their encoded S bit is clear (notably ADC).  Every
     A32 family that calls this helper encodes S in bit 20, so the exact source
-    word is the authority.  Thumb flag behavior remains decoder-derived because
-    compact encodings and IT context jointly determine it.
+    word is the authority.  T32 has the same S bit and the same ADC and SBC
+    defect.  T16 flag behavior remains decoder-derived because compact encodings
+    and IT context jointly determine it.
     """
 
     if instance.isa == "A32":
@@ -237,6 +245,8 @@ def _updates_flags(decoded: _Decoded, instance: TemplateInstance) -> bool:
             raise ValueError("A32 integer instruction must be exactly four bytes")
         word = int.from_bytes(instance.encoding, "little")
         return bool(word & (1 << 20))
+    if instance.isa == "T32":
+        return bool(instance.encoding[0] & (1 << 4))
     return bool(decoded.instruction.update_flags)
 
 
@@ -367,7 +377,7 @@ def _emit_logical(
         return None
     operation = {
         "and": "and", "tst": "and", "eor": "eor", "teq": "eor",
-        "orr": "orr", "bic": "bic", "mov": "mov", "mvn": "mvn",
+        "orr": "orr", "orn": "orn", "bic": "bic", "mov": "mov", "mvn": "mvn",
     }[decoded.mnemonic]
     if unary:
         calculate = f"{operation} w4, {shifted.value}"
@@ -507,6 +517,56 @@ def _mov_half(mnemonic, condition, destination, immediate):
         reads=frozenset({destination} if mnemonic == "movt" else ()),
     )
     return wrap_condition_csel(result, condition, destination=destination, computed="w4")
+
+
+def _emit_plain_immediate(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
+    try:
+        decoded = context.decode(instance)
+    except UnsupportedEncoding:
+        return emit_unsupported_trap(instance, context)
+    if (instance.isa == "A32" or decoded.mnemonic not in {"add", "sub"} or decoded.setflags
+            or decoded.variant not in {"adr", "plain-imm"} or decoded.unpredictable is not None):
+        return emit_unsupported_trap(instance, context)
+    destination, source, immediate = decoded.operands
+    registers = context.contract["register_map"]["guest_core"]
+    mapped = registers.get(f"r{destination.n}")
+    if mapped is None or destination.n == 15:
+        return emit_unsupported_trap(instance, context)
+    if source.n == 15:
+        # ADR reads the PC rounded down to a word.
+        offset = immediate.value if decoded.mnemonic == "add" else -immediate.value
+        lines = _load_u32("w4", (((context.guest_pc + 4) & ~3) + offset) & 0xFFFF_FFFF)
+        reads = frozenset()
+    else:
+        value = str(registers[f"r{source.n}"])
+        lines = (f"{decoded.mnemonic} w4, {value}, #{immediate.value}",)
+        reads = frozenset({value})
+    return wrap_condition_csel(TemplateResult(lines=lines, reads=reads), decoded.cond,
+                               destination=mapped, computed="w4")
+
+
+def _emit_divide(
+    decoded: _Decoded,
+    instance: TemplateInstance,
+    context: TemplateContext,
+) -> TemplateResult | None:
+    # Division by zero gives 0 and INT_MIN / -1 gives INT_MIN on both sides.
+    instruction = decoded.instruction
+    operands = list(instruction.operands)
+    if len(operands) != 3:
+        return None
+    destination = _destination_register(instruction, operands[0], context)
+    sources = _materialize_sources(instruction, operands[1:], instance, context)
+    if destination is None or sources is None:
+        return None
+    source_lines, registers = sources
+    result = TemplateResult(
+        lines=(*source_lines, f"{decoded.mnemonic} w4, {registers[0]}, {registers[1]}"),
+        reads=frozenset(_read_names(instruction)),
+    )
+    return wrap_condition_csel(
+        result, decoded.condition, destination=destination, computed="w4"
+    )
 
 
 def _emit_bitfield(

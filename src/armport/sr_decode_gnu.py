@@ -281,7 +281,7 @@ def render_gnu(decoded: Decoded) -> str:
         return _render_neon_immediate(decoded, cond)
     if isa == "A32" and mnemonic in {"ldrd", "strd"} and len(operands) == 3:
         operands = [operands[0], operands[2]]
-    if mnemonic in {"ldrexd", "strexd"}:
+    if isa == "A32" and mnemonic in {"ldrexd", "strexd"}:
         operands = [value for index, value in enumerate(operands)
                     if not (mnemonic == "ldrexd" and index == 1)
                     and not (mnemonic == "strexd" and index == 2)]
@@ -289,7 +289,7 @@ def render_gnu(decoded: Decoded) -> str:
         return _render_t16(decoded, flag, cond, operands)
     if isa == "T32":
         if (mnemonic in {"b", "ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsb", "ldrsh",
-                         "mul", "sxth", "sxtb", "uxth", "uxtb"}
+                         "mul", "sxth", "sxtb", "uxth", "uxtb", "rev", "rev16", "revsh"}
                 or decoded.variant in {"modified-imm", "shifted-reg", "register-shift"}):
             dts = ".w"
         if decoded.variant == "plain-imm":
@@ -377,6 +377,8 @@ def _render_t16(decoded: Decoded, flag: str, cond: str, operands: list[object]) 
     if mnemonic == "add" and decoded.variant == "sp" and operands[1] == Reg(13) \
             and operands[0] != Reg(13):
         return f"add{cond} {text[0]}, sp, {text[2]}"
+    if mnemonic == "add" and decoded.variant == "adr":
+        return f"add{cond} {text[0]}, pc, {text[2]}"
     if mnemonic in {"add", "sub"} and decoded.variant == "sp" and operands[0] == Reg(13):
         return f"{mnemonic}{cond} sp, {text[2]}"
     if mnemonic in {"and", "eor", "adc", "sbc", "orr", "bic"} and len(text) == 3:

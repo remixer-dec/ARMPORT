@@ -1,3 +1,11 @@
+# Thumb IT, integer forms and exclusives — 2026-12-22
+
+- Packages 1–3 of `docs/SR_ISA_COVERAGE_PLAN.md`. `IT` blocks of every length are one family and emit a `nop`. New templates: Thumb `adr`/`addw`/`subw`, `orn`, `sdiv`/`udiv` (also A32). New T32 decodes: ADR.W, `bfi`/`bfc`, the reverses, `smla<xy>`/`smul<xy>`, `smmul`/`smmla`, the divides and all eight exclusives. On the 24 sample libraries coverage goes from 97.84% to 99.89%, and functions with a gap from 13,215 to 273.
+- `sr_image_constants` folds Thumb ADR from Align(PC, 4); it used the unaligned PC.
+- `strexd` stored scratch `x6` as its high word in both ISAs. T32 `adc`/`sbc` without S overwrote NZCV, because Capstone sets `update_flags` for them; `_updates_flags` now reads S from T32 encodings too.
+- Every distinct instruction of the DMTest `20261221-v4` emission (230,018) and the 2026-12-11 Warband emission (147k) has the same form key and template text as at 2c2f308. The `thumb-it-integer-exclusives` carry-over change re-emits only Thumb functions, A32 functions with an unsupported trap, and `strexd` users. Carry-over predicates now also take the map records.
+- Tests: the new forms match unicorn at both PC alignments, in and out of IT; exclusives of every width with monitor success, value mismatch and no reservation; a whole Thumb function with IT blocks; GNU and Capstone agreement. Not yet run on the ARM32 device.
+
 # Emission carry-over: re-emit only what a translator change can affect — 2026-12-21
 
 - `emit_library(carry_over=…)` restores functions an earlier translator published to the function emission cache and re-emits only those the named change can alter. The function cache key binds all 114 emitter modules, so a one-pass fix such as 56c2d95 used to re-emit all 53,320 UE3 functions (~1 h) and then emit them all again for the determinism gate (~80 min).

@@ -1184,6 +1184,8 @@ _THUMB_EXTEND = {
     0xFA20: ("sxtb16", "sxtab16"), 0xFA30: ("uxtb16", "uxtab16"),
     0xFA40: ("sxtb", "sxtab"), 0xFA50: ("uxtb", "uxtab"),
 }
+_THUMB_REVERSE = {0xF080: "rev", 0xF090: "rev16", 0xF0A0: "rbit", 0xF0B0: "revsh"}
+_THUMB_EXCLUSIVE_WIDTH = {4: "b", 5: "h", 7: "d"}
 _THUMB_LONG_MULTIPLY = {
     (0xFB80, 0): "smull", (0xFBA0, 0): "umull", (0xFBC0, 0): "smlal",
     (0xFBE0, 0): "umlal", (0xFBE0, 6): "umaal",
@@ -1232,7 +1234,8 @@ def decode_t32(first: int, second: int, address: int = 0,
         if plain is not None:
             source = _bits(first, 3, 0)
             dest = _bits(second, 11, 8)
-            if source == 15 or dest == 15 or (dest == 13 and source != 13):
+            # With the PC as source this is ADR, which reads Align(PC, 4).
+            if dest == 15 or (dest == 13 and source != 13):
                 raise UnsupportedEncoding("unsupported wide plain immediate registers")
             operands = (Reg(dest), Reg(source), Imm(_t32_immediate(first, second)))
             return _make(raw, address, plain, operands, isa="T32",
@@ -1256,11 +1259,28 @@ def decode_t32(first: int, second: int, address: int = 0,
                 raise UnsupportedEncoding("invalid wide bitfield extract")
             return _make(raw, address, extract, (Reg(dest), Reg(source), Imm(lsb), Imm(width)),
                          isa="T32", cond=it_cond)
+        if first & 0xFFF0 == 0xF360 and not _bit(second, 5):
+            source, dest = _bits(first, 3, 0), _bits(second, 11, 8)
+            lsb = (_bits(second, 14, 12) << 2) | _bits(second, 7, 6)
+            width = _bits(second, 4, 0) + 1 - lsb
+            if source == 13 or dest in (13, 15) or width < 1:
+                raise UnsupportedEncoding("invalid wide bitfield insert")
+            if source == 15:
+                return _make(raw, address, "bfc", (Reg(dest), Imm(lsb), Imm(width)),
+                             isa="T32", cond=it_cond)
+            return _make(raw, address, "bfi", (Reg(dest), Reg(source), Imm(lsb), Imm(width)),
+                         isa="T32", cond=it_cond)
     if first & 0xFFF0 == 0xFAB0 and second & 0xF0F0 == 0xF080:
         source, dest = _bits(first, 3, 0), _bits(second, 11, 8)
         if source != _bits(second, 3, 0) or source in (13, 15) or dest in (13, 15):
             raise UnsupportedEncoding("invalid wide count-leading-zeros registers")
         return _make(raw, address, "clz", (Reg(dest), Reg(source)), isa="T32", cond=it_cond)
+    reverse = _THUMB_REVERSE.get(second & 0xF0F0)
+    if first & 0xFFF0 == 0xFA90 and reverse is not None:
+        source, dest = _bits(first, 3, 0), _bits(second, 11, 8)
+        if source != _bits(second, 3, 0) or source in (13, 15) or dest in (13, 15):
+            raise UnsupportedEncoding("invalid wide reverse registers")
+        return _make(raw, address, reverse, (Reg(dest), Reg(source)), isa="T32", cond=it_cond)
     if first & 0xFF80 == 0xFA00 and second & 0xF0F0 == 0xF000:
         source, dest, amount = _bits(first, 3, 0), _bits(second, 11, 8), _bits(second, 3, 0)
         if any(register in (13, 15) for register in (source, dest, amount)):
@@ -1350,6 +1370,8 @@ def decode_t32(first: int, second: int, address: int = 0,
     transfer = _THUMB_SINGLE_TRANSFER.get(first & 0xFF70)
     if transfer is not None:
         return _t32_single_transfer(first, second, address, it_cond, transfer)
+    if first & 0xFFE0 == 0xE840 or first & 0xFFE0 == 0xE8C0:
+        return _t32_exclusive(first, second, address, it_cond)
     if first & 0xFE40 == 0xE840 and first & 0x0120:
         return _t32_double_transfer(first, second, address, it_cond)
     if _bits(first, 15, 9) == 0b1110100 and _bits(first, 8, 6) in (0b100, 0b010):
@@ -1390,6 +1412,17 @@ def _t32_multiply(first: int, second: int, address: int, it_cond: str | None) ->
     elif group == 0xFB00 and opcode in (0, 1) and upper != 15:
         name = "mla" if opcode == 0 else "mls"
         operands = (Reg(lower), Reg(left), Reg(right), Reg(upper))
+    elif (group == 0xFB10 and opcode < 4) or (group == 0xFB50 and opcode == 0):
+        halves = "m" if group == 0xFB50 else "bt"[opcode >> 1] + "bt"[opcode & 1]
+        accumulate = upper != 15
+        name = ("smmla" if accumulate else "smmul") if halves == "m" else (
+            ("smla" if accumulate else "smul") + halves)
+        operands = (Reg(lower), Reg(left), Reg(right))
+        if accumulate:
+            operands += (Reg(upper),)
+    elif group in (0xFB90, 0xFBB0) and opcode == 15 and upper == 15:
+        name = "sdiv" if group == 0xFB90 else "udiv"
+        operands = (Reg(lower), Reg(left), Reg(right))
     else:
         name = _THUMB_LONG_MULTIPLY.get((group, opcode))
         if name is None or upper in (lower, 15):
@@ -1456,6 +1489,31 @@ def _t32_double_transfer(first: int, second: int, address: int,
     memory = Mem(base, imm=4 * _bits(second, 7, 0), add=add, index=pre, wback=writeback)
     return _make((first << 16) | second, address, "ldrd" if load else "strd",
                  (Reg(left), Reg(right), memory), isa="T32", cond=it_cond, writeback=writeback)
+
+
+def _t32_exclusive(first: int, second: int, address: int, it_cond: str | None) -> Decoded:
+    load = bool(_bit(first, 4))
+    base, value = _bits(first, 3, 0), _bits(second, 15, 12)
+    if first & 0xFFE0 == 0xE840:
+        suffix, status = "", _bits(second, 11, 8)
+        memory = Mem(base, imm=4 * _bits(second, 7, 0))
+        reserved = not load or status == 15
+    else:
+        suffix, status = _THUMB_EXCLUSIVE_WIDTH.get(_bits(second, 7, 4)), _bits(second, 3, 0)
+        memory = Mem(base)
+        reserved = (not load or status == 15) and (suffix == "d" or _bits(second, 11, 8) == 15)
+    if suffix is None or not reserved:
+        raise UnsupportedEncoding("unallocated wide exclusive transfer")
+    values = (value, _bits(second, 11, 8)) if suffix == "d" else (value,)
+    if (base == 15 or any(register in (13, 15) for register in values)
+            or (load and suffix == "d" and value == values[1])
+            or (not load and (status in (13, 15) or status in (base, *values)))):
+        raise UnsupportedEncoding("invalid wide exclusive registers")
+    operands: tuple[Operand, ...] = (*map(Reg, values), memory)
+    if not load:
+        operands = (Reg(status), *operands)
+    return _make((first << 16) | second, address, ("ldrex" if load else "strex") + suffix,
+                 operands, isa="T32", cond=it_cond)
 
 
 def _t32_single_transfer(first: int, second: int, address: int,

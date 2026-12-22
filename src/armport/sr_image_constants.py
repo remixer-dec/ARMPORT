@@ -235,11 +235,13 @@ def _evaluate(pc, instruction, known, words):
     if instruction is None or instruction.conditional or instruction.control is not None:
         return None
     mnemonic, operands = instruction.mnemonic, instruction.operands
+    # Thumb ADR reads the PC rounded down to a word; ADD (register) does not.
+    aligned = pc.isa != 'A32' and instruction.variant in {'adr', 'plain-imm'}
 
     def value(operand):
         if isinstance(operand, Reg):
             if operand.n == _PC:
-                return _pc_value(pc, instruction), 0
+                return _pc_value(pc, instruction) & (~3 if aligned else ~0), 0
             return (known[operand.n], 1 << operand.n) if operand.n in known else (None, 0)
         if isinstance(operand, Imm):
             return operand.value & 0xFFFF_FFFF, 0

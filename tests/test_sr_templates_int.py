@@ -281,6 +281,71 @@ class SrIntegerTemplateTests(unittest.TestCase):
         lines = emit_integer(_instance("801200e1", "smlabb"), TemplateContext.create(9)).lines
         self.assertFalse(any(line.startswith(("mrs", "msr", "cmp", "cset")) for line in lines))
 
+    def test_thumb_integer_forms_match_arm_execution(self) -> None:
+        import unicorn
+        from unicorn import arm_const as arm
+        cases = (
+            ("adr", "T16", "03a0"), ("addw", "T32", "0ff20400"), ("subw", "T32", "aff20b00"),
+            ("addw", "T32", "01f6ff70"), ("subw", "T32", "a1f6ff70"),
+            ("addw", "T32", "0df2e830"), ("subw", "T32", "adf2640d"),
+            ("orn", "T32", "61ea0200"), ("orn", "T32", "71eaf200"), ("orn", "T32", "71ea3200"),
+            ("orn", "T32", "71f00040"), ("orn", "T32", "61f00100"),
+            ("adc", "T32", "41eb0600"), ("adc", "T32", "51eb0600"), ("adc", "T32", "4bf10000"),
+            ("sbc", "T32", "62eb0100"), ("sbc", "T32", "71f10004"),
+            ("add", "T32", "11eb0200"), ("add", "T32", "01eb0200"), ("orr", "T32", "51ea0200"),
+            ("lsl", "T32", "11fa02f0"), ("lsl", "T32", "01fa02f0"), ("mul", "T32", "01fb02f0"),
+            ("bfi", "T32", "61f30b10"), ("bfi", "T32", "61f31f00"), ("bfc", "T32", "6ff30b10"),
+            ("rev", "T32", "91fa81f0"), ("rev16", "T32", "91fa91f0"),
+            ("revsh", "T32", "91fab1f0"), ("rbit", "T32", "91faa1f0"),
+            ("smlabb", "T32", "11fb0230"), ("smlabt", "T32", "11fb1230"),
+            ("smlatb", "T32", "11fb2230"), ("smlatt", "T32", "11fb3230"),
+            ("smulbb", "T32", "11fb02f0"), ("smulbt", "T32", "11fb12f0"),
+            ("smultb", "T32", "11fb22f0"), ("smultt", "T32", "11fb32f0"),
+            ("smmul", "T32", "51fb02f0"), ("smmla", "T32", "51fb0230"),
+            ("sdiv", "T32", "91fbf2f0"), ("udiv", "T32", "b1fbf2f0"),
+            ("sdiv", "A32", "11f210e7"), ("udiv", "A32", "11f230e7"),
+        )
+        values = (0, 1, 0x7FFF, 0x8000, 0xFFFFFFFF, 0x7FFF8000, 0x80007FFF, 0x7FFFFFFF,
+                  0x80000000, 0x12345678, 0x40000000, 0xBFFF0001)
+        names = [getattr(arm, f"UC_ARM_REG_R{i}") for i in range(13)] + [
+            arm.UC_ARM_REG_SP, arm.UC_ARM_REG_LR]
+        for name, isa, encoding in cases:
+            thumb = isa != "A32"
+            source = unicorn.Uc(unicorn.UC_ARCH_ARM,
+                                unicorn.UC_MODE_THUMB if thumb else unicorn.UC_MODE_ARM)
+            source.mem_map(0x10000000, 4096)
+            # The PC-relative forms round down, so run at both halfword offsets.
+            for pc in (0x10000100, 0x10000102) if thumb else (0x10000100,):
+                for condition in (None, "eq", "ne") if thumb else (None,):
+                    instance = _instance(encoding, name, isa=isa, condition=condition)
+                    prefix = b"" if condition is None else (
+                        b"\x08\xbf" if condition == "eq" else b"\x18\xbf")
+                    code = prefix + instance.encoding
+                    start = pc - len(prefix)
+                    source.mem_write(start, code)
+                    source.ctl_remove_cache(0x10000000, 0x10001000)
+                    for index in range(16):
+                        core = [0x01010101 * i for i in range(15)]
+                        core[1] = values[index % 12]
+                        core[2] = values[(index * 5 + 4) % 12]
+                        core[3] = values[(index * 7 + 3) % 12]
+                        q = index & 1
+                        # CPSR first: its mode selects the SP and LR bank.
+                        source.reg_write(arm.UC_ARM_REG_CPSR,
+                                         0x10 | (0x20 if thumb else 0) | index << 28 | q << 27)
+                        for register, value in zip(names, core):
+                            source.reg_write(register, value)
+                        source.emu_start(start | thumb, pc + len(instance.encoding),
+                                         count=2 if prefix else 1)
+                        cpsr = source.reg_read(arm.UC_ARM_REG_CPSR)
+                        result = self._execute(instance, tuple(core), index, guest_pc=pc, q_flag=q)
+                        with self.subTest(name=name, encoding=encoding, pc=pc,
+                                          condition=condition, index=index):
+                            self.assertEqual(tuple(result.core[:15]),
+                                             tuple(source.reg_read(r) for r in names))
+                            self.assertEqual((result.nzcv, result.q_flag),
+                                             (cpsr >> 28, cpsr >> 27 & 1))
+
     def test_pc_destination_and_mismatched_family_fail_closed(self) -> None:
         pc_destination = emit_integer(
             _instance("00f081e0", "add"), TemplateContext.create(40)
