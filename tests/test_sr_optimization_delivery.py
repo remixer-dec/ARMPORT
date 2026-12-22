@@ -794,8 +794,9 @@ class AllocationDelivery(unittest.TestCase):
 
 class OutlineDelivery(unittest.TestCase):
     def emitted_fixture(self,source,root,**options):
-        from armport.sr_function import (EmitLibrary,_Function,_FunctionEmitter,_Pc,
-                                         _Resolver,_attach_host_ranges)
+        from armport.sr_assembly import _attach_host_ranges
+        from armport.sr_emitter import FunctionEmitter
+        from armport.sr_program import EmitLibrary, _Function, _Pc, _Resolver
         from armport.sr_contract import get_sr_contract
         pcs,results,decoded,_=source_sequence(source)
         function=_Function(0,'fixture','fixture',0x1000,'arm',
@@ -806,7 +807,7 @@ class OutlineDelivery(unittest.TestCase):
         census={(p.isa,p.encoding.hex(),None):dict(instance_key=dict(isa=p.isa,
             encoding=p.encoding.hex(),it_cond=None),form_key=dict(base_mnemonic=decoded[p.rva].mnemonic))
             for p in pcs}
-        emitted=_FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract(),
+        emitted=FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract(),
             engine_lowering_version='region-v2',fp_status_liveness=True,**options).emit()
         (root/'source.s').write_text(emitted.text)
         subprocess.run(['aarch64-linux-gnu-as','-o',str(root/(emitted.symbol+'.o')),str(root/'source.s')],
@@ -816,7 +817,7 @@ class OutlineDelivery(unittest.TestCase):
         return emitted
 
     def test_emitted_fold_shortens_without_changing_identity_or_live_literal(self):
-        from armport.sr_function import template_identity_hash
+        from armport.sr_emitter import template_identity_hash
         from armport.sr_image_constants import Fold, fold_lines
 
         value = 0x00ff00ff
@@ -986,8 +987,9 @@ class OutlineDelivery(unittest.TestCase):
 
     def check_production_maps(self, source, *, write_through=False, unobserved=False,
                               address_lifetimes=False, patch_safe_constants=False, loop_addresses=False):
-        from armport.sr_function import (EmitLibrary,_Function,_FunctionEmitter,_Pc,
-                                         _Resolver,_attach_host_ranges)
+        from armport.sr_assembly import _attach_host_ranges
+        from armport.sr_emitter import FunctionEmitter
+        from armport.sr_program import EmitLibrary, _Function, _Pc, _Resolver
         from armport.sr_contract import get_sr_contract
         from armport.sr_engine_observation import observation_records
         from tools.sr_mod_code_map import build_rows
@@ -1001,7 +1003,7 @@ class OutlineDelivery(unittest.TestCase):
         census={(p.isa,p.encoding.hex(),None):dict(instance_key=dict(isa=p.isa,
             encoding=p.encoding.hex(),it_cond=None),form_key=dict(base_mnemonic=decoded[p.rva].mnemonic))
             for p in pcs}
-        emitted=_FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract(),
+        emitted=FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract(),
             engine_lowering_version='region-v2',fp_status_liveness=True,
             fp_status_unobserved=unobserved,
             guest_facts={'patch_safe_image_constants': True} if patch_safe_constants else None).emit()

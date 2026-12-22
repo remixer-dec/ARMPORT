@@ -1,64 +1,104 @@
 """Hoist repeated immutable constants into unused regional GPR temporaries."""
 from collections import Counter
-import re
 
-from .sr_instruction_optimizer import instruction_code, instruction_facts, instruction_liveness, PURE_GPR_OPS
+from .sr_a64 import (Imm, PURE_GPR_OPS, Shift, has_immediate, instruction_facts, is_core, is_gpr,
+                     parse, register_bits, rename_registers, unused_registers)
+from .sr_instruction_optimizer import instruction_liveness
 
-_MOV = re.compile(r'(movz|movn|movk|mov) ([wx])([0-9]+), #(-?0x[0-9a-f]+|-?[0-9]+)(?:, lsl #(16|32|48))?$')
-_LOGICAL = re.compile(r'orr ([wx])([0-9]+), [wx]zr, #(0x[0-9a-f]+|[0-9]+)$')
 _CONSTANT_SCRATCH = frozenset({4,5,6,7,8,11,12,13,16})
 
 
-def hoist_region_constants(bodies):
-    occurrences, uses = {}, Counter()
+def _move_wide(inst):
+    """(register, immediate, shift) of a MOVZ/MOVN/MOVK/MOV immediate, or None."""
+    if inst.op not in {'movz', 'movn', 'movk', 'mov'} or len(inst.args) not in {2, 3}:
+        return None
+    register, immediate = inst.args[:2]
+    shift = 0
+    if len(inst.args) == 3:
+        if type(inst.args[2]) is not Shift or inst.args[2].op != 'lsl':
+            return None
+        shift = inst.args[2].amount or 0
+        if shift not in {16, 32, 48}:
+            return None
+    if not is_gpr(register) or type(immediate) is not Imm:
+        return None
+    return register, immediate.value, shift
+
+
+def _constant_at(insts, at):
+    """(register, value, end) of the constant materialized from ``at``, or None."""
+    first = insts[at]
+    if first.op == 'orr':
+        if (not has_immediate(first, 2) or not is_gpr(first.args[0])
+                or not is_core(first.args[1]) or not first.args[1].zero):
+            return None
+        register, raw, shift = first.args[0], first.args[2].value, 0
+        if raw < 0:
+            return None
+    elif first.op == 'movk' or (parts := _move_wide(first)) is None:
+        return None
+    else:
+        register, raw, shift = parts
+    width = register_bits(register)
+    immediate = first.op in {'mov', 'orr'}
+    if (shift >= width or (not immediate and not 0 <= raw <= 65535)
+            or (immediate and (shift or not -(1 << (width-1)) <= raw < (1 << width)))):
+        return None
+    value = raw << shift
+    if first.op == 'movn':
+        value = ~value
+    value &= (1 << width)-1
+    end = at+1
+    while first.op != 'orr' and end < len(insts):
+        other = _move_wide(insts[end]) if insts[end].op == 'movk' else None
+        if (other is None or other[0] != register or other[2] >= width
+                or not 0 <= other[1] <= 65535):
+            break
+        value = (value & ~(65535 << other[2])) | (other[1] << other[2])
+        end += 1
+    return register, value, end
+
+
+def _constant_sites(bodies, excluded=()):
+    """{(index, at): (end, (width, value), register name, consumer)} of regional constants.
+
+    ``consumer`` is the next instruction when it can read an immutable home
+    directly because the old temporary dies there. This also makes
+    single-word constants worth hoisting; replacing them with one MOV would
+    save nothing.
+    """
+    sites = {}
     for index, lines in bodies.items():
-        live,_ = instruction_liveness(lines)
+        live, _ = instruction_liveness(lines)
+        insts = [parse(line) for line in lines]
         at = 0
-        while at<len(lines):
-            first = _MOV.fullmatch(lines[at])
-            logical = _LOGICAL.fullmatch(lines[at])
-            if logical is not None:
-                first = ('mov','mov',logical[1],logical[2],logical[3],None)
-            if first is None or first[1]=='movk' or int(first[3]) not in _CONSTANT_SCRATCH:
-                at+=1; continue
-            width = 32 if first[2]=='w' else 64
-            shift = int(first[5] or 0)
-            raw = int(first[4],0)
-            if (shift>=width or (first[1]!='mov' and not 0<=raw<=65535)
-                    or (first[1]=='mov' and (shift or not -(1<<(width-1))<=raw<(1<<width)))):
-                at+=1; continue
-            value = raw<<shift
-            if first[1]=='movn': value=~value
-            value &= (1<<width)-1
-            end = at+1
-            while logical is None and end<len(lines):
-                other = _MOV.fullmatch(lines[end])
-                if (other is None or other[1]!='movk' or (other[2],other[3])!=(first[2],first[3])
-                        or int(other[5] or 0)>=width or not 0<=int(other[4],0)<=65535):
-                    break
-                shift = int(other[5] or 0)
-                value = (value & ~(65535<<shift)) | (int(other[4],0)<<shift)
-                end+=1
-            # Forward an immutable home into a known GPR consumer when the old
-            # temporary dies there. This also makes single-word constants worth
-            # hoisting; replacing them with one MOV would save nothing.
+        while at < len(lines):
+            found = _constant_at(insts, at)
+            if found is None or found[0].number not in _CONSTANT_SCRATCH or found[0].number in excluded:
+                at += 1
+                continue
+            register, value, end = found
             forward = None
-            if end<len(lines):
-                code=instruction_code(lines[end])
-                op,_,operands=code.partition(' ')
-                read,defined,_=instruction_facts(code)
-                register=int(first[3])
-                if (op in PURE_GPR_OPS and register in read and register not in defined
-                        and read|defined<=set(range(32)) and register not in live[end]
-                        and not re.search(rf'\b{"x" if first[2]=="w" else "w"}{register}\b',code)):
-                    forward=lines[end]
-            if end-at>1 or forward is not None:
-                key = width,value
-                occurrences[index,at] = end,key,first[2]+first[3],forward
-                uses[key]+=end-at-(forward is None)
-            at=end
-    free = [i for i in range(4,8) if not any(re.search(rf'\b[wx]{i}\b',s)
-            for body in bodies.values() for s in body)]
+            if end < len(lines):
+                consumer = insts[end]
+                read, defined, _ = instruction_facts(consumer.text)
+                other_width = f'{"x" if register.kind == "w" else "w"}{register.number}'
+                if (consumer.op in PURE_GPR_OPS and register.number in read
+                        and register.number not in defined
+                        and max(read | defined) < 32 and register.number not in live[end]
+                        and rename_registers(consumer.code, {other_width: ''}) == consumer.code):
+                    forward = lines[end]
+            if end-at > 1 or forward is not None:
+                sites[index, at] = end, (register_bits(register), value), register.text, forward
+            at = end
+    return sites
+
+
+def hoist_region_constants(bodies):
+    occurrences, uses = _constant_sites(bodies), Counter()
+    for (index, at), (end, key, _, forward) in occurrences.items():
+        uses[key] += end-at-(forward is None)
+    free = unused_registers(range(4, 8), *bodies.values())
     assignments, setup, saved = {}, [], 0
     for key in sorted(uses,key=lambda k:(-uses[k],k)):
         width,value = key
@@ -78,7 +118,7 @@ def hoist_region_constants(bodies):
             occurrence=occurrences.get((index,at))
             if occurrence and occurrence[1] in assignments:
                 end,key,destination,forward=occurrence
-                body.append(re.sub(rf'\b{destination}\b',assignments[key],forward)
+                body.append(rename_registers(forward, {destination: assignments[key]})
                     if forward is not None else f'mov {destination}, {assignments[key]}')
                 at=end+(forward is not None)
             else:
@@ -116,59 +156,12 @@ def materialize_constant(width, value, register):
 
 
 def reuse_region_constants(bodies, *, live_across_pcs=()):
-    occurrences, uses = {}, Counter()
-    for index, lines in bodies.items():
-        if index < 0:
-            continue
-        live,_ = instruction_liveness(lines)
-        at = 0
-        while at<len(lines):
-            first = _MOV.fullmatch(lines[at])
-            logical = _LOGICAL.fullmatch(lines[at])
-            if logical is not None:
-                first = ('mov','mov',logical[1],logical[2],logical[3],None)
-            if (first is None or first[1]=='movk' or int(first[3]) not in _CONSTANT_SCRATCH
-                    or int(first[3]) in live_across_pcs):
-                at+=1; continue
-            width = 32 if first[2]=='w' else 64
-            shift = int(first[5] or 0)
-            raw = int(first[4],0)
-            if (shift>=width or (first[1]!='mov' and not 0<=raw<=65535)
-                    or (first[1]=='mov' and (shift or not -(1<<(width-1))<=raw<(1<<width)))):
-                at+=1; continue
-            value = raw<<shift
-            if first[1]=='movn': value=~value
-            value &= (1<<width)-1
-            end = at+1
-            while logical is None and end<len(lines):
-                other = _MOV.fullmatch(lines[end])
-                if (other is None or other[1]!='movk' or (other[2],other[3])!=(first[2],first[3])
-                        or int(other[5] or 0)>=width or not 0<=int(other[4],0)<=65535):
-                    break
-                shift = int(other[5] or 0)
-                value = (value & ~(65535<<shift)) | (int(other[4],0)<<shift)
-                end+=1
-            # Forward an immutable home into a known GPR consumer when the old
-            # temporary dies there. This also makes single-word constants worth
-            # hoisting; replacing them with one MOV would save nothing.
-            forward = None
-            if end<len(lines):
-                code=instruction_code(lines[end])
-                op,_,operands=code.partition(' ')
-                read,defined,_=instruction_facts(code)
-                register=int(first[3])
-                if (op in PURE_GPR_OPS and register in read and register not in defined
-                        and read|defined<=set(range(32)) and register not in live[end]
-                        and not re.search(rf'\b{"x" if first[2]=="w" else "w"}{register}\b',code)):
-                    forward=lines[end]
-            if end-at>1 or forward is not None:
-                key = width,value
-                occurrences[index,at] = end,key,first[2]+first[3],forward
-                uses[key]+=min(end-at, len(materialize_constant(width, value,
-                    first[2]+first[3])))-(forward is None)
-            at=end
-    free = [i for i in range(4,8) if not any(re.search(rf'\b[wx]{i}\b',s)
-            for body in bodies.values() for s in body)]
+    occurrences = _constant_sites({index: lines for index, lines in bodies.items() if index >= 0},
+                                  live_across_pcs)
+    uses = Counter()
+    for (index, at), (end, key, destination, forward) in occurrences.items():
+        uses[key] += min(end-at, len(materialize_constant(*key, destination)))-(forward is None)
+    free = unused_registers(range(4, 8), *bodies.values())
     assignments, setup, saved = {}, [], 0
     for key in sorted(uses,key=lambda k:(-uses[k],k)):
         width,value = key
@@ -213,7 +206,7 @@ def reuse_region_constants(bodies, *, live_across_pcs=()):
                 end,key,destination,forward=occurrence
                 register, seed = assignments[key]
                 exact = key[1] == seed
-                body.append(re.sub(rf'\b{destination}\b',register,forward)
+                body.append(rename_registers(forward, {destination: register})
                     if forward is not None and exact else f'mov {destination}, {register}'
                     if exact else f'add {destination}, {register}, #{key[1]-seed}')
                 at=end+(forward is not None and exact)

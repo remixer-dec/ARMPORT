@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from armport.io import read_json, read_jsonl  # noqa: E402
 from armport.sr_callback_recovery import CallbackRecoveryIndex  # noqa: E402
 from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases  # noqa: E402
-from armport.sr_function import EmitLibrary, load_library_functions  # noqa: E402
+from armport.sr_program import EmitLibrary, load_library_functions  # noqa: E402
 
 RELATIVE, ABS32, GLOB_DAT, JUMP_SLOT = 23, 2, 21, 22
 

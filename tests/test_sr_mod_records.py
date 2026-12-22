@@ -5,7 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
-from armport.sr_mod_object import ModObjectError, plan_builtin, record_layouts
+from armport.sr_mod_ast import ModObjectError
+from armport.sr_mod_object import plan_builtin, record_layouts
 from armport.sr_mod_records import RecordIndex
 from tests.test_sr_mod_object import fixture
 

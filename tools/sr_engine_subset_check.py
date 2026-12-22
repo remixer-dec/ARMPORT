@@ -18,9 +18,18 @@ from armport.errors import InputError
 from armport.workflow_progress import WorkflowProgress
 from armport.io import read_json,write_json
 from armport.sr_contract import get_sr_contract
-from armport.sr_function import (EmitLibrary,load_library_functions,load_census_instances,
-    _Resolver,_FunctionEmitter,_attach_host_ranges,product_registry,entry_symbol,
-    continuation_symbol,attach_landing_pads)
+from armport.sr_assembly import _attach_host_ranges
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import (
+    EmitLibrary,
+    load_library_functions,
+    load_census_instances,
+    _Resolver,
+    entry_symbol,
+    continuation_symbol,
+    attach_landing_pads,
+)
 from armport.sr_fp_liveness import library_status_proof
 from armport.sr_verify_struct import _verify_structural_function,_InstructionMapContract
 
@@ -108,7 +117,7 @@ def main():
                 attach_landing_pads(library,functions)
                 resolver=_Resolver(library,functions,plt,shared);resolver.build()
                 census=load_census_instances(library.census)
-                for function in selected:_FunctionEmitter(resolver,function,census,registry,contract).discover()
+                for function in selected:FunctionEmitter(resolver,function,census,registry,contract).discover()
                 directory=args.output/library.name/'functions';directory.mkdir(parents=True)
                 records=[];emissions=[];entries={}
                 product_entries={entry_symbol(resolver.guest(rva)) for rva in resolver.entries}
@@ -120,8 +129,8 @@ def main():
                     kwargs=dict(range_optimizer_version='v2',engine_lowering_version='region-v2',
                                 fp_status_liveness=True,vfp_alignment='host',
                                 engine_intrinsic_contracts=intrinsic_contracts.get(library.name))
-                    first=_FunctionEmitter(resolver,function,census,registry,contract,**kwargs).emit()
-                    second=_FunctionEmitter(resolver,function,census,registry,contract,**kwargs).emit()
+                    first=FunctionEmitter(resolver,function,census,registry,contract,**kwargs).emit()
+                    second=FunctionEmitter(resolver,function,census,registry,contract,**kwargs).emit()
                     if first.text!=second.text or first.records!=second.records:
                         raise InputError('SR_SUBSET: source emission determinism failed')
                     source=directory/(first.symbol+'.s');source.write_text(first.text)

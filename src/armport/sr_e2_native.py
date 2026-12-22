@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .io import read_json, sha256_file, stable_digest, write_json
-from .sr_replay import (compare_traces, read_trace, scalar_replay_reason,
-                        trace_imports, write_trace)
+from .sr_replay import compare_traces, scalar_replay_reason
+from .sr_replay_trace import read_trace, trace_imports, write_trace
 from .sr_template_core import TemplateContext, TemplateInstance
 from .sr_templates_int import emit_integer
 from .sr_trace import PLAN_SCHEMA, TraceError, load_trace_plan

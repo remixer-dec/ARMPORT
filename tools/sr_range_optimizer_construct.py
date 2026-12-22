@@ -14,7 +14,8 @@ from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.errors import InputError
 from armport.io import read_json, read_jsonl, write_json
 from armport.progress_reporting import ProgressReporter
-from armport.sr_function import EmitLibrary, emit_library
+from armport.sr_function import emit_library
+from armport.sr_program import EmitLibrary
 from armport.sr_decode import decode
 from armport.sr_range_optimizer import _reads_pc
 

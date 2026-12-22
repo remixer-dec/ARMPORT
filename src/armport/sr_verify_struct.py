@@ -43,17 +43,19 @@ from .sr_engine_lowering import lowering_contract, valid_lowering_contract
 from .sr_fp_status_proof import audit_status_batches, normalize_status_bytes
 from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
 from .sr_guest_optimizations import FP_STATUS_CONTRACT, FP_UNOBSERVED_RULE
-from .sr_function import (
-    CATCH_POP_LINES,
-    LONG_BRANCH_GUEST_BYTES,
+from .sr_emitter import LONG_BRANCH_GUEST_BYTES
+from .sr_transfers import CATCH_POP_LINES
+from .sr_private_frames import (
+    local_subroutine_targets,
+    require_compatible_private_continuations,
+    uses_private_call_frame,
+)
+from .sr_program import (
     EmitLibrary,
     attach_landing_pads,
     continuation_symbol,
     entry_symbol,
     load_library_functions,
-    local_subroutine_targets,
-    require_compatible_private_continuations,
-    uses_private_call_frame,
     _Resolver,
 )
 from .sr_template_core import TemplateContext, TemplateInstance, trap_immediate

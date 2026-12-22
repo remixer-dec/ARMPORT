@@ -1,11 +1,9 @@
 """Shared scalar expression shapes and exact SIMD packing primitives."""
 from dataclasses import dataclass, field
 from functools import cache
-import re
+from .sr_a64 import Reg, lane_extract, lane_insert, parse
 from .sr_fp_status_asm import fp_status_lines
 
-_EXTRACT = re.compile(r'mov ([sd])(\d+), v(\d+)\.\1\[(\d+)\]$')
-_INSERT = re.compile(r'mov v(\d+)\.([sd])\[(\d+)\], v(\d+)\.\2\[0\]$')
 VECTOR_ARITHMETIC = frozenset({"fadd", "fsub", "fmul", "fdiv", "fabs", "fneg", "fsqrt"})
 _SCALAR_ARITY = {
     "fabs": 1, "fneg": 1, "fsqrt": 1,
@@ -72,6 +70,11 @@ class ScalarGraph:
         return self.kind, self.input_registers, self.operations, self.output_register
 
 
+def lane_home(lane):
+    """The (vector, kind, index) key regional allocators use for a guest lane."""
+    return lane.number, lane.kind, lane.index
+
+
 def _scalar_graph(result):
     """A complete ordered scalar expression, including nonfused accumulates."""
     if (result is None or not result.fp_status_commit or result.control_kind != 'fallthrough'
@@ -82,42 +85,37 @@ def _scalar_graph(result):
     if result.lines[-len(status):] != status:
         return None
     value = result.lines[:-len(status)]
+    insts = [parse(line) for line in value]
     extracts = []
-    while len(extracts) < len(value) and (match := _EXTRACT.fullmatch(value[len(extracts)])):
-        extracts.append(match)
-    if not extracts or len(value) <= len(extracts)+1:
+    while len(extracts) < len(insts) and (extract := lane_extract(insts[len(extracts)])):
+        extracts.append(extract)
+    if not extracts or len(insts) <= len(extracts)+1:
         return None
-    insert = _INSERT.fullmatch(value[-1])
+    insert = lane_insert(insts[-1])
     if insert is None:
         return None
-    kind = insert[2]
-    if (not 0 <= int(insert[1]) < 16 or not 0 <= int(insert[3]) < (4 if kind == 's' else 2)
-            or any(not 16 <= int(m[2]) < 24 or not 0 <= int(m[3]) < 16
-                   or not 0 <= int(m[4]) < (4 if m[1] == 's' else 2) for m in extracts)):
+    target, output = insert
+    kind = target.kind
+    if (target.number >= 16 or not target.valid
+            or any(not 16 <= scalar.number < 24 or lane.number >= 16 or not lane.valid or lane.kind != kind
+                   for scalar, lane in extracts)):
         return None
-    defined = {int(m[2]) for m in extracts}
+    defined = {scalar.number for scalar, _ in extracts}
     operations = []
-    for op in result.ops[len(extracts):-len(status)-1]:
-        arity = _SCALAR_ARITY.get(op.op)
-        if (op.kind != "instruction" or arity is None or len(op.operands) != arity + 1
-                or op.leading or op.trailing or op.comment or op.separator != " "):
+    for inst in insts[len(extracts):-1]:
+        arity = _SCALAR_ARITY.get(inst.op)
+        if (arity is None or len(inst.args) != arity + 1 or inst.text != inst.code
+                or any(type(arg) is not Reg or arg.kind != kind for arg in inst.args)):
             return None
-        registers = []
-        for index, token in enumerate(op.operands):
-            prefix = (" " if index else "") + kind
-            if not token.startswith(prefix) or not token[len(prefix):].isdecimal():
-                return None
-            registers.append(int(token[len(prefix):]))
-        destination, *sources = registers
+        destination, *sources = (arg.number for arg in inst.args)
         if not 16 <= destination < 24 or any(source not in defined for source in sources):
             return None
         defined.add(destination)
-        operations.append(ScalarOp(op.op, destination, tuple(sources)))
-    if int(insert[4]) not in defined or any(m[1] != kind for m in extracts):
+        operations.append(ScalarOp(inst.op, destination, tuple(sources)))
+    if output.number not in defined:
         return None
-    return ScalarGraph(kind, tuple((int(m[3]), m[1], int(m[4])) for m in extracts),
-        (int(insert[1]), kind, int(insert[3])), tuple(int(m[2]) for m in extracts),
-        tuple(operations), int(insert[4]))
+    return ScalarGraph(kind, tuple(lane_home(lane) for _, lane in extracts), lane_home(target),
+                       tuple(scalar.number for scalar, _ in extracts), tuple(operations), output.number)
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,7 @@ Only direct, single-assignment fields in the same lexical block are admitted.
 Aliases, conditional writes, reuse after mutation and escaped services reject.
 This is shared request-shape admission, not game ABI or patch qualification.
 """
-from .sr_mod_object import ModObjectError, canonical_type
+from .sr_mod_ast import ModObjectError, canonical_type
 
 
 def unwrap(value):

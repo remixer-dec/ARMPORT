@@ -28,8 +28,16 @@ from armport.sr_pc_map import encode_map,ISA,HEADER,BLOCK,MAGIC,FORMAT,BLOCK_SIZ
 from armport.sr_contract import get_sr_contract
 from armport.sr_fp_liveness import library_status_proof
 from armport.workflow_progress import WorkflowProgress
-from armport.sr_function import (EmitLibrary,load_library_functions,load_census_instances,
-    _Resolver,_FunctionEmitter,_attach_host_ranges,attach_landing_pads,product_registry)
+from armport.sr_assembly import _attach_host_ranges
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import (
+    EmitLibrary,
+    load_library_functions,
+    load_census_instances,
+    _Resolver,
+    attach_landing_pads,
+)
 if __package__:
     from .sr_leaf_diagnostic import bind_leaf
 else:
@@ -282,7 +290,7 @@ def main():
     census=load_census_instances(library.census)
     registry,contract=product_registry(),get_sr_contract()
     for owner in selected.values():
-        _FunctionEmitter(resolver,owner,census,registry,contract).discover()
+        FunctionEmitter(resolver,owner,census,registry,contract).discover()
     rows=[];timings={}
     with ExitStack() as stack:
         if args.artifacts is None:
@@ -293,7 +301,7 @@ def main():
         for index,(label,symbol) in enumerate(OWNERS):
             reporter.report(stage='Representative measurements',phase=label,progress=78+index,total=100)
             owner=selected[symbol]
-            emitter=_FunctionEmitter(resolver,owner,census,registry,contract,
+            emitter=FunctionEmitter(resolver,owner,census,registry,contract,
                 range_optimizer_version='v2',engine_lowering_version='region-v2',
                 fp_status_liveness=True,vfp_alignment='host')
             emitted=emitter.emit()

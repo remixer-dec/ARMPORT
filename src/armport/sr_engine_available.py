@@ -8,12 +8,12 @@ the original cold fragments remain authoritative for signals and mod entries.
 from collections import Counter, deque
 from dataclasses import replace
 from functools import partial
-import re
 
 from .sr_engine_addresses import (_address_location, _fold_accesses,
     _GUEST, _linear_definitions, _word_alignment_guard, expose_guest_addresses)
-from .sr_engine_ir import _EXTRACT, _INSERT, _overlap
-from .sr_instruction_optimizer import ALL_HOST_REGISTERS, instruction_code, instruction_facts
+from .sr_engine_ir import _overlap, lane_home
+from .sr_a64 import (ALL_HOST_REGISTERS, instruction_facts, lane_extract, lane_insert, parse,
+                     rename_registers, unused_registers, with_destination)
 from .sr_range_optimizer import count_instructions
 
 _available_facts = partial(instruction_facts, available=True)
@@ -126,9 +126,7 @@ def reuse_cfg_values(bodies, results, pcs, decoded, cfg, *, reserved=()):
             alignment_removed += 3
     # Each address has the same home on all edges. This reconciles producers
     # without adding shuffles at source-PC boundaries or changing NZCV.
-    free = [f'x{r}' for r in range(4, 8) if not any(
-        re.search(rf'\b[wx]{r}\b', line)
-        for lines in (*bodies.values(), reserved) for line in lines)]
+    free = [f'x{r}' for r in unused_registers(range(4, 8), *bodies.values(), reserved)]
     seed_register = free[0] if free else None
     candidates = []
     members = {}
@@ -147,7 +145,7 @@ def reuse_cfg_values(bodies, results, pcs, decoded, cfg, *, reserved=()):
             tail = lines[at+consumed:]
             producer = (() if ('address', base, offset) in available[i] else
                 (*lines[at:at+consumed-1],
-                 lines[at+consumed-1].replace('add x12,', f'add {register},', 1)))
+                 with_destination(lines[at+consumed-1], register)))
             folded = _fold_accesses(tail, register, 0)
             access = folded if folded is not None else (f'mov x12, {register}', *tail)
             replacements[i] = (*lines[:at], *producer, *access)
@@ -158,7 +156,7 @@ def reuse_cfg_values(bodies, results, pcs, decoded, cfg, *, reserved=()):
     address_removed = 0
     for saved, key, replacements in sorted(candidates, key=lambda item: (-item[0], item[1]))[:len(free)]:
         register = free.pop(0)
-        output.update({i: tuple(re.sub(rf'\b{seed_register}\b', register, line) for line in lines)
+        output.update({i: tuple(rename_registers(line, {seed_register: register}) for line in lines)
                        for i, lines in replacements.items()})
         address_removed += saved
     # Lane facts use the existing physical assignment. Different assignments
@@ -178,10 +176,9 @@ def _reuse_lanes(bodies, indices, successors, barriers):
     extracts = {}
     for i, lines in bodies.items():
         for at, line in enumerate(lines):
-            match = _EXTRACT.fullmatch(instruction_code(line))
-            if (match and 16 <= int(match[2]) < 32 and int(match[3]) < 16
-                    and int(match[4]) < (4 if match[1] == 's' else 2)):
-                extracts[i, at] = ((int(match[3]), match[1], int(match[4])), int(match[2]))
+            extract = lane_extract(parse(line))
+            if extract and extract[0].number >= 16 and extract[1].number < 16 and extract[1].valid:
+                extracts[i, at] = lane_home(extract[1]), extract[0].number
     uses = Counter(extracts.values())
     universe = set(sorted((fact for fact in uses if uses[fact] > 1),
                           key=lambda fact: (-uses[fact], fact))[:64])
@@ -190,15 +187,15 @@ def _reuse_lanes(bodies, indices, successors, barriers):
         facts, output, removed = set(before), [], 0
         for at, line in enumerate(bodies[i]):
             fact = extracts.get((i, at))
-            insert = _INSERT.fullmatch(instruction_code(line))
+            insert = lane_insert(parse(line))
             reads, writes, _ = _available_facts(line)
             if fact is not None and fact in facts:
                 removed += 1
                 continue
-            if reads == set(ALL_HOST_REGISTERS):
+            if reads == ALL_HOST_REGISTERS:
                 facts.clear()
             else:
-                guest_write = ((int(insert[1]), insert[2], int(insert[3])) if insert else None)
+                guest_write = lane_home(insert[0]) if insert else None
                 facts = {(home, register) for home, register in facts
                          if 32+register not in writes and
                          (not _overlap(home, guest_write) if guest_write else 32+home[0] not in writes)}
@@ -238,8 +235,8 @@ def shrink_guarded_values(pcs, lowering, source_bodies, results, decoded, entrie
         for i in sorted(indices):
             body, metadata = bodies[i], lowering.regions[i]
             cold = metadata['cold_symbol']+':'
-            labels = [at for at, line in enumerate(body) if re.fullmatch(
-                rf'\.Lsr_(?:promoted|address_fast)_{pcs[i].rva:08x}:', line)]
+            hot_labels = {f'.Lsr_{family}_{pcs[i].rva:08x}:' for family in ('promoted', 'address_fast')}
+            labels = [at for at, line in enumerate(body) if line in hot_labels]
             if len(labels) != 1 or body.count(cold) != 1:
                 break
             start, end = labels[0]+1, body.index(cold)

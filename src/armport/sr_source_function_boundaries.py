@@ -11,7 +11,7 @@ from elftools.elf.sections import SymbolTableSection
 
 from .errors import InputError
 from .io import read_json, sha256_file
-from .sr_verify_fn import SrFunctionIntercept
+from .sr_function_abi import SrFunctionIntercept
 
 SOURCE_FUNCTION_BOUNDARY_POLICY = 'source-elf-declared-untranslated-functions-v1'
 

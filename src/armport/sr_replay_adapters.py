@@ -13,7 +13,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .io import sha256_file
 from .sr_replay_payloads import load_payloads
-from .sr_trace import TraceError, _pointer_class
+from .sr_trace import TraceError, _parameter_words, _pointer_class, load_trace_plan
+from .sr_replay_trace import buffer_record, read_trace, trace_imports
 
 SCALAR_CLASSES = frozenset({"int32", "uint32", "int64_pair", "int64", "uint64", "f32_softfp", "f64_softfp"})
 
@@ -185,8 +186,6 @@ class ReplayAdapters:
                  memory: GuestMemory | None = None, handles: HandleTable | None = None,
                  allocate_handle: Callable[[str], int] | None = None,
                  effects: Mapping[str, ReplayEffect] | None = None) -> None:
-        from .sr_replay import read_trace, trace_imports
-        from .sr_trace import load_trace_plan
 
         plan = load_trace_plan(plan_path)
         self.trace_id = sha256_file(reference)
@@ -235,8 +234,6 @@ class ReplayAdapters:
             raise TraceError("SR_E2_ADAPTER_BINDING: adapter reference/plan differs")
 
     def reason(self, symbol: str, selected: set[str]) -> str | None:
-        from .sr_trace import _parameter_words
-
         c, meta = self.contracts[symbol], self.imports[symbol]
         if (c.parameters != tuple(p["class"] for p in meta["parameters"]) or c.return_class != meta["return_class"] or
                 tuple((p["word"], p["width"]) for p in meta["parameters"]) != _parameter_words(c.parameters)):
@@ -374,8 +371,6 @@ class ReplayAdapters:
                 raise TraceError("SR_E2_ADAPTER_HANDLE: actual handle identity differs")
 
     def replace(self, expected: Mapping[str, Any], actual: Mapping[str, Any], pointers: Any) -> dict[str, Any]:
-        from .sr_replay import buffer_record
-
         c = self.contracts[expected["name"]]
         writes = tuple((actual["arguments"][b["argument"]]["words"][0],
                         self.payloads[expected["thread"], expected["sequence"], b["argument"], "post"])

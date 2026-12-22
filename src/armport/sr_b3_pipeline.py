@@ -26,9 +26,11 @@ from pathlib import Path
 from .errors import InputError
 from .io import stable_digest, write_json, write_jsonl
 from .sr_http_transport import WORKER_TEMPFAIL, is_worker_loss
-from .sr_verify_fn import (SR_FUNCTION_MAX_BATCH_BYTES, SR_FUNCTION_MAX_OUTPUT_BYTES,
-                           SR_FUNCTION_HTTP_OUTPUT_BYTES, RemoteAdmissionLimit,
-                           parse_function_output, _OUTPUT_HEADER)
+from .sr_function_abi import _OUTPUT_HEADER
+from .sr_verify_fn import (
+    SR_FUNCTION_MAX_BATCH_BYTES, SR_FUNCTION_MAX_OUTPUT_BYTES, SR_FUNCTION_HTTP_OUTPUT_BYTES,
+    RemoteAdmissionLimit, parse_function_output,
+)
 
 
 def available_memory_bytes() -> int:

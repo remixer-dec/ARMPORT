@@ -22,7 +22,8 @@ from armport.sr_emission_options import EmissionOptions
 from armport.sr_http_transport import WORKER_TEMPFAIL
 from armport.sr_qualification_source import construction_config, require_current_baseline, require_translator_digest
 from armport.sr_static_stage_cache import StaticStageCache, emission_inputs, implementation_inputs
-from armport.sr_decode import UnsupportedEncoding, VReg
+from armport.sr_decode import UnsupportedEncoding
+from armport.sr_decode_types import VReg
 from armport.sr_template_core import TemplateInstance
 from armport.sr_templates_ctl import ControlUnsupported, decode_instance
 from armport.sr_verify_fn import load_function_candidates, pilot_promotion_report, select_stratified_pilot
@@ -91,7 +92,7 @@ def validate_reused_construction(config, constructed, construction_root=None, *,
     # before importing any linked or coverage preparation built from it.
     from armport.sr_vfp_alignment import VFP_ALIGNMENT_CONTRACT
     from armport.sr_engine_lowering import lowering_contract
-    from armport.sr_function import require_current_frame_policy
+    from armport.sr_private_frames import require_current_frame_policy
     for emission in config['emissions'] if emissions is None else emissions:
         for library in config['libraries']:
             summary_path = Path(construction_root) / emission / library['name'] / 'emit-summary.json'

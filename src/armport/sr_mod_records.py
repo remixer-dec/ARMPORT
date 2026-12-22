@@ -5,7 +5,7 @@ names. Their ordinary source uses may measure layouts; external probes only
 force complete types that are actually accessible from namespace scope.
 """
 import re
-from .sr_mod_object import ModObjectError
+from .sr_mod_ast import ModObjectError
 
 RECORD = 'CXXRecordDecl'
 FUNCTIONS = {'FunctionDecl', 'CXXMethodDecl', 'CXXConstructorDecl', 'CXXDestructorDecl', 'CXXConversionDecl'}

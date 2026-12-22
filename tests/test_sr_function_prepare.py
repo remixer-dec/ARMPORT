@@ -14,7 +14,8 @@ from armport.sr_b3 import SrSourceInterceptIndex, RETURN_SENTINEL
 from armport.sr_function_prepare import (
     NativeInterceptIndex, build_function_preparer, optional_function_preparer,
 )
-from armport.sr_verify_fn import SrFunctionIntercept as Row, SrFunctionBatch, SrFunctionPage, encode_function_batch
+from armport.sr_function_abi import SrFunctionIntercept as Row, SrFunctionPage
+from armport.sr_verify_fn import SrFunctionBatch, encode_function_batch
 
 
 class NativePreparationTests(unittest.TestCase):

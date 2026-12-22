@@ -14,7 +14,8 @@ from armport.errors import InputError
 from armport.io import write_json
 from armport.progress_reporting import ProgressReporter
 from armport.sr_target_fn import NativeFunctionTargetRunner, SrTargetIntercept, build_native_function_target
-from armport.sr_verify_fn import SrFunctionBatch, SrFunctionHttpClient, SrFunctionIntercept, SrFunctionPage, encode_function_batch
+from armport.sr_function_abi import SrFunctionIntercept, SrFunctionPage
+from armport.sr_verify_fn import SrFunctionBatch, SrFunctionHttpClient, encode_function_batch
 try:
     from .sr_function_worker_canary import FUNCTION_PAGE, TARGET, STACK, HEAP, SENTINEL, page
     from .sr_function_pilot_run import compare_batches, execute_remote_batches, first_comparison_difference

@@ -6,7 +6,7 @@ Native callbacks remain typed symbolic words; never truncate an LP64 address.
 from dataclasses import dataclass
 import re
 
-from .sr_mod_object import ModObjectError, canonical_type, nodes
+from .sr_mod_ast import ModObjectError, canonical_type, nodes
 from .sr_mod_provenance import direct_function
 from .sr_mod_templates import executable_nodes
 from .sr_mod_sdk_requests import PublicRequests

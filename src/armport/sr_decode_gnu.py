@@ -21,24 +21,10 @@ from pathlib import Path
 
 from .errors import ToolchainError
 from .sr_decode import (
-    Coproc,
-    Decoded,
-    ElementList,
-    Imm,
-    Mem,
-    Reg,
-    RegList,
-    Scalar,
-    Shifted,
-    SysReg,
-    Target,
-    UnsupportedEncoding,
-    VReg,
-    VRegList,
-    CONDITIONS,
-    decode,
-    thumb_it_prefix,
+    Coproc, Decoded, Imm, Mem, Reg, RegList, Shifted, SysReg, Target, UnsupportedEncoding,
+    CONDITIONS, decode, thumb_it_prefix,
 )
+from .sr_decode_types import ElementList, Scalar, VReg, VRegList
 from .sr_decode_simd import vfp_expand_imm32
 
 

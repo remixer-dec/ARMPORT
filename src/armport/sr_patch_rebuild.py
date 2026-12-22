@@ -15,11 +15,13 @@ from .sr_range_optimizer import legacy_optimizer_keywords
 from .errors import InputError
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .sr_contract import SR_CONTRACT_ID
-from .sr_function import EmitLibrary, emit_library, load_library_functions
+from .sr_function import emit_library
+from .sr_program import EmitLibrary, load_library_functions
 from .sr_ledger import (
-    emitted_bundle_identity, exact_key, load_a9_publication,
-    require_identity, validate_census_source, validate_emission_summary,
+    emitted_bundle_identity, exact_key, load_a9_publication, validate_census_source,
+    validate_emission_summary,
 )
+from .io import require_identity
 from .sr_patch import _Elf, _bytes, _uint
 from .sr_patch_data import DataOwnershipIndex, _Intervals
 from .sr_verify_struct import verify_structural_library

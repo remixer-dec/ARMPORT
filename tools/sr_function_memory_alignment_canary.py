@@ -16,7 +16,8 @@ from armport.sr_template_core import TemplateResult
 from armport.sr_templates_ctl import control_template, emit_residual
 from armport.sr_templates_fp import emit_fp
 from armport.sr_templates_mem import emit_memory
-from armport.sr_verify_fn import SrFunctionHttpClient, SrFunctionIntercept, SR_FUNCTION_INTERCEPT_SENTINEL
+from armport.sr_function_abi import SrFunctionIntercept, SR_FUNCTION_INTERCEPT_SENTINEL
+from armport.sr_verify_fn import SrFunctionHttpClient
 from tools.sr_function_worker_canary import FUNCTION_PAGE, HEAP, SENTINEL, batch
 from tools.sr_function_pilot_run import compare_batches, first_comparison_difference
 

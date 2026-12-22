@@ -37,7 +37,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 
 from .sr_decode import Imm, Reg, Shifted, SysReg, UnsupportedEncoding
-from .extract_decode import known_noreturn_call
+from .extract_instructions import known_noreturn_call
 from .sr_template_core import TemplateInstance
 from .sr_templates_ctl import ControlUnsupported, decode_instance
 

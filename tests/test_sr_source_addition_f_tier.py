@@ -24,7 +24,8 @@ class RecoveredSourceScope(unittest.TestCase):
 
     def test_literal_alignment_transform_requires_source_proof_and_exact_product(self):
         from armport.sr_template_core import TemplateInstance,TemplateContext
-        from armport.sr_function import product_registry,template_identity_hash
+        from armport.sr_emitter import template_identity_hash
+        from armport.sr_function import product_registry
         from armport.sr_range_optimizer import RangeOptimizerTemplateRegistry,optimize_template
         from armport.sr_templates_ctl import decode_instance
         from armport.sr_f_tier import _product_emission

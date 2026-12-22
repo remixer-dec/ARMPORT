@@ -13,7 +13,8 @@ from typing import Any
 
 from .io import read_json, stable_digest, write_json
 from .sr_boundary import load_boundary_ledger
-from .sr_replay import scalar_replay_reason, trace_imports
+from .sr_replay import scalar_replay_reason
+from .sr_replay_trace import trace_imports
 from .sr_thunkgen import _HLE_NATIVE_IDS, _safe_name, load_thunk_plan
 from .sr_trace import (TRACE_SAMPLE_LIMIT, TraceError, _parameter_words,
                        _trace_policy, load_trace_plan, replay_capture_buffer_rules, replay_capture_parameters)

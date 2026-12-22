@@ -14,7 +14,7 @@ import capstone
 from capstone import arm_const
 from elftools.elf.elffile import ELFFile
 
-from armport.extract_decode import _writes_pc_indirectly
+from armport.extract_instructions import _writes_pc_indirectly
 
 
 def main() -> None:

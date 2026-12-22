@@ -17,10 +17,8 @@ from armport.progress_reporting import ProgressReporter
 from armport.sr_function import product_registry
 from armport.sr_target_fn import NativeFunctionTargetRunner, build_native_function_target
 from armport.sr_template_core import TemplateContext, TemplateInstance
-from armport.sr_verify_fn import (
-    SR_FUNCTION_INTERCEPT_SENTINEL, SrFunctionHttpClient,
-    SrFunctionIntercept, compare_function_results,
-)
+from armport.sr_function_abi import SR_FUNCTION_INTERCEPT_SENTINEL, SrFunctionIntercept
+from armport.sr_verify_fn import SrFunctionHttpClient, compare_function_results
 from armport.io import write_json
 try:
     from .sr_function_worker_canary import FUNCTION_PAGE, SENTINEL, batch

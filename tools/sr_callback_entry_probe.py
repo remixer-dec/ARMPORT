@@ -13,7 +13,7 @@ from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 
 from armport.errors import InputError
 from armport.io import read_jsonl, write_json
-from armport.sr_function import EmitLibrary, load_library_functions
+from armport.sr_program import EmitLibrary, load_library_functions
 from armport.sr_product import load_product_profile, product_image_bases
 from armport.workflow_progress import WorkflowProgress
 

@@ -6,11 +6,15 @@ from pathlib import Path
 import time
 
 from armport.extract import (
-    _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
-    _collect_relocations, _collect_symbols, _decode_reachable, _executable_sections,
-    _linked_compact_unwind_words, _load_dependencies, _recover_ehabi_a32_stack_frame_states,
-    _apply_external_isa_state_evidence, _apply_runtime_layout_evidence, _attach_landing_pads,
+    _linked_compact_unwind_words, _recover_ehabi_a32_stack_frame_states,
+    _apply_external_isa_state_evidence, _apply_runtime_layout_evidence,
 )
+from armport.extract_decode import _decode_reachable
+from armport.extract_elf import (
+    _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
+    _collect_relocations, _collect_symbols, _executable_sections, _load_dependencies,
+)
+from armport.extract_function import _attach_landing_pads
 from armport.extract_models import _Symbol, _EntryPoint
 from armport.extract_elf import sized_interior_entry_index, _collect_exidx_seeds
 from armport.extract_runtime import validate_runtime_matches

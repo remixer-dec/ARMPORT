@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from armport.sr_decode import decode
-from armport.sr_verify_fn import _INPUT_HEADER, _INTERCEPT
+from armport.sr_function_abi import _INPUT_HEADER, _INTERCEPT
 from tools.sr_function_svc_canary import cases, case_batch, condition_passes
 
 

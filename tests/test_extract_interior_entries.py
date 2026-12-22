@@ -120,7 +120,7 @@ common: bx lr
                 check=True, capture_output=True)
             subprocess.run([linker, '-Ttext', '0x1000', '-e', 'parent', '-o', str(root/'source.elf'),
                 str(root/'source.o')], check=True, capture_output=True)
-            with patch('armport.extract_elf.sized_interior_entry_index', return_value={}):
+            with patch('armport.extract.sized_interior_entry_index', return_value={}):
                 baseline, rejected = scan_elf(root/'source.elf')
             self.assertEqual(len(rejected), 1)
             packets, rejected = scan_elf(root/'source.elf')

@@ -15,7 +15,8 @@ from armport.errors import InputError
 from armport.io import read_json, read_jsonl, sha256_file, stable_digest, write_gzip_jsonl, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.sr_f_tier import _EncodingCache, _ExactPcWork, _render_exact_pc_batch
-from armport.sr_function import product_registry, _decode_packet_rows
+from armport.sr_function import product_registry
+from armport.sr_program import _decode_packet_rows
 from armport.sr_range_optimizer import RangeOptimizerTemplateRegistry
 from armport.sr_template_core import TemplateContext
 if __package__:
@@ -55,7 +56,7 @@ def validate_emitted_template(row, qualified, instance, summary, version):
     from armport.sr_templates_ctl import decode_instance
     from armport.sr_vfp_alignment import relax_vfp_alignment, VFP_ALIGNMENT_CONTRACT
     from armport.sr_range_optimizer import optimize_template
-    from armport.sr_function import template_identity_hash
+    from armport.sr_emitter import template_identity_hash
     alignment=summary.get('vfp_alignment',{})
     if (row.get('vfp_alignment')!='host' or alignment.get('policy')!='host'
             or alignment.get('contract')!=VFP_ALIGNMENT_CONTRACT

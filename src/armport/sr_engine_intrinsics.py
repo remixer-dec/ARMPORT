@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 from elftools.elf.elffile import ELFFile
 
+from .sr_a64 import flags_restored, flags_saved, parse
 from .sr_engine_ir import patchable_region_guard, patchable_region_metadata
 from .errors import InputError
 from .io import read_json, read_jsonl
@@ -347,6 +348,16 @@ INTRINSIC_COUNT_KEYS = (
 )
 
 
+def _is_opaque(line):
+    """A trap, call or system-register access other than saving or restoring the flags."""
+    if line.startswith(('brk ', 'bl ')):
+        return True
+    if not line.startswith(('mrs ', 'msr ')):
+        return False
+    inst = parse(line)
+    return flags_saved(inst) is None and flags_restored(inst) is None
+
+
 def _clobber_rejection(pcs, results, decoded, start, entries, clobbers):
     pending = set(clobbers)
     previous = pcs[start].rva + pcs[start].size
@@ -362,10 +373,7 @@ def _clobber_rejection(pcs, results, decoded, start, entries, clobbers):
             return 'boundary'
         if result.memory_effects != frozenset({'none'}):
             return 'memory'
-        if pending & result.reads or any(
-                line.startswith(('mrs ', 'msr ', 'brk ', 'bl '))
-                and not re.fullmatch(r'(mrs x\d+, nzcv|msr nzcv, x\d+)', line)
-                for line in result.lines):
+        if pending & result.reads or any(map(_is_opaque, result.lines)):
             return 'read'
 
         # The semantic decoder independently accounts for reads through

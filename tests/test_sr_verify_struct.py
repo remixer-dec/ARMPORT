@@ -268,7 +268,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
         from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM, UC_MODE_THUMB
         from unicorn import arm_const, arm64_const
         from elftools.elf.elffile import ELFFile
-        from armport.sr_function import CATCH_POP_LINES
+        from armport.sr_transfers import CATCH_POP_LINES
         shapes = (("A32", "ffffffea"), ("A32", "ffffff0a"),
                   ("A32", "ffffff1a"), ("T16", "ffe7"), ("T16", "ffd0"))
         for base in (0x11001000,0x14004800):
@@ -370,8 +370,11 @@ class SrStructuralVerifierTests(unittest.TestCase):
     def _product_fixture(self, root, start, words, returns, **emitter_options):
         from armport.sr_contract import get_sr_contract
         from armport.sr_decode import decode
-        from armport.sr_function import (EmitLibrary, _Function, _Pc, _Resolver, _FunctionEmitter,
-                                        _attach_host_ranges, product_registry, local_subroutine_targets)
+        from armport.sr_assembly import _attach_host_ranges
+        from armport.sr_emitter import FunctionEmitter
+        from armport.sr_function import product_registry
+        from armport.sr_private_frames import local_subroutine_targets
+        from armport.sr_program import EmitLibrary, _Function, _Pc, _Resolver
         pcs = [_Pc(start+4*i, 'A32', 4, word.to_bytes(4,'little'), None, 'owned_packet')
                for i,word in enumerate(words)]
         owner = _Function(0, 'fixture:owner', 'owner', start, 'arm', pcs,
@@ -382,10 +385,10 @@ class SrStructuralVerifierTests(unittest.TestCase):
             'instance_key': {'isa':pc.isa,'encoding':pc.encoding.hex(),'it_cond':None},
             'form_key':{'base_mnemonic':decode(pc.isa,pc.encoding,0x10000000+pc.rva).mnemonic}}
                   for pc in pcs}
-        emitter = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
+        emitter = FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
                                    **emitter_options)
         emitter.discover()
-        emitted = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
+        emitted = FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
                                    **emitter_options).emit()
         for record in emitted.records:
             record.update(symbol=emitted.symbol,function=owner.function_id)
@@ -466,6 +469,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
         from armport.sr_verify_reentry import check_region
         from armport.sr_verify_struct import (_InstructionMapContract, _product_body_lines,
             _source_body_lookup, _verify_structural_function)
+        from armport import sr_instruction_optimizer
         from tests.test_sr_guest_optimizations import assemble_arm
 
         raw = assemble_arm(['vmov r1,s31', '1: vmov r2,s31', 'vstr s31,[r4]',
@@ -478,8 +482,13 @@ class SrStructuralVerifierTests(unittest.TestCase):
             # Direct lane moves make each local VMOV read one instruction, so
             # read-only promotion no longer wins on cost. This test covers the
             # re-entry contract, so the local baseline keeps the two-step read.
-            with mock.patch('armport.sr_instruction_optimizer._combine_lane_moves',
-                            return_value=None):
+            rules = sr_instruction_optimizer._RULES
+            select = rules.select
+            sr_instruction_optimizer._optimize_instruction.cache_clear()
+            self.addCleanup(sr_instruction_optimizer._optimize_instruction.cache_clear)
+            with mock.patch.object(rules, 'select', lambda first, second: tuple(
+                    rule for rule in select(first, second)
+                    if rule is not sr_instruction_optimizer._combine_lane_moves)):
                 owner, emitted, _, obj, entries, _ = self._product_fixture(
                     functions, 0x1000, words, {0x101c}, engine_lowering_version='region-v2',
                     range_optimizer_version='v2', guest_facts={'reentrant_regions': True})
@@ -826,8 +835,10 @@ class SrStructuralVerifierTests(unittest.TestCase):
 
     def test_shared_leaf_private_frame_requires_proof_and_exact_return_bytes(self):
         from armport.sr_contract import get_sr_contract
-        from armport.sr_function import (EmitLibrary, _Function, _Pc, _Resolver,
-            _FunctionEmitter, product_registry, local_subroutine_targets)
+        from armport.sr_emitter import FunctionEmitter
+        from armport.sr_function import product_registry
+        from armport.sr_private_frames import local_subroutine_targets
+        from armport.sr_program import EmitLibrary, _Function, _Pc, _Resolver
         root=_Function(0,'fixture:root','root',0x1000,'arm',[
             _Pc(0x1000,'A32',4,(0xeb000001).to_bytes(4,'little'),None,'owned_packet'),
             _Pc(0x1004,'A32',4,(0xe12fff1e).to_bytes(4,'little'),None,'owned_packet'),
@@ -844,7 +855,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
             instance_key=dict(isa=pc.isa,encoding=pc.encoding.hex(),it_cond=None),
             form_key=dict(base_mnemonic='bx' if pc.rva==0x2004 else 'mov'))
             for pc in leaf.pcs}
-        emitted=_FunctionEmitter(resolver,leaf,census,product_registry(),get_sr_contract()).emit()
+        emitted=FunctionEmitter(resolver,leaf,census,product_registry(),get_sr_contract()).emit()
         v=_Violations()
         _audit_transfer_rules(leaf,emitted.records,emitted.text,v,
                              require_product_bindings=True,private_frame=True)

@@ -3,16 +3,18 @@
 Byte signatures alone are candidates. Admission requires all immutable bytes,
 all relocation expressions, and referenced symbol correspondences to agree.
 """
+
 from __future__ import annotations
 
 import base64
-from collections import defaultdict, Counter
-from dataclasses import dataclass, field
 import io
 import json
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from .extract_elf import _collect_address_relocations, collect_plt_symbols
+from .extract_models import RuntimeLayoutRegion, RuntimeStateProof
 from .io import sha256_file
 
 
@@ -21,7 +23,11 @@ from .io import sha256_file
 # deliberately stronger than the four-byte minimum accepted for a leaf-state
 # proof: these correspondences are allowed to resolve other functions' symbols.
 _MIN_LINK_PLACEMENT_FIXED_BYTES = 16
+
+
 _MIN_RELOCATION_TARGET_FIXED_BYTES = 8
+
+
 _SUPPORTED_ARM_RUNTIME_RELOCATIONS = {2, 3, 25, 26, 27, 28, 29, 96}
 
 
@@ -53,54 +59,6 @@ def archive_members(raw: bytes):
             yield name.rstrip("/"), content
 
 
-@dataclass(frozen=True, slots=True)
-class RuntimeLayoutRegion:
-    """One compiler mapping-symbol span in an exact runtime function match."""
-
-    offset: int
-    size: int
-    kind: str
-
-
-@dataclass(frozen=True, slots=True)
-class RuntimeStateProof:
-    mode: str
-    section_index: int
-    section_offset: int
-    archive_sha256: str
-    member: str
-    reference_section: int
-    reference_offset: int
-    symbol: str
-    size: int
-    method: str = "runtime_object_link_replay_v1"
-    # Layout is decode metadata, not part of the established serialized state
-    # proof.  Keeping it out of equality and to_dict preserves existing packet
-    # and cache identities while allowing a validated object correspondence to
-    # classify otherwise unreachable bytes.
-    layout_regions: tuple[RuntimeLayoutRegion, ...] = field(
-        default=(), compare=False, hash=False, repr=False
-    )
-
-    @property
-    def sort_key(self):
-        return (self.archive_sha256, self.member, self.reference_section, self.reference_offset, self.symbol)
-
-    def to_dict(self):
-        return {
-            "mode": self.mode,
-            "section_index": self.section_index,
-            "section_offset": self.section_offset,
-            "archive_sha256": self.archive_sha256,
-            "member": self.member,
-            "reference_section": self.reference_section,
-            "reference_offset": self.reference_offset,
-            "symbol": self.symbol,
-            "size": self.size,
-            "method": self.method,
-        }
-
-
 def validate_runtime_matches(
     elf: Any,
     archive: Path,
@@ -111,8 +69,6 @@ def validate_runtime_matches(
     from elftools.elf.elffile import ELFFile
     from elftools.elf.sections import SymbolTableSection
     from elftools.elf.relocation import RelocationSection
-    from .extract import _collect_address_relocations
-    from .extract_elf import collect_plt_symbols
 
     archive_id = sha256_file(archive)
     objects = {name: ELFFile(io.BytesIO(raw)) for name, raw in archive_members(archive.read_bytes()) if raw.startswith(b"\x7fELF")}

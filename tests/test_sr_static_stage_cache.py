@@ -14,7 +14,7 @@ from armport.sr_work_cache import BoundedWorkCache
 class StaticStageCacheTests(unittest.TestCase):
     def test_emission_status_proof_reuses_only_the_bound_inputs(self):
         from armport.sr_fp_liveness import bind_library_status_cache, cached_library_status_proof
-        from armport.sr_function import EmitLibrary
+        from armport.sr_program import EmitLibrary
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

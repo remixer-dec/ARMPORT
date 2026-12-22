@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from armport.sr_function import EmitLibrary, _Function, _Pc, _Resolver
+from armport.sr_program import EmitLibrary, _Function, _Pc, _Resolver
 from tools.sr_runtime_helper_audit import helper_continuation_paths
 
 

@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 from armport.io import write_json
-from armport.sr_replay import ReplaySession, buffer_record, write_trace
+from armport.sr_replay import ReplaySession
+from armport.sr_replay_trace import buffer_record, write_trace
 from armport.sr_replay_adapters import EffectCall, GuestMemory, ReplayAdapters, ReplayContract
 from armport.sr_replay_effects import (memory_contract, memory_effect, write_effect, strncpy_contract,
                                        strncpy_effect, memchr_contract, memchr_effect, file_write_effect)

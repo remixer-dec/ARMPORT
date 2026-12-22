@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
-from armport.sr_mod_object import ModObjectError, companion_source, plan_builtin
+from armport.sr_mod_ast import ModObjectError
+from armport.sr_mod_object import companion_source, plan_builtin
 from armport.sr_mod_types import resolve_signatures, bind_native_contract
 from armport.sr_mod_widths import validate_width_forwarding, validate_width_call
 from armport.sr_marshal import _HANDLE_ENUM

@@ -181,7 +181,7 @@ class CallbackRecoveryTests(unittest.TestCase):
 
     def test_independent_mapping_conflict_is_not_overridden(self):
         from armport.extract_models import _Mapping
-        import armport.extract_elf as extraction
+        import armport.sr_callback_recovery as extraction
         original=extraction._collect_symbols
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'source.o';_,packets,_,veneer,_=self.fixture(path)
@@ -232,7 +232,7 @@ class CallbackRecoveryTests(unittest.TestCase):
 
     def test_census_delta_preserves_existing_cache_identities(self):
         from armport.io import write_jsonl
-        from armport.sr_function import load_census_instances
+        from armport.sr_program import load_census_instances
         with tempfile.TemporaryDirectory() as tmp:
             old=Path(tmp)/'old.jsonl';new=Path(tmp)/'new.jsonl'
             key=dict(isa='A32',encoding='010080e2',it_cond=None)

@@ -5,7 +5,7 @@ data resolution changes width. Native private storage retains its LP64 ABI.
 """
 import re
 
-from .sr_mod_object import ModObjectError, canonical_type, nodes, span
+from .sr_mod_ast import ModObjectError, canonical_type, nodes, span
 from .sr_marshal import _HANDLE_ENUM
 
 

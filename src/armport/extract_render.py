@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .extract_decode import _memory_width
+from .extract_instructions import _memory_width
 from .extract_models import _Entry, _Symbol
 
 def _instruction_details(

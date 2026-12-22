@@ -19,7 +19,8 @@ from .errors import InputError
 from .io import read_json, sha256_file, stable_digest, write_json
 from .sr_contract import SR_CONTRACT_ID
 from .sr_image import SrGuestImageSpec, build_guest_images, load_boundary_ledger
-from .sr_ledger import emitted_bundle_identity, require_identity, validate_census_source
+from .sr_ledger import emitted_bundle_identity, validate_census_source
+from .io import require_identity
 from .sr_module import (
     ProductModuleInputs, SR_RUNTIME_ABI_VERSION, tree_identity, build_product_link_kit,
 )

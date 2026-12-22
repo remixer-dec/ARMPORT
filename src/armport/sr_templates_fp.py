@@ -25,7 +25,8 @@ from .sr_template_core import (
     wrap_condition_skip,
 )
 from .sr_templates_int import _decode
-from .sr_decode import Mem, VReg, Reg, SysReg, UnsupportedEncoding
+from .sr_decode import Mem, Reg, SysReg, UnsupportedEncoding
+from .sr_decode_types import VReg
 from .sr_fp_status_asm import fp_status_lines, restore_guest_fpscr
 from .sr_memory_alignment import memory_alignment_guard, structure_memory_alignment
 from .sr_templates_mem import (

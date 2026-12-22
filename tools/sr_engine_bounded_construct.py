@@ -16,8 +16,9 @@ from armport.errors import InputError
 from armport.io import read_json, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.sr_contract import get_sr_contract
-from armport.sr_function import (EmitLibrary, _FunctionEmitter, _Resolver,
-    load_census_instances, load_library_functions, product_registry)
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import EmitLibrary, _Resolver, load_census_instances, load_library_functions
 from armport.sr_range_optimizer import count_instructions
 from armport.sr_engine_ir import common_path_savings
 
@@ -83,12 +84,12 @@ def main():
         report['fp_status_liveness'] = proof
         registry, contract = product_registry(), get_sr_contract()
         for function in selected:
-            _FunctionEmitter(resolver, function, census, registry, contract).discover()
+            FunctionEmitter(resolver, function, census, registry, contract).discover()
         for index, function in enumerate(selected):
             snapshot.update(phase='Constructing '+function.symbol, progress=100*index/len(selected))
-            original = _FunctionEmitter(resolver, function, census, registry, contract,
+            original = FunctionEmitter(resolver, function, census, registry, contract,
                 range_optimizer_version='v2').emit()
-            candidate = _FunctionEmitter(resolver, function, census, registry, contract,
+            candidate = FunctionEmitter(resolver, function, census, registry, contract,
                 range_optimizer_version='v2', engine_lowering_version=args.engine_lowering,
                 fp_status_liveness=proof is not None and proof['decision'] == 'PROVED',
                 vfp_alignment=args.vfp_alignment).emit()

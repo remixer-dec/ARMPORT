@@ -14,7 +14,7 @@ from armport.io import read_json, write_json
 from armport.io import tree_identity
 from armport.sr_diagnostic_product import (integrate_record_only, refresh_record_only,
     render_record_contracts, _render_record_contracts, audit_record_metadata)
-from armport.sr_replay import read_trace
+from armport.sr_replay_trace import read_trace
 from armport.sr_replay_payloads import materialize_payloads
 from tests.fixtures.sr_replay_fixture import meta, plan
 

@@ -11,7 +11,8 @@ from armport.io import write_json, write_gzip_jsonl
 from tools.sr_range_optimizer_f_tier import (baseline_rows,map_index,render,validate_sources,
     validate_closure_witness,closure_evidence,validate_component_sources,write_closure_request,
     current_closure_forms,validate_owned_pc_scope,validate_owned_cache,accepted_source_evidence)
-from armport.sr_function import product_registry,template_identity_hash
+from armport.sr_emitter import template_identity_hash
+from armport.sr_function import product_registry
 from armport.sr_f_tier import _qualified_encoding,_product_emission
 from armport.sr_template_core import TemplateInstance
 from armport.io import stable_digest

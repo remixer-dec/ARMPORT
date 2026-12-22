@@ -7,10 +7,9 @@ their original order and source-PC attribution. This is a construction pass;
 independent observation and structural admission remain mandatory.
 """
 from collections import Counter
-import re
 
 from .sr_engine_ir import (
-    PATCHABLE_REGION_GUARD_WORDS, _overlap, _EXTRACT, _INSERT, patchable_region_guard, patchable_region_metadata,
+    PATCHABLE_REGION_GUARD_WORDS, _overlap, lane_home, patchable_region_guard, patchable_region_metadata,
     region_cold_label,
 )
 from .sr_engine_lanes import (_shape, rewrite_scalar_region, future_home_uses,
@@ -19,26 +18,21 @@ from .sr_engine_registers import lane_layout
 from .sr_range_optimizer import count_instructions
 from .sr_fp_status_asm import fp_status_lines
 from .sr_fp_liveness import _EXACT_SCALAR
-from .sr_instruction_optimizer import optimize_instruction
+from .sr_a64 import lane_extract, lane_insert, parse, rename_labels, rename_registers
 from .sr_engine_cfg import AllocationCFG
 from .sr_engine_compare import apsr_observer, forward_compare_flags
 from .sr_engine_local import local_instruction_cost
 from .sr_engine_remat import reentry_recipes
 
-_GPR = re.compile(r'\b([wx])(14|16|17)\b')
-_LOCAL = re.compile(r'\.L[A-Za-z0-9_]+')
+_MAPS_TO_X16 = {f'{kind}{number}': f'{kind}16' for kind in 'wx' for number in (14, 16, 17)}
 
 
 def _reserve_maps(lines):
     """Keep x14/x17 stable; scratch x16 has no guest architectural home."""
-    used = {int(match[2]) for line in lines for match in _GPR.finditer(line.partition('//')[0])}
+    used = {14, 16, 17} & frozenset().union(*(parse(line).registers for line in lines))
     if 16 in used or {14, 17} <= used:
         return None
-    output = []
-    for line in lines:
-        code, marker, comment = line.partition('//')
-        output.append(_GPR.sub(lambda m: m[1]+'16', code)+marker+comment)
-    return tuple(output)
+    return tuple(rename_registers(line, _MAPS_TO_X16) for line in lines)
 
 
 def lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
@@ -129,10 +123,10 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                 traffic.clear()
                 break
             for line in probe[0]:
-                extract, insert = _EXTRACT.fullmatch(line), _INSERT.fullmatch(line)
-                home = ((int(extract[3]),extract[1],int(extract[4])) if extract else
-                        (int(insert[1]),insert[2],int(insert[3])) if insert else None)
-                if home is not None:
+                inst = parse(line)
+                extract, insert = lane_extract(inst), lane_insert(inst)
+                if extract or insert:
+                    home = lane_home(extract[1] if extract else insert[0])
                     traffic[canonical.get(home,home)] += 1
             if _index in predicates:probe_cache.clear()
         rankings = [sorted((home for home in weights if weights[home]>2),
@@ -325,8 +319,8 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
         predicate_count = sum(i in predicates for i,_,_ in run)
         targets = {f'.Lg_{pcs[j].rva:08x}':(fast_label(j),cold_label(j)) for j,_,_ in run}
         def retarget(lines, path):
-            return tuple(_LOCAL.sub(lambda m:targets[m[0]][path] if m[0] in targets else m[0],line)
-                         for line in lines)
+            names = {label: paths[path] for label, paths in targets.items()}
+            return tuple(rename_labels(line, names) for line in lines)
         for offset, (index, _lines, _steps) in enumerate(run):
             fast, cold = list(rewritten[index]), tuple(bodies[index])
             if cfg is not None:

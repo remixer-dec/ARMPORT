@@ -10,8 +10,8 @@ from math import gcd
 import capstone
 from capstone import arm
 
-from .extract import _a32_immediate_control_target, _thumb_immediate_control_target
-from .extract_decode import recover_owned_a32_branch_veneer_tables
+from .extract_instructions import _a32_immediate_control_target, _thumb_immediate_control_target
+from .extract_idioms import recover_owned_a32_branch_veneer_tables
 from .extract_models import _Entry
 
 

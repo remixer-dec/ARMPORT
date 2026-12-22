@@ -13,7 +13,7 @@ from pathlib import Path
 
 from armport.io import stable_digest, write_json
 from armport.sr_trace import BufferRule, TraceError, iter_trace
-from armport.sr_replay import read_trace
+from armport.sr_replay_trace import read_trace
 from armport.sr_replay_payloads import materialize_payloads
 from armport.sr_replay_context import materialize_context, ROW, HEADER
 

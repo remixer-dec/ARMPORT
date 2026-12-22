@@ -17,7 +17,7 @@ guest image, so the live mode inside a run is never observed.
 """
 from __future__ import annotations
 
-import re
+from .sr_a64 import flags_restored, instruction_code, parse
 
 from .sr_engine_ir import (
     PATCHABLE_REGION_GUARD_WORDS, patchable_region_guard, patchable_region_metadata,
@@ -30,40 +30,32 @@ RULE = 'coalesced-fpcr-run'
 ENTER = ('mrs x14, fpcr', 'movz w11, #0', 'movk w11, #0x03c0, lsl #16', 'bic w12, w14, w11',
          'movz w13, #0', 'movk w13, #0x0300, lsl #16', 'orr w12, w12, w13', 'msr fpcr, x12')
 LEAVE = ('msr fpcr, x14',)
-_X14 = re.compile(r'\b[wx]14\b')
 _BRANCHES = {'b', 'cbz', 'cbnz', 'tbz', 'tbnz'}
-
-
-def _code(lines):
-    return [line.partition('//')[0].strip() for line in lines]
 
 
 def _closed(lines) -> bool:
     """No call, system write, trap other than alignment, or branch out of the body."""
-    code = _code(lines)
-    labels = {line[:-1] for line in code if line.endswith(':')}
-    for line in code:
-        opcode = line.partition(' ')[0]
-        if opcode in {'bl', 'blr', 'br', 'ret', 'svc', 'hvc', 'smc'}:
+    insts = [parse(line) for line in lines]
+    labels = {inst.label for inst in insts if inst.kind == 'label'}
+    for inst in insts:
+        if inst.op in {'bl', 'blr', 'br', 'ret', 'svc', 'hvc', 'smc'}:
             return False
-        if opcode == 'msr' and not line.startswith('msr nzcv, '):
+        if inst.op == 'msr' and flags_restored(inst) is None:
             return False
-        if opcode == 'brk' and line != 'brk #32800':
+        if inst.op == 'brk' and inst.code != 'brk #32800':
             return False
-        if (opcode in _BRANCHES or opcode.startswith('b.')) and line.rsplit(' ', 1)[-1] not in labels:
+        if ((inst.op in _BRANCHES or inst.op.startswith('b.'))
+                and (not inst.args or inst.args[-1].text not in labels)):
             return False
-        if 'fpcr' in line or _X14.search(line):
+        if 'fpcr' in inst.code or 14 in inst.registers:
             return False
     return True
 
 
 def _mode_free(lines) -> bool:
     """No operation that depends on the FP mode (fail-closed by opcode)."""
-    for line in _code(lines):
-        opcode = line.partition(' ')[0]
-        if (opcode.startswith('f') and opcode != 'fmov') or opcode in {'scvtf', 'ucvtf'}:
-            return False
-    return True
+    return not any(inst.op.startswith('f') and inst.op != 'fmov' or inst.op in {'scvtf', 'ucvtf'}
+                   for inst in map(parse, lines))
 
 
 def run_member(pc, body, result, instruction):
@@ -108,7 +100,7 @@ def lower_fpcr_runs(pcs, bodies, results, decoded, entries, protected, *, routin
             # x14 carries the saved FPCR to the last member's restore.
             lines = optimize_instruction(body, live_out=frozenset() if i == last
                                          else frozenset({14}))[0]
-            code = _code(lines)
+            code = [instruction_code(line) for line in lines]
             if ((i == first and code.count('mrs x14, fpcr') != 1)
                     or (i == last and tuple(code[-len(LEAVE):]) != LEAVE)):
                 run.clear()

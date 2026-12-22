@@ -9,9 +9,11 @@ import unittest
 from armport.errors import InputError
 from armport.sr_function_fault_contract import neon_store_abort_contract, store_abort_source_isas
 from armport.sr_target_exec import SrObservation
-from armport.sr_verify_fn import (SrFunctionVectorResult, SrFunctionBatchResult, SrFunctionEvent,
-    compare_function_results, compare_function_batches, function_cache_results_equivalent,
-    SR_FUNCTION_GENERATED_CONTENT)
+from armport.sr_function_abi import SR_FUNCTION_GENERATED_CONTENT
+from armport.sr_verify_fn import (
+    SrFunctionVectorResult, SrFunctionBatchResult, SrFunctionEvent, compare_function_results,
+    compare_function_batches, function_cache_results_equivalent,
+)
 from tools.sr_neon_memory_canary import source_code, input_batch, FUNCTION_PAGE, HEAP
 
 PC=FUNCTION_PAGE+8

@@ -23,7 +23,7 @@ from armport.extract_elf import collect_plt_symbols
 from armport.io import read_json, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.sr_engine_intrinsics import load_intrinsic_contracts, native_body
-from armport.sr_function import EmitLibrary
+from armport.sr_program import EmitLibrary
 from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage, assemble_template,
     build_native_executor, deterministic_selftest_state)
 from armport.sr_template_core import TemplateResult

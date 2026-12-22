@@ -30,7 +30,7 @@ class Client:
             raise AssertionError('shared payload was corrupted or overwritten')
         time.sleep(0.01 if encoded == b'0' else 0.003)
         if raw_result:
-            from armport.sr_verify_fn import _OUTPUT_HEADER, SR_FUNCTION_OUTPUT_MAGIC
+            from armport.sr_function_abi import _OUTPUT_HEADER, SR_FUNCTION_OUTPUT_MAGIC
             result = _OUTPUT_HEADER.pack(SR_FUNCTION_OUTPUT_MAGIC,1,96,96,0,0,0,0,0,
                 96,96,96,0,0,0,0,1000,0,0,0,0,0,0)
         else:
@@ -83,7 +83,7 @@ class SrB3PipelineTests(unittest.TestCase):
         import multiprocessing
         from concurrent.futures import Future
         from unittest.mock import Mock
-        from armport.sr_verify_fn import _OUTPUT_HEADER, SR_FUNCTION_OUTPUT_MAGIC
+        from armport.sr_function_abi import _OUTPUT_HEADER, SR_FUNCTION_OUTPUT_MAGIC
         raw = _OUTPUT_HEADER.pack(SR_FUNCTION_OUTPUT_MAGIC,1,96,96,0,0,0,0,0,
             96,96,96,0,0,0,0,1000,0,0,0,0,0,0)
         for operation in ('read', 'write'):

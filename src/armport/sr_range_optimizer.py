@@ -9,14 +9,19 @@ unchanged.
 
 from __future__ import annotations
 
-import re
 from functools import lru_cache, wraps
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol, Sequence
 
 from .errors import InputError
+from .sr_a64 import (
+    MERGING_OPS, Imm as Imm64, Inst, Mem as Mem64, Reg as Reg64, Shift as Shift64,
+    flags_restored, flags_saved, has_immediate, host_registers, is_core, is_gpr, is_word,
+    make, parse,
+)
 from .sr_decode import Decoded, Imm, Mem, Reg, UnsupportedEncoding
+from .sr_host_ir import numbered_registers
 from .sr_template_core import TemplateContext, TemplateInstance, TemplateResult
 
 
@@ -45,38 +50,13 @@ def legacy_optimizer_keywords(function):
         return function(*args, **kwargs)
     return compatible
 
-_REGISTER = r"w(?:[0-9]|[12][0-9]|30)"
-_LOAD_U32_FIRST = re.compile(
-    rf"^movz (?P<reg>{_REGISTER}), #(?P<imm>0x[0-9a-f]+|[0-9]+)"
-    r"(?:, lsl #(?P<shift>16))?$",
-    re.IGNORECASE,
-)
-_LOAD_U32_KEEP = re.compile(
-    rf"^movk (?P<reg>{_REGISTER}), #(?P<imm>0x[0-9a-f]+|[0-9]+), lsl #16$",
-    re.IGNORECASE,
-)
-_FINAL_MOVE = re.compile(rf"^mov (?P<dst>{_REGISTER}), w4$", re.IGNORECASE)
-_MEMORY_X12 = re.compile(
-    r"^(?P<op>ldr|ldrb|ldrh|ldrsb|ldrsh|str|strb|strh) "
-    rf"(?P<value>{_REGISTER}), \[x12\]$",
-    re.IGNORECASE,
-)
-_ADDRESS = re.compile(
-    rf"^(?P<op>add|sub) w8, (?P<base>{_REGISTER}), (?P<offset>{_REGISTER})$",
-    re.IGNORECASE,
-)
-_POST_ADDRESS = re.compile(
-    rf"^(?P<op>add|sub) w11, (?P<base>{_REGISTER}), (?P<offset>{_REGISTER})$",
-    re.IGNORECASE,
-)
-_MOVE_REGISTER = re.compile(
-    rf"^mov (?P<dst>{_REGISTER}), (?P<src>{_REGISTER})$", re.IGNORECASE,
-)
-_SHIFT_REGISTER = re.compile(
-    rf"^(?P<kind>lsl|lsr|asr) (?P<dst>{_REGISTER}), (?P<src>{_REGISTER}), "
-    r"#(?P<amount>[0-9]+)$",
-    re.IGNORECASE,
-)
+_W4: Final = Reg64("w", 4)
+_W8: Final = Reg64("w", 8)
+_W11: Final = Reg64("w", 11)
+_HIGH_HALF: Final = Shift64("lsl", 16, "lsl #16")
+_WORD_ACCESSES: Final = frozenset({
+    "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "str", "strb", "strh",
+})
 
 _DIRECT_DESTINATION_OPS: Final = frozenset({
     "mov", "movz", "movn", "mvn", "add", "adds", "sub", "subs",
@@ -223,7 +203,7 @@ def optimize_template(
             return baseline
         pc_values = baseline.pc_derived_immediates
         if _reads_pc(decoded):
-            pc_values = tuple(sorted(set(_constant_values_v2(rewritten))))
+            pc_values = tuple(sorted(set(_constant_values_v2(list(map(parse, rewritten))))))
         rewritten.append("// sr-range-optimizer v2")
         return replace(
             baseline, result=replace(baseline.result, lines=tuple(rewritten)),
@@ -232,39 +212,23 @@ def optimize_template(
             pc_derived_immediates=pc_values,
         )
     original = tuple(result.lines)
-    lines = list(original)
+    insts = list(map(parse, original))
     rules: list[str] = []
 
-    lines, applied = _remove_redundant_flags(lines)
-    if applied:
-        rules.append("R1_flags")
-    lines, applied = _collapse_addresses(lines)
-    if applied:
-        rules.append("R3_addresses")
-    lines, applied = _direct_result(lines)
-    if applied:
-        rules.append("R4_results")
-    lines, applied = _fold_constants(lines)
-    if applied:
-        rules.append("R2_constants")
-    # Constant folding can expose a direct-result move, and redirecting a
-    # result can in turn expose a shorter constant materialization.
-    lines, applied = _direct_result(lines)
-    if applied and "R4_results" not in rules:
-        rules.append("R4_results")
-    lines, applied = _shorten_constants(lines)
-    if applied and "R2_constants" not in rules:
-        rules.append("R2_constants")
+    for name, rewrite in _V1_PASSES:
+        insts, applied = rewrite(insts)
+        if applied and name not in rules:
+            rules.append(name)
 
     decoded = _decode(instance, context)
     shape = classify_shape(decoded, instance)
     pc_values: tuple[int, ...] = ()
-    if lines != list(original) and _reads_pc(decoded):
-        if "R5_pc_constants" not in rules:
-            rules.append("R5_pc_constants")
-        pc_values = tuple(sorted(set(_constant_values(lines))))
-
+    lines = [inst.text for inst in insts]
     changed = lines != list(original)
+    if changed and _reads_pc(decoded):
+        rules.append("R5_pc_constants")
+        pc_values = tuple(sorted(set(_constant_values(insts))))
+
     if changed:
         # The comment is assembler-inert but makes the rewrite version part of
         # the template identity.  Unrewritten templates retain their exact old
@@ -338,111 +302,107 @@ def _opcode(line: str) -> str:
     return text.split(None, 1)[0]
 
 
-def _remove_redundant_flags(lines: list[str]) -> tuple[list[str], bool]:
-    save = "mrs x14, nzcv"
-    restore = "msr nzcv, x14"
-    saves = [index for index, line in enumerate(lines) if line.lower() == save]
-    restores = [index for index, line in enumerate(lines) if line.lower() == restore]
+def _names(inst: Inst, register: Reg64) -> bool:
+    """Whether a line names this register in this width."""
+    return (register.kind, register.number) in numbered_registers(inst.code)
+
+
+def _remove_redundant_flags(lines: list[Inst]) -> tuple[list[Inst], bool]:
+    saves = [index for index, inst in enumerate(lines) if flags_saved(inst) == 14]
+    restores = [index for index, inst in enumerate(lines) if flags_restored(inst) == 14]
     if len(saves) != 1:
         return lines, False
     start = saves[0]
     if not restores:
-        if all("x14" not in line.lower() for line in lines[start + 1:]):
+        if all(14 not in inst.registers for inst in lines[start + 1:]):
             return lines[:start] + lines[start + 1:], True
         return lines, False
     if len(restores) != 1 or restores[0] <= start:
         return lines, False
     end = restores[0]
     middle = lines[start + 1:end]
-    if any("x14" in line.lower() for line in middle):
-        return lines, False
-    if any(_opcode(line) not in _NZCV_PRESERVING_OPS for line in middle):
+    if any(14 in inst.registers or inst.op not in _NZCV_PRESERVING_OPS for inst in middle):
         return lines, False
     return lines[:start] + middle + lines[end + 1:], True
 
 
-def _direct_result(lines: list[str]) -> tuple[list[str], bool]:
-    if not lines:
+def _word_move(inst: Inst) -> tuple[Reg64, Reg64] | None:
+    """(destination, source) of ``mov wD, wS``."""
+    if inst.op == "mov" and len(inst.args) == 2 and is_word(*inst.args):
+        return inst.args
+    return None
+
+
+def _direct_result(lines: list[Inst]) -> tuple[list[Inst], bool]:
+    final = _word_move(lines[-1]) if lines else None
+    if final is None or final[1] != _W4 or final[0] == _W4:
         return lines, False
-    final = _FINAL_MOVE.fullmatch(lines[-1])
-    if final is None or final.group("dst").lower() == "w4":
-        return lines, False
-    destination = final.group("dst").lower()
-    producers = []
-    for index, line in enumerate(lines[:-1]):
-        operands = line.strip().split(None, 1)
-        if len(operands) != 2 or operands[0].lower() not in _DIRECT_DESTINATION_OPS:
-            continue
-        first = operands[1].split(",", 1)[0].strip().lower()
-        if first == "w4":
-            producers.append(index)
+    destination = final[0]
+    producers = [
+        index for index, inst in enumerate(lines[:-1])
+        if inst.op in _DIRECT_DESTINATION_OPS and inst.args and inst.args[0] == _W4
+    ]
     if len(producers) != 1:
         return lines, False
     producer = producers[0]
-    if any(re.search(r"(?<![a-z0-9_])w4(?![a-z0-9_])", line, re.I)
-           for line in lines[producer + 1:-1]):
+    # The destination may be a live source for a post-access writeback or
+    # another continuation. Writing it in the producer would clobber that
+    # value before the original final move occurred.
+    if any(_names(inst, _W4) or _names(inst, destination)
+           for inst in lines[producer + 1:-1]):
         return lines, False
-    destination_pattern = re.compile(
-        rf"(?<![a-z0-9_]){re.escape(destination)}(?![a-z0-9_])", re.I,
-    )
-    if any(destination_pattern.search(line) for line in lines[producer + 1:-1]):
-        # The destination may be a live source for a post-access writeback or
-        # another continuation. Writing it in the producer would clobber that
-        # value before the original final move occurred.
-        return lines, False
-    rewritten = list(lines)
-    rewritten[producer] = re.sub(
-        r"^(\S+) w4(?=,|$)", rf"\1 {destination}", rewritten[producer], count=1,
-        flags=re.IGNORECASE,
-    )
-    del rewritten[-1]
-    return rewritten, True
+    inst = lines[producer]
+    return [*lines[:producer], make(inst.op, destination, *inst.args[1:]),
+            *lines[producer + 1:-1]], True
 
 
-def _collapse_addresses(lines: list[str]) -> tuple[list[str], bool]:
+def _word_access(inst: Inst) -> bool:
+    """An access through the materialized address: ``op wV, [x12]``."""
+    return (inst.op in _WORD_ACCESSES and len(inst.args) == 2 and is_word(inst.args[0])
+            and type(inst.args[1]) is Mem64 and inst.args[1].text == "[x12]")
+
+
+def _address_sum(inst: Inst, destination: Reg64) -> bool:
+    """``add|sub destination, wBase, wOffset``."""
+    return (inst.op in {"add", "sub"} and len(inst.args) == 3
+            and inst.args[0] == destination and is_word(*inst.args[1:]))
+
+
+def _guest_access(inst: Inst, index: Reg64) -> Inst:
+    return make(inst.op, inst.args[0], f"[x28, {index.text}, uxtw]")
+
+
+def _collapse_addresses(lines: list[Inst]) -> tuple[list[Inst], bool]:
     rewritten = list(lines)
     changed = False
     index = 0
     while index < len(rewritten):
-        memory = _MEMORY_X12.fullmatch(rewritten[index])
-        if memory is None or index == 0 or rewritten[index - 1].lower() != "add x12, x28, w8, uxtw":
+        memory = rewritten[index]
+        if index < 2 or not _word_access(memory) \
+                or rewritten[index - 1].code != "add x12, x28, w8, uxtw":
             index += 1
             continue
+        arithmetic = rewritten[index - 2]
+        after = _word_move(rewritten[index + 1]) if index + 1 < len(rewritten) else None
         # Post-index: old base addresses the access and w11 carries writeback.
-        if index >= 3:
-            post = _POST_ADDRESS.fullmatch(rewritten[index - 2])
-            old = _MOVE_REGISTER.fullmatch(rewritten[index - 3])
-            if post is not None and old is not None and old.group("dst").lower() == "w8" \
-                    and old.group("src").lower() == post.group("base").lower() \
-                    and index + 1 < len(rewritten):
-                commit = _MOVE_REGISTER.fullmatch(rewritten[index + 1])
-                if commit is not None and commit.group("src").lower() == "w11":
-                    start, expression = _address_expression(
-                        rewritten, index - 3, post.group("offset").lower(),
-                        post.group("base").lower(), post.group("op").lower(),
-                        post.group("base").lower(),
-                    )
-                    if expression is not None and len(expression) == 1:
-                        access = _memory_with_index(memory, post.group("base").lower())
-                        update = expression[0].replace(
-                            "w8,", commit.group("dst").lower() + ",", 1,
-                        )
-                        rewritten[start:index + 2] = [access, update]
-                        changed = True
-                        index = start + 2
-                        continue
-        address = _ADDRESS.fullmatch(rewritten[index - 2]) if index >= 2 else None
-        if address is None:
+        if index >= 3 and after is not None and after[1] == _W11 \
+                and _address_sum(arithmetic, _W11):
+            base, offset = arithmetic.args[1:]
+            if offset != _W8 and _word_move(rewritten[index - 3]) == (_W8, base):
+                start, expression = _address_expression(
+                    rewritten, index - 3, offset, base, arithmetic.op, after[0],
+                )
+                if expression is not None and len(expression) == 1:
+                    rewritten[start:index + 2] = [_guest_access(memory, base), *expression]
+                    changed = True
+                    index = start + 2
+                    continue
+        if not _address_sum(arithmetic, _W8):
             index += 1
             continue
-        writeback = None
-        if index + 1 < len(rewritten):
-            candidate = _MOVE_REGISTER.fullmatch(rewritten[index + 1])
-            if candidate is not None and candidate.group("src").lower() == "w8":
-                writeback = candidate.group("dst").lower()
-        if writeback is None and any(
-            re.search(r"(?<![a-z0-9_])x12(?![a-z0-9_])", line, re.I)
-            for line in rewritten[index + 1:]
+        writeback = after is not None and after[1] == _W8
+        if not writeback and any(
+            _names(inst, Reg64("x", 12)) for inst in rewritten[index + 1:]
         ):
             # The address temporary is shared by multi-register forms. Keep
             # the original sequence when a later access still consumes x12.
@@ -451,129 +411,120 @@ def _collapse_addresses(lines: list[str]) -> tuple[list[str], bool]:
         # The source templates deliberately commit writeback after the access
         # so an address fault has the established architectural register
         # state. Keep that ordering while removing only the x12 materialization.
+        base, offset = arithmetic.args[1:]
         start, expression = _address_expression(
-            rewritten, index - 2, address.group("offset").lower(),
-            address.group("base").lower(), address.group("op").lower(),
-            "w8",
+            rewritten, index - 2, offset, base, arithmetic.op, _W8,
         )
         if expression is None:
             index += 1
             continue
-        target = "w8"
-        if writeback is None and expression == (f"mov w8, {address.group('base').lower()}",):
-            target = address.group("base").lower()
+        target = _W8
+        if not writeback and len(expression) == 1 and _word_move(expression[0]) == (_W8, base):
+            target = base
             expression = ()
-        access = _memory_with_index(memory, target)
-        replacement = [*expression, access]
-        if writeback is not None:
+        replacement = [*expression, _guest_access(memory, target)]
+        if writeback:
             replacement.append(rewritten[index + 1])
-        end = index + 2 if writeback is not None else index + 1
-        rewritten[start:end] = replacement
+        rewritten[start:index + 2 if writeback else index + 1] = replacement
         changed = True
         index = start + len(replacement)
     return rewritten, changed
 
 
 def _address_expression(
-    lines: list[str], arithmetic_index: int, offset: str, base: str,
-    operation: str, destination: str,
-) -> tuple[int, tuple[str, ...] | None]:
+    lines: list[Inst], arithmetic_index: int, offset: Reg64, base: Reg64,
+    operation: str, destination: Reg64,
+) -> tuple[int, tuple[Inst, ...] | None]:
     """Return the first consumed line and one exact 32-bit address expression."""
 
     offset_constant = _constant_ending_at(lines, arithmetic_index, offset)
-    offset_register = _register_definition_ending_at(lines, arithmetic_index, offset)
-    start = arithmetic_index
     if offset_constant is not None:
         start, value = offset_constant
         base_constant = _constant_ending_at(lines, start, base)
         if base_constant is not None:
             base_start, base_value = base_constant
-            combined = (
-                base_value + value if operation == "add" else base_value - value
-            ) & 0xFFFF_FFFF
-            materialized = _shortest_move(destination, combined)
-            return base_start, materialized
+            combined = base_value + value if operation == "add" else base_value - value
+            return base_start, _constant_move(destination, combined)
         if value == 0:
-            if destination == base:
-                return start, ()
-            return start, (f"mov {destination}, {base}",)
+            return start, () if destination == base else (make("mov", destination, base),)
         if _addsub_immediate(value):
-            return start, (f"{operation} {destination}, {base}, #{value}",)
+            return start, (make(operation, destination, base, f"#{value}"),)
         return arithmetic_index, None
-    if offset_register is not None:
-        start, source, suffix = offset_register
-        return start, (f"{operation} {destination}, {base}, {source}{suffix}",)
+    definition = lines[arithmetic_index - 1] if arithmetic_index >= 1 else None
+    if definition is not None and definition.args and definition.args[0] == offset:
+        if _word_move(definition) is not None:
+            return arithmetic_index - 1, (
+                make(operation, destination, base, definition.args[1]),
+            )
+        if _word_shift(definition):
+            return arithmetic_index - 1, (
+                make(operation, destination, base, *_shifted_operand(definition)),
+            )
     return arithmetic_index, None
 
 
-def _constant_ending_at(
-    lines: list[str], end: int, register: str,
-) -> tuple[int, int] | None:
-    if end >= 2:
-        first = _LOAD_U32_FIRST.fullmatch(lines[end - 2])
-        keep = _LOAD_U32_KEEP.fullmatch(lines[end - 1])
-        if first is not None and keep is not None \
-                and first.group("reg").lower() == register \
-                and keep.group("reg").lower() == register:
-            low = int(first.group("imm"), 0)
-            first_shift = int(first.group("shift") or 0)
-            value = (low << first_shift) & 0xFFFF_FFFF
-            value = (value & 0xFFFF) | ((int(keep.group("imm"), 0) & 0xFFFF) << 16)
-            return end - 2, value
-    if end >= 1:
-        first = _LOAD_U32_FIRST.fullmatch(lines[end - 1])
-        if first is not None and first.group("reg").lower() == register:
-            return end - 1, (
-                int(first.group("imm"), 0) << int(first.group("shift") or 0)
-            ) & 0xFFFF_FFFF
-    return None
+def _word_shift(inst: Inst) -> bool:
+    """``lsl|lsr|asr wD, wS, #0..31``."""
+    return (inst.op in {"lsl", "lsr", "asr"} and has_immediate(inst, 2)
+            and is_word(*inst.args[:2]) and 0 <= inst.args[2].value <= 31)
 
 
-def _register_definition_ending_at(
-    lines: list[str], end: int, register: str,
-) -> tuple[int, str, str] | None:
-    if end < 1:
+def _shifted_operand(inst: Inst) -> tuple[Reg64, str]:
+    return inst.args[1], f"{inst.op} #{inst.args[2].value}"
+
+
+def _constant_low(inst: Inst) -> tuple[Reg64, int] | None:
+    """(register, value) of ``movz wD, #imm{, lsl #16}``."""
+    args = inst.args
+    if inst.op != "movz" or len(args) not in {2, 3} or not is_word(args[0]) \
+            or type(args[1]) is not Imm64 or args[1].value < 0 \
+            or len(args) == 3 and args[2] != _HIGH_HALF:
         return None
-    move = _MOVE_REGISTER.fullmatch(lines[end - 1])
-    if move is not None and move.group("dst").lower() == register:
-        return end - 1, move.group("src").lower(), ""
-    shift = _SHIFT_REGISTER.fullmatch(lines[end - 1])
-    if shift is not None and shift.group("dst").lower() == register:
-        amount = int(shift.group("amount"))
-        if 0 <= amount <= 31:
-            return (
-                end - 1, shift.group("src").lower(),
-                f", {shift.group('kind').lower()} #{amount}",
-            )
+    return args[0], args[1].value << (16 if len(args) == 3 else 0) & 0xFFFF_FFFF
+
+
+def _constant_high(inst: Inst) -> tuple[Reg64, int] | None:
+    """(register, upper half) of ``movk wD, #imm, lsl #16``."""
+    args = inst.args
+    if inst.op != "movk" or len(args) != 3 or not is_word(args[0]) \
+            or type(args[1]) is not Imm64 or args[1].value < 0 or args[2] != _HIGH_HALF:
+        return None
+    return args[0], args[1].value & 0xFFFF
+
+
+def _constant_pair(lines: list[Inst], index: int) -> tuple[Reg64, int] | None:
+    """(register, value) of the movz/movk pair starting at ``index``."""
+    if index < 0 or index + 1 >= len(lines):
+        return None
+    first, keep = _constant_low(lines[index]), _constant_high(lines[index + 1])
+    if first is None or keep is None or first[0] != keep[0]:
+        return None
+    return first[0], first[1] & 0xFFFF | keep[1] << 16
+
+
+def _constant_ending_at(
+    lines: list[Inst], end: int, register: Reg64,
+) -> tuple[int, int] | None:
+    pair = _constant_pair(lines, end - 2)
+    if pair is not None and pair[0] == register:
+        return end - 2, pair[1]
+    single = _constant_low(lines[end - 1]) if end >= 1 else None
+    if single is not None and single[0] == register:
+        return end - 1, single[1]
     return None
 
 
-def _memory_with_index(match: re.Match[str], index: str) -> str:
-    return f"{match.group('op').lower()} {match.group('value').lower()}, [x28, {index}, uxtw]"
-
-
-def _fold_constants(lines: list[str]) -> tuple[list[str], bool]:
+def _fold_constants(lines: list[Inst]) -> tuple[list[Inst], bool]:
     rewritten = list(lines)
     changed = False
     index = 0
     while index + 2 < len(rewritten):
-        first = _LOAD_U32_FIRST.fullmatch(rewritten[index])
-        keep = _LOAD_U32_KEEP.fullmatch(rewritten[index + 1])
-        if first is None or keep is None or first.group("reg").lower() != keep.group("reg").lower():
-            index += 1
-            continue
-        register = first.group("reg").lower()
-        parsed = _constant_ending_at(rewritten, index + 2, register)
-        assert parsed is not None
-        value = parsed[1]
-        consumer = rewritten[index + 2]
-        replacement = _fold_consumer(consumer, register, value)
-        if replacement is None:
-            index += 1
-            continue
+        constant = _constant_pair(rewritten, index)
+        replacement = None if constant is None else _fold_consumer(rewritten[index + 2], *constant)
         # Do not propagate a value whose temporary has another use.
-        pattern = re.compile(rf"(?<![a-z0-9_]){register}(?![a-z0-9_])", re.I)
-        if any(pattern.search(line) for line in rewritten[index + 3:]):
+        if replacement is None or any(
+            _names(inst, constant[0]) for inst in rewritten[index + 3:]
+        ):
             index += 1
             continue
         rewritten[index:index + 3] = replacement
@@ -582,48 +533,45 @@ def _fold_constants(lines: list[str]) -> tuple[list[str], bool]:
     return rewritten, changed
 
 
-def _fold_consumer(line: str, register: str, value: int) -> list[str] | None:
-    move = _MOVE_REGISTER.fullmatch(line)
-    if move is not None and move.group("src").lower() == register:
-        return list(_shortest_move(move.group("dst").lower(), value))
-    parts = line.replace(",", " ").split()
-    if len(parts) != 4:
+def _fold_consumer(inst: Inst, register: Reg64, value: int) -> tuple[Inst, ...] | None:
+    move = _word_move(inst)
+    if move is not None and move[1] == register:
+        return _constant_move(move[0], value)
+    if len(inst.args) != 3:
         return None
-    opcode, destination, left, right = (part.lower() for part in parts)
-    if opcode == "add" and left == register and right != register:
+    opcode, (destination, left, right) = inst.op, inst.args
+    if opcode == "add" and left == register:
         left, right = right, left
-    if right != register:
+    if right != register or left == register or not is_core(destination, left):
         return None
     if opcode in {"add", "sub", "adds", "subs"} and _addsub_immediate(value):
-        if opcode == "subs" and destination == "wzr":
-            return [f"cmp {left}, #{value}"]
-        if opcode == "adds" and destination == "wzr":
-            return [f"cmn {left}, #{value}"]
-        return [f"{opcode} {destination}, {left}, #{value}"]
+        if opcode in {"adds", "subs"} and destination.zero:
+            return (make("cmp" if opcode == "subs" else "cmn", left, f"#{value}"),)
+        return (make(opcode, destination, left, f"#{value}"),)
     if opcode in {"and", "ands", "orr", "eor"} and _logical_immediate(value):
-        return [f"{opcode} {destination}, {left}, #0x{value:08x}"]
+        return (make(opcode, destination, left, f"#0x{value:08x}"),)
     return None
 
 
-def _shorten_constants(lines: list[str]) -> tuple[list[str], bool]:
+def _shorten_constants(lines: list[Inst]) -> tuple[list[Inst], bool]:
     rewritten = list(lines)
     changed = False
     index = 0
     while index + 1 < len(rewritten):
-        first = _LOAD_U32_FIRST.fullmatch(rewritten[index])
-        keep = _LOAD_U32_KEEP.fullmatch(rewritten[index + 1])
-        if first is None or keep is None or first.group("reg").lower() != keep.group("reg").lower():
+        constant = _constant_pair(rewritten, index)
+        if constant is None:
             index += 1
             continue
-        register = first.group("reg").lower()
-        parsed = _constant_ending_at(rewritten, index + 2, register)
-        assert parsed is not None
-        replacement = list(_shortest_move(register, parsed[1]))
+        replacement = _constant_move(*constant)
         if len(replacement) < 2:
             rewritten[index:index + 2] = replacement
             changed = True
         index += len(replacement)
     return rewritten, changed
+
+
+def _constant_move(register: Reg64, value: int) -> tuple[Inst, ...]:
+    return tuple(map(parse, _shortest_move(register.text, value)))
 
 
 def _shortest_move(register: str, value: int) -> tuple[str, ...]:
@@ -644,35 +592,26 @@ def _shortest_move(register: str, value: int) -> tuple[str, ...]:
     )
 
 
-def _constant_values(lines: list[str]) -> list[int]:
+def _constant_values(lines: list[Inst]) -> list[int]:
     values: list[int] = []
-    for index, line in enumerate(lines):
-        first = _LOAD_U32_FIRST.fullmatch(line)
+    for index, inst in enumerate(lines):
+        first = _constant_low(inst)
         if first is None:
             continue
-        parsed = (
-            _constant_ending_at(lines, index + 2, first.group("reg").lower())
-            if index + 1 < len(lines) else None
-        )
-        if parsed is not None:
-            values.append(parsed[1])
-            continue
-        values.append(
-            (int(first.group("imm"), 0) << int(first.group("shift") or 0))
-            & 0xFFFF_FFFF
-        )
+        parsed = (_constant_ending_at(lines, index + 2, first[0])
+                  if index + 1 < len(lines) else None)
+        values.append(first[1] if parsed is None else parsed[1])
     return values
 
 
-def _constant_values_v2(lines: list[str]) -> list[int]:
+def _constant_values_v2(lines: list[Inst]) -> list[int]:
     # Keep the v1 parser and its metadata identities frozen. v2 can replace
     # MOVZ/MOVK with a logical-immediate move; retain its PC-derived value.
-    values = _constant_values(lines)
-    for line in lines:
-        match = re.fullmatch(rf"orr {_REGISTER}, wzr, #(0x[0-9a-f]+|[0-9]+)", line, re.I)
-        if match is not None:
-            values.append(int(match.group(1), 0) & 0xFFFF_FFFF)
-    return values
+    return _constant_values(lines) + [
+        inst.args[2].value & 0xFFFF_FFFF for inst in lines
+        if inst.op == "orr" and has_immediate(inst, 2) and is_word(inst.args[0])
+        and inst.args[1] == Reg64("w", 31)
+    ]
 
 
 def _addsub_immediate(value: int) -> bool:
@@ -717,114 +656,79 @@ _V2_LINEAR_OPS: Final = _V2_PURE_OPS | frozenset({
     "adc", "adcs", "sbc", "sbcs", "cset", "cinc", "csinc", "csinv",
     "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "str", "strb", "strh", "nop",
 })
-_V2_REG_TOKEN: Final = re.compile(r"(?<![a-z0-9_])[wx]([0-9]|[12][0-9]|30)(?![a-z0-9_])", re.I)
 # Transfer scratch is deliberately live at exit. Guest registers, pinned
 # state, the host frame and w10 are never candidates for dead-write removal.
 _V2_DEAD_SCRATCH: Final = frozenset({4, 5, 6, 7, 8, 11, 12, 13, 14})
-_V2_BINARY: Final = re.compile(
-    rf"^(?P<op>add|adds|sub|subs|and|ands|orr|eor|bic|bics) "
-    rf"(?P<dst>{_REGISTER}|wzr), (?P<left>{_REGISTER}|wzr), "
-    rf"(?P<right>{_REGISTER})$", re.I,
-)
+_V2_BINARY_OPS: Final = frozenset({
+    "add", "adds", "sub", "subs", "and", "ands", "orr", "eor", "bic", "bics",
+})
 
 
-def _v2_linear(lines: Sequence[str]) -> bool:
-    return all(not line.strip() or line.strip().startswith("//")
-               or _opcode(line) in _V2_LINEAR_OPS for line in lines)
+def _v2_linear(lines: Sequence[Inst]) -> bool:
+    return all(inst.kind == "empty" or inst.kind == "instruction" and inst.op in _V2_LINEAR_OPS
+               for inst in lines)
 
 
-def _remove_dead_scratch(lines: list[str]) -> tuple[list[str], bool]:
-    if not _v2_linear(lines):
-        return lines, False
+def _private_temporary(register: Reg64, later: Sequence[Inst]) -> bool:
+    """A disposable scratch register no later line names in either width."""
+    return (register.number in _V2_DEAD_SCRATCH
+            and all(register.number not in inst.registers for inst in later))
+
+
+def _remove_dead_scratch(lines: list[Inst]) -> tuple[list[Inst], bool]:
     live = set(range(31)) - _V2_DEAD_SCRATCH
-    kept: list[str] = []
-    for line in reversed(lines):
-        opcode = _opcode(line)
-        registers = {int(match.group(1)) for match in _V2_REG_TOKEN.finditer(line)}
-        destination = re.match(r"^\S+ [wx](\d+)(?=,|$)", line, re.I)
-        if opcode in _V2_PURE_OPS and destination is not None:
-            register = int(destination.group(1))
+    kept: list[Inst] = []
+    for inst in reversed(lines):
+        if inst.op in _V2_PURE_OPS and is_gpr(inst.args[0]):
+            register = inst.args[0].number
             if register in _V2_DEAD_SCRATCH and register not in live:
                 continue
             live.discard(register)
             # A destination used again as a source must remain live. movk
             # and insert-bitfield operations also consume their old value.
-            operands = line.split(None, 1)[1].split(",", 1)
-            reads = set()
-            if len(operands) == 2:
-                reads = {int(m.group(1)) for m in _V2_REG_TOKEN.finditer(operands[1])}
-            if opcode in {"movk", "bfi", "bfxil"}:
-                reads.add(register)
-            live.update(reads)
+            for operand in inst.args[1:]:
+                live |= host_registers(operand.text)
+            if inst.op in MERGING_OPS:
+                live.add(register)
         else:
             # Non-pure instructions are retained and conservatively mark all
             # their register operands live, including x/w aliases.
-            live.update(registers)
-        kept.append(line)
-    rewritten = list(reversed(kept))
-    return rewritten, rewritten != lines
+            live |= inst.registers
+        kept.append(inst)
+    kept.reverse()
+    return kept, kept != lines
 
 
-def _fold_shift_operands(lines: list[str]) -> tuple[list[str], bool]:
-    if not _v2_linear(lines):
-        return lines, False
+def _fold_shift_operands(lines: list[Inst]) -> tuple[list[Inst], bool]:
     rewritten = list(lines)
     index = 0
     while index + 1 < len(rewritten):
-        shift = _SHIFT_REGISTER.fullmatch(rewritten[index])
-        consumer = _V2_BINARY.fullmatch(rewritten[index + 1])
-        if shift is None or consumer is None:
-            index += 1
-            continue
-        temporary = shift.group("dst").lower()
-        number = int(temporary[1:])
+        shift, consumer = rewritten[index:index + 2]
         # Only disposable scratch, a sole RHS use, and an encodable 32-bit
         # shift. The arithmetic encodings support LSL/LSR/ASR, not ROR.
-        if number not in _V2_DEAD_SCRATCH \
-                or consumer.group("right").lower() != temporary \
-                or consumer.group("left").lower() == temporary \
-                or not 0 <= int(shift.group("amount")) <= 31 \
-                or any(number == int(m.group(1))
-                       for line in rewritten[index + 2:]
-                       for m in _V2_REG_TOKEN.finditer(line)):
-            index += 1
-            continue
-        rewritten[index:index + 2] = [
-            f"{consumer.group('op').lower()} {consumer.group('dst').lower()}, "
-            f"{consumer.group('left').lower()}, {shift.group('src').lower()}, "
-            f"{shift.group('kind').lower()} #{int(shift.group('amount'))}"
-        ]
+        if _word_shift(shift) and consumer.op in _V2_BINARY_OPS and len(consumer.args) == 3 \
+                and is_core(*consumer.args) and consumer.args[2] == shift.args[0] \
+                and consumer.args[1] != shift.args[0] \
+                and _private_temporary(shift.args[0], rewritten[index + 2:]):
+            rewritten[index:index + 2] = [
+                make(consumer.op, *consumer.args[:2], *_shifted_operand(shift)),
+            ]
         index += 1
     return rewritten, rewritten != lines
 
 
-def _fold_short_constants(lines: list[str]) -> tuple[list[str], bool]:
-    if not _v2_linear(lines):
-        return lines, False
+def _fold_short_constants(lines: list[Inst]) -> tuple[list[Inst], bool]:
     rewritten = list(lines)
     index = 0
     while index + 1 < len(rewritten):
-        first = _LOAD_U32_FIRST.fullmatch(rewritten[index])
-        if first is None:
+        constant, consumer = _constant_low(rewritten[index]), rewritten[index + 1]
+        # A three-operand consumer must read the constant only as its last operand.
+        if constant is None or not _private_temporary(constant[0], rewritten[index + 2:]) \
+                or len(consumer.args) == 3 and consumer.args[1] == constant[0]:
             index += 1
             continue
-        register = first.group("reg").lower()
-        number = int(register[1:])
-        if number not in _V2_DEAD_SCRATCH:
-            index += 1
-            continue
-        parsed = _constant_ending_at(rewritten, index + 1, register)
-        assert parsed is not None
-        replacement = _fold_consumer(rewritten[index + 1], register, parsed[1])
-        if replacement is None or any(
-            number == int(m.group(1)) for line in rewritten[index + 2:]
-            for m in _V2_REG_TOKEN.finditer(line)
-        ):
-            index += 1
-            continue
-        # The consumer must not also read the constant as its other operand.
-        binary = _V2_BINARY.fullmatch(rewritten[index + 1])
-        if binary is not None and binary.group("left").lower() == register:
+        replacement = _fold_consumer(consumer, *constant)
+        if replacement is None:
             index += 1
             continue
         rewritten[index:index + 2] = replacement
@@ -832,60 +736,50 @@ def _fold_short_constants(lines: list[str]) -> tuple[list[str], bool]:
     return rewritten, rewritten != lines
 
 
-def _logical_moves(lines: list[str]) -> tuple[list[str], bool]:
-    if not _v2_linear(lines):
-        return lines, False
+def _logical_moves(lines: list[Inst]) -> tuple[list[Inst], bool]:
     rewritten = list(lines)
     index = 0
     while index + 1 < len(rewritten):
-        first = _LOAD_U32_FIRST.fullmatch(rewritten[index])
-        keep = _LOAD_U32_KEEP.fullmatch(rewritten[index + 1])
-        if first is None or keep is None \
-                or first.group("reg").lower() != keep.group("reg").lower():
-            index += 1
-            continue
-        register = first.group("reg").lower()
-        parsed = _constant_ending_at(rewritten, index + 2, register)
-        assert parsed is not None
-        if _logical_immediate(parsed[1]):
-            rewritten[index:index + 2] = [f"orr {register}, wzr, #0x{parsed[1]:08x}"]
+        constant = _constant_pair(rewritten, index)
+        if constant is not None and _logical_immediate(constant[1]):
+            rewritten[index:index + 2] = [
+                make("orr", constant[0], "wzr", f"#0x{constant[1]:08x}"),
+            ]
         index += 1
     return rewritten, rewritten != lines
 
 
-def _conditional_register_moves(lines: list[str]) -> tuple[list[str], bool]:
-    if not _v2_linear(lines):
-        return lines, False
+def _conditional_register_moves(lines: list[Inst]) -> tuple[list[Inst], bool]:
     rewritten = list(lines)
     index = 0
-    select = re.compile(
-        rf"^csel (?P<dst>{_REGISTER}), (?P<value>{_REGISTER}), "
-        rf"(?P<old>{_REGISTER}), (?P<cond>eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)$", re.I,
-    )
     while index + 1 < len(rewritten):
-        move = _MOVE_REGISTER.fullmatch(rewritten[index])
-        consumer = select.fullmatch(rewritten[index + 1])
-        if move is None or consumer is None:
-            index += 1
-            continue
-        temporary = move.group("dst").lower()
-        number = int(temporary[1:])
-        if number not in _V2_DEAD_SCRATCH \
-                or consumer.group("value").lower() != temporary \
-                or consumer.group("old").lower() == temporary \
-                or any(number == int(m.group(1)) for line in rewritten[index + 2:]
-                       for m in _V2_REG_TOKEN.finditer(line)):
-            index += 1
-            continue
-        rewritten[index:index + 2] = [
-            f"csel {consumer.group('dst').lower()}, {move.group('src').lower()}, "
-            f"{consumer.group('old').lower()}, {consumer.group('cond').lower()}"
-        ]
+        move, consumer = _word_move(rewritten[index]), rewritten[index + 1]
+        if move is not None and consumer.op == "csel" and len(consumer.args) == 4 \
+                and is_word(*consumer.args[:3]) and consumer.args[1] == move[0] \
+                and consumer.args[2] != move[0] \
+                and _private_temporary(move[0], rewritten[index + 2:]):
+            destination, _value, old, condition = consumer.args
+            rewritten[index:index + 2] = [make("csel", destination, move[1], old, condition)]
         index += 1
     return rewritten, rewritten != lines
 
 
-def _optimize_v2_lines(lines: list[str]) -> tuple[list[str], tuple[str, ...]]:
+# Constant folding can expose a direct-result move, and redirecting a result
+# can in turn expose a shorter constant materialization.
+_V1_PASSES: Final = (
+    ("R1_flags", _remove_redundant_flags),
+    ("R3_addresses", _collapse_addresses),
+    ("R4_results", _direct_result),
+    ("R2_constants", _fold_constants),
+    ("R4_results", _direct_result),
+    ("R2_constants", _shorten_constants),
+)
+
+
+def _optimize_v2_lines(lines: Sequence[str]) -> tuple[list[str], tuple[str, ...]]:
+    insts = list(map(parse, lines))
+    if not _v2_linear(insts):
+        return list(lines), ()
     rules: list[str] = []
     for name, rewrite in (
         ("R6_dead_scratch", _remove_dead_scratch),
@@ -894,7 +788,7 @@ def _optimize_v2_lines(lines: list[str]) -> tuple[list[str], tuple[str, ...]]:
         ("R9_logical_moves", _logical_moves),
         ("R10_conditional_moves", _conditional_register_moves),
     ):
-        lines, changed = rewrite(lines)
+        insts, changed = rewrite(insts)
         if changed:
             rules.append(name)
-    return lines, tuple(rules)
+    return [inst.text for inst in insts], tuple(rules)

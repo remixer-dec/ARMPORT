@@ -8,7 +8,7 @@ from pathlib import Path
 from .errors import InputError
 from .io import read_json, read_jsonl, sha256_file
 from .sr_contract import SR_CONTRACT_ID
-from .sr_ledger import require_identity
+from .io import require_identity
 from .sr_verify_fn import load_function_candidates, measure_function_campaign_exact_pc_gate
 
 

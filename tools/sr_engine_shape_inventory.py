@@ -13,7 +13,7 @@ import threading
 from armport.errors import InputError
 from armport.io import read_json, write_json
 from armport.progress_reporting import ProgressReporter
-from armport.sr_function import EmitLibrary, load_census_instances, load_library_functions
+from armport.sr_program import EmitLibrary, load_census_instances, load_library_functions
 
 
 def source_shapes(record):

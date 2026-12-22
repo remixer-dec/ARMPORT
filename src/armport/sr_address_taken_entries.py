@@ -11,7 +11,8 @@ from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_GRP_CALL, CS_GRP_JUMP
 from capstone import arm
 
 
-def pic_pointer_escapes(pcs, read_word, indirect_calls=()):
+def decode_a32(pcs):
+    """Decode the A32 instructions of one owner, keyed by address."""
     decoder = Cs(CS_ARCH_ARM, CS_MODE_ARM)
     decoder.detail = True
     instructions = {}
@@ -20,6 +21,12 @@ def pic_pointer_escapes(pcs, read_word, indirect_calls=()):
             ins = next(decoder.disasm(pc.encoding, pc.rva), None)
             if ins is not None:
                 instructions[pc.rva] = ins
+    return instructions
+
+
+def pic_pointer_escapes(pcs, read_word, indirect_calls=(), *, instructions=None):
+    if instructions is None:
+        instructions = decode_a32(pcs)
     leaders = {ins.operands[0].imm & ~1 for ins in instructions.values()
                if (ins.group(CS_GRP_CALL) or ins.group(CS_GRP_JUMP))
                and ins.operands and ins.operands[0].type == arm.ARM_OP_IMM}

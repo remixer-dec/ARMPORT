@@ -29,12 +29,10 @@ from armport.sr_b3 import (
     load_target_references,
     load_target_transfers,
 )
-from armport.sr_verify_fn import (
-    load_function_candidates,
-    SR_FUNCTION_INTERCEPT_FUNCTION,
-    SR_FUNCTION_INTERCEPT_IMPORT,
-    SR_FUNCTION_INTERCEPT_SVC,
+from armport.sr_function_abi import (
+    SR_FUNCTION_INTERCEPT_FUNCTION, SR_FUNCTION_INTERCEPT_IMPORT, SR_FUNCTION_INTERCEPT_SVC,
 )
+from armport.sr_verify_fn import load_function_candidates
 from armport.errors import InputError
 from tools.sr_function_pilot_run import execute_remote_batches, summarize_scope
 from tools import sr_function_pilot_run as pilot_runner
@@ -145,9 +143,11 @@ class SrB3PreparationTests(unittest.TestCase):
                                ('sub', reg('sp'), reg('sp'), reg('r3'), ('sp',))))
 
     def test_entry_adapter_batch_enters_through_a32_copy_page(self):
-        from armport.sr_verify_fn import (
-            SR_FUNCTION_ENTRY_ADAPTER_ADDRESS, SR_FUNCTION_INTERCEPT_SENTINEL, SrFunctionBatch,
-            SrFunctionIntercept, SrFunctionPage, encode_function_batch)
+        from armport.sr_function_abi import (
+            SR_FUNCTION_ENTRY_ADAPTER_ADDRESS, SR_FUNCTION_INTERCEPT_SENTINEL,
+            SrFunctionIntercept, SrFunctionPage,
+        )
+        from armport.sr_verify_fn import SrFunctionBatch, encode_function_batch
         code = SrFunctionPage(0x1400_1000, bytes(4096), permissions=5)
         batch = SrFunctionBatch(
             function_id=1, function_entry=0x1400_1001, function_low=0x1400_1000, function_high=0x1400_1008,
@@ -243,7 +243,7 @@ class SrB3PreparationTests(unittest.TestCase):
                          'mixed-arguments-v1')
 
     def test_coverage_variants_preserve_relocated_words(self):
-        from armport.sr_verify_fn import SrFunctionPage
+        from armport.sr_function_abi import SrFunctionPage
         base = 0x14000000
         pages = (SrFunctionPage(base, b'x' * 4096),
                  SrFunctionPage(base + 4096, b'y' * 4096))
@@ -405,7 +405,7 @@ class SrB3PreparationTests(unittest.TestCase):
             client.execute.assert_not_called()
 
     def test_native_owner_source_contract_merges_svc_and_return_sites(self):
-        from armport.sr_verify_fn import SrFunctionIntercept
+        from armport.sr_function_abi import SrFunctionIntercept
         entries = (SrFunctionIntercept(0x1000,1,1,0x1000),
                    SrFunctionIntercept(0x2000,2,1,0x2001),
                    SrFunctionIntercept(0x3000,1,1,0x3000))

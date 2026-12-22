@@ -43,7 +43,8 @@ from .sr_boundary import (
 from .sr_contract import get_sr_contract
 from .sr_forms import run_sr_form_census
 from .sr_funnel import run_static_funnel
-from .sr_function import EmitLibrary, run_sr_emit
+from .sr_function import run_sr_emit
+from .sr_program import EmitLibrary
 from .sr_image import SrGuestImageSpec, run_sr_image
 from .sr_module import build_product_link_kit, load_product_module_inputs
 from .sr_product import load_product_profile, product_image_bases

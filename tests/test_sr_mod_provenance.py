@@ -3,7 +3,8 @@ import copy
 import unittest
 
 from armport.sr_mod_provenance import native_address_origins, NATIVE, UNKNOWN
-from armport.sr_mod_object import plan_builtin, ModObjectError
+from armport.sr_mod_ast import ModObjectError
+from armport.sr_mod_object import plan_builtin
 
 
 def ref(declaration):

@@ -7,8 +7,8 @@ use the original source-ordered cold bodies. No expression is reassociated.
 """
 from collections import Counter, defaultdict
 import heapq
-import re
 from itertools import combinations
+from .sr_a64 import Lane, Vec, lane_copy, parse
 
 from .sr_engine_ir import (
     VECTOR_ARITHMETIC, _gather, _overlap, patchable_region_guard, patchable_region_metadata,
@@ -39,20 +39,21 @@ def _table_gathers(lines, kind):
     finishes. They are dead before those banks receive their final values.
     """
     width, cell = (4,4) if kind=='s' else (2,8)
-    pattern=re.compile(r'dup v(\d+)\.'+str(width)+kind+r', v(\d+)\.'+kind+r'\[(\d+)\]$')
-    insert=re.compile(r'mov v(\d+)\.'+kind+r'\[(\d+)\], v(\d+)\.'+kind+r'\[(\d+)\]$')
+    arrangement=f'{width}{kind}'
+    insts=[parse(line) for line in lines]
     gathers, at = {}, 0
     frequency=Counter()
     while at<len(lines):
-        match=pattern.fullmatch(lines[at])
-        if match is None:
+        inst=insts[at]
+        if (inst.op!='dup' or type(inst.args[0]) is not Vec or inst.args[0].arrangement!=arrangement
+                or type(inst.args[1]) is not Lane or inst.args[1].kind!=kind):
             at+=1;continue
-        target=int(match[1]);values=[(int(match[2]),int(match[3]))]*width
+        target,source=inst.args[0].number,inst.args[1];values=[(source.number,source.index)]*width
         end=at+1
         while end<len(lines):
-            part=insert.fullmatch(lines[end])
-            if part is None or int(part[1])!=target: break
-            values[int(part[2])]=(int(part[3]),int(part[4]));end+=1
+            copy=lane_copy(insts[end])
+            if copy is None or copy[0].kind!=kind or copy[0].number!=target: break
+            values[copy[0].index]=(copy[1].number,copy[1].index);end+=1
         low=min(v for v,_ in values); high=max(v for v,_ in values)
         if end-at>=3 and high-low<4 and high<28:
             key=tuple((v-low)*16+lane*cell+b for v,lane in values for b in range(cell))

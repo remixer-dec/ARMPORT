@@ -5,7 +5,8 @@ import subprocess
 import tempfile
 import unittest
 from armport.io import write_json, sha256_file, stable_digest
-from armport.sr_replay import buffer_record, compare_traces, write_trace
+from armport.sr_replay import compare_traces
+from armport.sr_replay_trace import buffer_record, write_trace
 from armport.sr_replay_payloads import (RAW_END_MAGIC, RAW_HEADER, RAW_ROW, RAW_ROW_MAGIC,
                                        write_payloads, materialize_payloads, load_payloads)
 from armport.sr_replay_reference import prepare_native_reference
@@ -197,7 +198,7 @@ printf("%u %u %u\\n",l.used_mask,l.pointer_mask,l.count);return 0;}''')
         subprocess.run([str(binary),str(trace),str(payload),str(context)],check=True,capture_output=True)
         materialized=self.root/'actual.json'
         self.assertEqual(materialize_payloads(payload,self.p,trace,materialized),dict(decision='PASS',buffers=2,bytes=2))
-        from armport.sr_replay import read_trace
+        from armport.sr_replay_trace import read_trace
         rows=read_trace(trace,self.p); data=load_payloads(materialized,self.p,sha256_file(trace),rows)
         self.assertEqual(data[(1,1,2,'pre')],b'%p'); self.assertEqual(data[(1,2,2,'pre')],b'')
         typed=resolve_format_arguments(rows,self.p,data)

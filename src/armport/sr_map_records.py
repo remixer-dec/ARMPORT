@@ -70,3 +70,31 @@ class MapRecords:
     def __iter__(self) -> Iterator[dict[str, Any]]:
         for owner in self.owners:
             yield from owner
+
+
+def _value_key(value):
+    """Type-exact identity of a JSON-like value (True, 1 and 1.0 stay distinct)."""
+    kind = type(value)
+    if kind is dict:
+        return kind, tuple((key, _value_key(item)) for key, item in value.items())
+    if kind is list or kind is tuple:
+        return kind, tuple(_value_key(item) for item in value)
+    return kind, value
+
+
+def _share_record_values(records, shared):
+    """Make equal record values one object across all chunks, in place.
+
+    Unpickled chunks carry their own copy of every string and nested value
+    (template hashes, peephole/lowering summaries); millions of map records
+    repeat a few thousand of them. Records stay plain dicts with the same
+    content, so every consumer and the serialized map are unchanged. Nested
+    values are only read after emission, never mutated.
+    """
+    for record in records:
+        for key, value in record.items():
+            kind = type(value)
+            if kind is str:
+                record[key] = shared.setdefault(value, value)
+            elif kind is dict or kind is list:
+                record[key] = shared.setdefault(_value_key(value), value)

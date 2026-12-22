@@ -91,32 +91,18 @@ from armport.sr_http_transport import WORKER_TEMPFAIL, is_worker_loss
 from armport.sr_ledger import (
     capture_function_build_binding, read_ledger_libraries, verify_function_build_binding,
 )
+from armport.sr_function_abi import (
+    SR_FUNCTION_COVERAGE_STACK_BUDGET, SR_FUNCTION_COVERAGE_BLOCK_BUDGET,
+    SR_FUNCTION_EVENT_LIMIT, SR_FUNCTION_INTERCEPT_FUNCTION, SR_FUNCTION_INTERCEPT_SVC,
+    SR_FUNCTION_PAGE_EXECUTE, SR_FUNCTION_PAGE_WRITE, SrFunctionIntercept,
+)
 from armport.sr_verify_fn import (
-    SR_FUNCTION_COVERAGE_STACK_BUDGET,
-    SR_FUNCTION_COVERAGE_BLOCK_BUDGET,
-    SR_FUNCTION_EVENT_LIMIT,
-    SR_FUNCTION_INTERCEPT_FUNCTION,
-    SR_FUNCTION_INTERCEPT_SVC,
-    SR_FUNCTION_MAX_EVENTS_PER_VECTOR,
-    SR_FUNCTION_HTTP_OUTPUT_BYTES,
-    SR_FUNCTION_MAX_OUTPUT_BYTES,
-    SR_FUNCTION_PAGE_EXECUTE,
-    SR_FUNCTION_PAGE_WRITE,
-    SrFunctionCandidate,
-    SrFunctionIntercept,
-    SrFunctionHttpClient,
-    add_target_fault_guards,
-    compare_function_results,
-    compare_function_batches,
-    compare_cutoff_prefixes,
-    cutoff_prefix_length,
-    load_observation_contracts,
-    compose_observation_contracts,
-    observation_contract_label,
-    observation_perturbations,
-    encode_function_batch,
-    function_evidence_record,
-    load_function_candidates,
+    SR_FUNCTION_MAX_EVENTS_PER_VECTOR, SR_FUNCTION_HTTP_OUTPUT_BYTES,
+    SR_FUNCTION_MAX_OUTPUT_BYTES, SrFunctionCandidate, SrFunctionHttpClient,
+    add_target_fault_guards, compare_function_results, compare_function_batches,
+    compare_cutoff_prefixes, cutoff_prefix_length, load_observation_contracts,
+    compose_observation_contracts, observation_contract_label, observation_perturbations,
+    encode_function_batch, function_evidence_record, load_function_candidates,
     update_function_batch_coordinates,
 )
 

@@ -14,7 +14,7 @@ from armport.io import stable_digest, write_json
 from armport.sr_e2_native import (compile_native_fixture, native_fixture_status,
                                   ingest_device_capture, prepare_native_fixture,
                                   prepare_scalar_contract, render_device_runner)
-from armport.sr_replay import read_trace, write_trace
+from armport.sr_replay_trace import read_trace, write_trace
 from armport.sr_trace import TraceError, load_trace_plan
 
 

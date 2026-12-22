@@ -6,10 +6,9 @@ instructions end it. A scratch definition invalidates every cached alias of that
 scratch value. Allocation failure keeps the complete original PC body.
 """
 from collections import Counter
-import re
-from .sr_engine_ir import _EXTRACT, _INSERT, _overlap
+from .sr_a64 import Reg, lane_extract, lane_insert, parse, substitute_registers, vector_names
+from .sr_engine_ir import _overlap, lane_home
 
-_REG = re.compile(r'\b([vsdq])(\d+)(?=\b|\.)')
 _SCALAR = frozenset({'fadd', 'fsub', 'fmul', 'fnmul', 'fdiv', 'fabs', 'fneg',
     'fsqrt', 'fmadd', 'fmsub', 'fnmadd', 'fnmsub', 'fcvt', 'fcvtzs', 'fcvtzu',
     'fcvtas', 'fcvtau', 'scvtf', 'ucvtf', 'fmov', 'fcmp', 'fcmpe', 'ldr', 'str'})
@@ -19,28 +18,26 @@ def _shape(lines):
     """Describe every FP use/definition before modifying a template."""
     steps = []
     for text in lines:
-        line = text.partition('//')[0].strip()
-        extract, insert = _EXTRACT.fullmatch(line), _INSERT.fullmatch(line)
+        inst = parse(text)
+        extract, insert = lane_extract(inst), lane_insert(inst)
         if extract:
-            steps.append(('extract', int(extract[2]), (),
-                          (int(extract[3]), extract[1], int(extract[4]))))
+            steps.append(('extract', extract[0].number, (), lane_home(extract[1])))
         elif insert:
-            steps.append(('insert', None, (int(insert[4]),),
-                          (int(insert[1]), insert[2], int(insert[3]))))
+            steps.append(('insert', None, (insert[1].number,), lane_home(insert[0])))
         else:
-            registers = list(_REG.finditer(line))
+            registers = vector_names(text)
             if not registers:
                 steps.append(('plain', None, (), None))
                 continue
-            opcode, _, operands = line.partition(' ')
             # Guest vector reads/writes require lane-aware handling. Unknown
             # shapes keep their original code and terminate the cache.
-            if (opcode not in _SCALAR or any(m[1] not in {'s', 'd'}
-                    or not 16 <= int(m[2]) <= 23 for m in registers)):
+            if (inst.op not in _SCALAR or any(kind not in {'s', 'd'} or not 16 <= number <= 23
+                                              for kind, number in registers)):
                 return None
-            destination = re.match(r'[sd](\d+)(?:,|$)', operands)
-            writes = int(destination[1]) if destination and opcode not in {'str', 'fcmp', 'fcmpe'} else None
-            reads = tuple(int(m[2]) for m in registers[(1 if writes is not None else 0):])
+            target = inst.args[0]
+            writes = (target.number if type(target) is Reg and target.kind in 'sd'
+                      and inst.op not in {'str', 'fcmp', 'fcmpe'} else None)
+            reads = tuple(number for _, number in registers[(1 if writes is not None else 0):])
             steps.append(('scalar', writes, reads, None))
     return steps
 
@@ -212,17 +209,19 @@ def rewrite_scalar_region(lines, cache, pool, *, fixed_homes=None, diagnostics=N
                 # Replacement is positional: an in-place source may refer
                 # to the old register, while its destination gets a new one.
                 first = True
-                def rename(match):
+                def rename(kind, number):
                     nonlocal first
-                    number = int(match[2])
+                    if kind not in 'vsdq':
+                        return f'{kind}{number}'
                     out = assigned if first else mapping.get(number, number)
                     first = False
-                    return match[1]+str(out)
+                    return f'{kind}{out}'
             else:
-                def rename(match):
-                    number = int(match[2])
+                def rename(kind, number):
                     # The first operand of an insert is a guest home.
-                    return match[0] if number < 16 else match[1]+str(mapping.get(number, number))
+                    if kind not in 'vsdq' or number < 16:
+                        return f'{kind}{number}'
+                    return f'{kind}{mapping.get(number, number)}'
             view = fixed_view(home) if kind == 'insert' else None
             split = split_double(home) if kind == 'insert' else None
             if (kind == 'insert' and view is None and split is None
@@ -252,8 +251,7 @@ def rewrite_scalar_region(lines, cache, pool, *, fixed_homes=None, diagnostics=N
                 else:
                     removed += 1
             else:
-                code, comment_marker, comment = line.partition('//')
-                rewritten.append(_REG.sub(rename, code)+comment_marker+comment)
+                rewritten.append(substitute_registers(line, rename))
             if kind == 'insert':
                 for alias in list(cache):
                     if _overlap(alias, home):

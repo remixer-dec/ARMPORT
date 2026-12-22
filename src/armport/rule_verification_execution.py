@@ -48,14 +48,9 @@ from .rule_verification_adapter import (
     RuleVerificationBoundaryAdapter,
 )
 from .verification_boundary import (
-    BoundaryObservation,
-    ExecutionRequest,
-    ProjectedState,
-    ProjectedStateComponent,
-    StateComponentClass,
-    VerificationBoundaryError,
-    execute_verification_case,
+    ProjectedState, ProjectedStateComponent, StateComponentClass, VerificationBoundaryError,
 )
+from .verification_execution import BoundaryObservation, ExecutionRequest, execute_verification_case
 from .verification_evidence import promotion_proof_is_complete
 
 
@@ -631,7 +626,7 @@ def _direct_rule_execution_bytes(
 
 
 def _new_observation_validator() -> Any:
-    from .verification_boundary import BoundaryObservationValidator
+    from .verification_execution import BoundaryObservationValidator
 
     return BoundaryObservationValidator()
 

@@ -13,7 +13,8 @@ from armport.cli import EXIT_INPUT, _emit_library_spec, main
 from armport.errors import InputError
 from armport.io import read_json, write_json
 from armport.sr_contract import serialize_sr_contract
-from armport.sr_function import EmitLibrary, run_sr_emit
+from armport.sr_function import run_sr_emit
+from armport.sr_program import EmitLibrary
 from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases
 from armport.sr_project import (
     init_sr_project, inspect_sr_project, list_sr_projects, load_sr_project,

@@ -22,24 +22,10 @@ from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_LITTLE_ENDIAN, CS_MODE_TH
 from capstone import arm_const as A
 
 from .sr_decode import (
-    CONDITIONS,
-    Coproc,
-    Decoded,
-    ElementList,
-    Imm,
-    Mem,
-    Reg,
-    RegList,
-    Scalar,
-    Shifted,
-    SysReg,
-    Target,
-    UnsupportedEncoding,
-    VReg,
-    VRegList,
-    decode,
-    thumb_it_prefix,
+    CONDITIONS, Coproc, Decoded, Imm, Mem, Reg, RegList, Shifted, SysReg, Target,
+    UnsupportedEncoding, decode, thumb_it_prefix,
 )
+from .sr_decode_types import ElementList, Scalar, VReg, VRegList
 
 
 SR_DECODE_CONSENSUS_SCHEMA_VERSION = 1

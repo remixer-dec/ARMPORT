@@ -8,12 +8,14 @@ The enclosing rejected interpretation and all existing packets stay intact.
 from bisect import bisect_right
 
 from .errors import InputError
-from .extract import (_a32_immediate_control_target, _thumb_immediate_control_target,
-    _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols, _executable_sections,
-    _extract_function, _hidden_name, _load_dependencies)
-from .extract_decode import (_a32_indirect_load_call_target,
-    _a32_pc_to_lr_call_predecessor, _decode_reachable)
-from .extract_elf import _collect_relocations, _collect_symbols
+from .extract_decode import _decode_reachable
+from .extract_elf import (
+    _arm_architecture_contract, _collect_address_relocations, _collect_relocations, _collect_symbols,
+    _executable_sections, _hidden_name, _load_dependencies, collect_plt_symbols,
+)
+from .extract_function import _extract_function
+from .extract_idioms import _a32_indirect_load_call_target, _a32_pc_to_lr_call_predecessor
+from .extract_instructions import _a32_immediate_control_target, _thumb_immediate_control_target
 from .extract_models import _Entry, _Symbol
 
 

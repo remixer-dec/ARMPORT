@@ -811,11 +811,11 @@ class LibraryLayout(unittest.TestCase):
     D16 = ['vmov d16, r0, r1', 'vmov r0, r1, d16', 'bx lr']
 
     def emit(self, directory, functions, *, workers=1, gate=None, cache=None, name='out',
-             carry_over=None):
+             carry_over=None, runtime_baseline_dir=None):
         from armport import sr_function
         from armport.sr_decode import decode
         from armport.sr_emission_options import EmissionOptions
-        from armport.sr_function import _Function, _Pc
+        from armport.sr_program import _Function, _Pc
         from armport.sr_template_core import TemplateInstance
         owners, census = [], {}
         for ordinal, program in enumerate(functions):
@@ -849,8 +849,24 @@ class LibraryLayout(unittest.TestCase):
                 side_effect=lambda path, **_: BoundedWorkCache(path, reserve_bytes=0)))
             summary = sr_function.emit_library(library, directory / name, workers=1,
                                                emission_workers=workers, options=policy,
-                                               static_cache_root=cache, carry_over=carry_over)
+                                               static_cache_root=cache, carry_over=carry_over,
+                                               runtime_baseline_dir=runtime_baseline_dir)
         return summary, directory / name / library.name
+
+    def test_preserved_baseline_owner_is_recorded_as_packed(self):
+        from dataclasses import replace
+
+        def preserve(items, _baseline, function_dir=None, progress=None):
+            text = items[0].text + 'ldr s8, [x12]\n'
+            return [replace(items[0], text=text, imports=None), *items[1:]], {'preserved_owners': 1}
+
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch('armport.sr_runtime_owner_baseline.preserve_runtime_owners', preserve):
+            directory = Path(temporary)
+            summary, _ = self.emit(directory, self.FUNCTIONS, cache=directory / 'cache',
+                                   runtime_baseline_dir=directory / 'baseline')
+        self.assertEqual(summary['runtime_baseline_preservation'], {'preserved_owners': 1})
+        self.assertEqual(summary['vfp_layout']['packed_owners'], ['fixture-0'])
 
     def test_carry_over_reemits_only_functions_the_change_can_affect(self):
         from armport import sr_function
@@ -869,7 +885,7 @@ class LibraryLayout(unittest.TestCase):
             bind(cache, *args, **kwargs)
             cache.binding = {**cache.binding, 'source': 'later-translator'}
 
-        emit = sr_function._FunctionEmitter.emit
+        emit = sr_function.FunctionEmitter.emit
         emitted = []
 
         def counted(emitter):
@@ -889,7 +905,7 @@ class LibraryLayout(unittest.TestCase):
                     ('cached', dict(sample_percent=0, current=True), []))
             for name, settings, expected in runs:
                 with self.subTest(name), patch.object(FunctionEmissionCache, '__init__', later), \
-                        patch.object(sr_function._FunctionEmitter, 'emit', counted):
+                        patch.object(sr_function.FunctionEmitter, 'emit', counted):
                     emitted.clear()
                     summary, output = self.emit(directory, functions, cache=cache, name=name,
                                                 carry_over={**change, **settings})
@@ -940,7 +956,7 @@ class LibraryLayout(unittest.TestCase):
                 # The refusal and the packed owners were published: the next run
                 # restores them without emitting.
                 from armport import sr_function
-                with patch.object(sr_function._FunctionEmitter, 'emit',
+                with patch.object(sr_function.FunctionEmitter, 'emit',
                                   side_effect=AssertionError('emitted')):
                     again, replay = self.emit(directory, (*self.FUNCTIONS, self.D16),
                                               workers=workers, cache=cache, name='again')

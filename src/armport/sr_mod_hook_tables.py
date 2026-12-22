@@ -5,7 +5,7 @@ compiler environment. Unknown values and mutable tables remain errors.
 """
 import re
 
-from .sr_mod_object import ModObjectError, canonical_type, constant_integer, nodes, one_reference
+from .sr_mod_ast import ModObjectError, canonical_type, constant_integer, nodes, one_reference
 from .sr_mod_patch_declarations import closed_compiler_bindings
 
 

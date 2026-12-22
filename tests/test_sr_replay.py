@@ -15,8 +15,8 @@ from armport.cli import main
 from armport.io import sha256_file, stable_digest, write_json
 from armport.sr_boundary import load_boundary_ledger
 from armport.sr_e2_gate import run_synthetic_gate
-from armport.sr_replay import (ReplaySession, buffer_record, build_replay_plan,
-                              compare_traces, read_trace, write_trace)
+from armport.sr_replay import ReplaySession, build_replay_plan, compare_traces
+from armport.sr_replay_trace import buffer_record, read_trace, write_trace
 from armport.sr_thunkgen import ThunkDataInputs, generate_thunk_kit
 from armport.sr_trace import HEADER, PLAN_SCHEMA, RECORD, TraceError, load_trace_plan, write_replay_capture_kit
 from armport.sr_trace_overlay import (TRACE_MACRO, audit_product_replay_cohort, compile_trace_overlay,

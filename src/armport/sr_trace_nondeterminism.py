@@ -8,8 +8,9 @@ from collections import Counter
 from pathlib import Path
 
 from .io import read_json, sha256_file, stable_digest
-from .sr_replay import _difference, _Pointers, build_replay_plan, read_trace
-from .sr_trace import EVENT_NAMES, TraceError, _compare_runs, _pointer_class, load_trace_plan
+from .sr_replay_trace import _difference, _Pointers, read_trace
+from .sr_trace import TraceError, _pointer_class, load_trace_plan
+from .sr_replay_payloads import load_payloads
 
 
 def build_output_mask(plan_path, sources, *, scenario, source_payloads=None):
@@ -21,7 +22,6 @@ def build_output_mask(plan_path, sources, *, scenario, source_payloads=None):
     rows = [read_trace(Path(p), plan) for p in sources]
     formats = plan.get('replay_capture', {}).get('pre_format_payloads') is True
     if formats:
-        from .sr_replay_payloads import load_payloads
         from .sr_variadic import resolve_format_arguments
         if source_payloads is None or len(source_payloads) != 2:
             raise TraceError('SR_E2_MASK_SOURCES: both authenticated source format payloads required')
@@ -89,27 +89,3 @@ def load_output_mask(path, plan_path, reference):
     if mask != expected or sha256_file(Path(reference)) not in {s['sha256'] for s in mask['sources']}:
         raise TraceError('SR_E2_MASK_BINDING: mask, plan or source evidence differs')
     return mask['fields']
-
-
-def build_alignment_replay(plan_path, reference, symbols, *, output_mask_path,
-                           alignment_required=False, adapters=None):
-    """L4 replay admission only after alignment needs it, within source scope.
-
-    The mask binds the two frozen source captures, including differences which
-    could not establish output masks. Generic E2 replay callers keep their
-    existing contract; L4 adds its scope to the same replay-plan identity.
-    """
-    if alignment_required is not True or not symbols:
-        raise TraceError('SR_L4_REPLAY_NEED: record-only first; explicit alignment need required')
-    load_output_mask(output_mask_path, plan_path, reference)
-    mask = read_json(Path(output_mask_path))
-    plan = load_trace_plan(Path(plan_path))
-    sources = [Path(item['path']) for item in mask['sources']]
-    eligible = sorted(set(_compare_runs(*sources, plan)['imports']) - set(EVENT_NAMES.values()))
-    if not set(symbols).issubset(eligible):
-        raise TraceError('SR_L4_REPLAY_SCOPE: imports must belong to frozen source nondeterminism set')
-    replay = build_replay_plan(Path(plan_path), Path(reference), symbols, adapters=adapters)
-    replay['l4_scope'] = dict(scenario=mask['scenario'], source_mask_id=mask['mask_id'],
-                            eligible_imports=eligible, alignment_required=True)
-    replay['replay_plan_id'] = stable_digest({k: v for k, v in replay.items() if k != 'replay_plan_id'})
-    return replay

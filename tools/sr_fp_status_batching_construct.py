@@ -13,7 +13,9 @@ from armport.errors import InputError
 from armport.io import read_json, sha256_file, stable_digest, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.sr_emission_options import EmissionOptions
-from armport.sr_function import EmitLibrary, emit_library, require_current_frame_policy
+from armport.sr_function import emit_library
+from armport.sr_private_frames import require_current_frame_policy
+from armport.sr_program import EmitLibrary
 from armport.sr_guest_optimizations import fp_status_product
 from armport.sr_qualification_source import construction_config, require_current_baseline, require_translator_digest, translator_digest
 from armport.sr_range_optimizer_gate import run_range_optimizer_emission_gate

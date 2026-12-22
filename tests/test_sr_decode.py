@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import shutil
 import tempfile
 import unittest
@@ -8,23 +7,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from armport.io import write_gzip_jsonl
-from armport.sr_decode import (
-    ElementList,
-    Imm,
-    Mem,
-    Reg,
-    RegList,
-    Scalar,
-    Shifted,
-    Target,
-    UnsupportedEncoding,
-    VReg,
-    decode,
-)
+from armport.sr_decode import Imm, Mem, Reg, RegList, Shifted, Target, UnsupportedEncoding, decode
+from armport.sr_decode_types import ElementList, Scalar, VReg
 from armport.sr_decode_consensus import consensus_for_instance, template_depends_on_disagreement
 from armport.sr_decode_gate import run_decode_gate
 from armport.sr_decode_gnu import compare_with_gnu
-from armport.sr_decode_records import decode_record, encode_record
 from armport.sr_template_core import (
     TemplateContext,
     TemplateInstance,
@@ -48,18 +35,6 @@ def t32(first: int, second: int, address: int = 0x1000_1000):
 
 
 class A32DataProcessingTests(unittest.TestCase):
-    def test_prepared_record_round_trip_preserves_control_and_nested_operands(self):
-        values = (
-            a32(0xE3A004FF), a32(0xE92D40F0), a32(0xE59F0020),
-            a32(0xEB000002), t32(0xF8DF, 0xF004),
-            decode("T16", bytes.fromhex("0120"), 0x1000, "eq"),
-            "unsupported encoding",
-        )
-        wire = json.loads(json.dumps([encode_record(value) for value in values]))
-        self.assertEqual(tuple(map(decode_record, wire)), values)
-        with self.assertRaises(ValueError):
-            decode_record({"Decoded": []})
-
     def test_s_bit_is_exact_for_carry_consumers(self) -> None:
         self.assertFalse(a32(0xE0A00001).setflags)  # adc r0, r0, r1
         self.assertTrue(a32(0xE0B00001).setflags)  # adcs r0, r0, r1

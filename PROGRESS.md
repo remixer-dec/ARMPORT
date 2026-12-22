@@ -1,3 +1,12 @@
+# One parsed A64 instruction, and smaller modules — 2026-12-22
+
+- The passes that rewrite emitted assembly each matched instruction text with their own regular expressions. They now share `sr_a64.parse`, and `sr_a64.instruction_facts` is the only place that states register effects.
+- `sr_function` is split into `sr_program` (source model), `sr_emitter`, `sr_transfers`, `sr_function_facts`, `sr_body_finish`, `sr_assembly` and `sr_private_frames`. `extract_decode` is split into `extract_walk`, `extract_idioms`, `extract_instructions` and `extract_function`. `scan_elf` is now `_ModuleScan` with three steps; decode workers stop after discovery.
+- No module imports itself back, at load or inside a function. Shared definitions are in `sr_decode_types`, `sr_function_abi`, `sr_replay_trace`, `sr_mod_ast` and `verification_execution`. Import a name from the module that defines it.
+- The mod SDK has no `sr_mod_ast.py`; `sr_mod_sdk_export` folds it into the SDK's `sr_mod_object.py`, so the exported files do not change.
+- The function emission cache key covers these modules, so the first emission from this commit re-emits every function.
+- Checked against the previous code: extraction of 12 sample libraries and 6 corrupted copies; census and emission of 5 Thumb sample libraries (48,202 PCs) and of the first 400 UE3 functions (15,409 PCs). All identical.
+
 # Endless functions no longer stop the campaign — 2026-12-22
 
 - `sr_function_pilot_run` stopped when every input of a function spent the local block budget in a loop without calls. DMTest function 4263 (`hidden_ab302e78da51`) doubles a size read from memory; the bounded fixture's zeroed heap keeps it at 0. Such a function is now searched again with the seeded fixture (`endless_input_fixture` in its evidence).

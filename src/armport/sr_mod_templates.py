@@ -1,5 +1,5 @@
 """Concrete compiler instantiations and statically closed resolver helpers."""
-from .sr_mod_object import ModObjectError, nodes, constant_integer
+from .sr_mod_ast import ModObjectError, canonical_type, constant_integer, nodes, span, strip_casts
 
 
 def concrete_nodes(node):
@@ -90,9 +90,8 @@ def static_game_offsets(expression, owner, rows, declarations):
     body = next((n for n in function.get('inner', ()) if n.get('kind') == 'CompoundStmt'), {})
     if len(body.get('inner', ())) != 1 or body['inner'][0].get('kind') != 'ReturnStmt':
         raise ModObjectError('PURE_GAME_RESOLVER_HELPER_REQUIRED')
-    from .sr_mod_field_accessors import strip
-    returned = strip(body['inner'][0].get('inner', [{}])[0])
-    target = strip(owner.get('inner', [{}])[0])
+    returned = strip_casts(body['inner'][0].get('inner', [{}])[0])
+    target = strip_casts(owner.get('inner', [{}])[0])
     if returned is not owner or target.get('kind') != 'CXXMemberCallExpr' or target.get('inner', [{}])[0].get('name') != 'resolve_built_in_game_function':
         raise ModObjectError('PURE_GAME_RESOLVER_HELPER_REQUIRED')
     parameters = [n for n in function.get('inner', ()) if n.get('kind') == 'ParmVarDecl']
@@ -115,18 +114,17 @@ def static_game_offsets(expression, owner, rows, declarations):
 
 def data_resolver_arguments(rows):
     """Find pure SDK data wrappers and their forwarded offset/span parameters."""
-    from .sr_mod_field_accessors import strip
     result = {}
     for function in rows:
         if function.get('kind') != 'FunctionDecl': continue
         parameters = [n for n in function.get('inner', ()) if n.get('kind') == 'ParmVarDecl']
         body = next((n for n in function.get('inner', ()) if n.get('kind') == 'CompoundStmt'), {})
         if len(body.get('inner', ())) != 1 or body['inner'][0].get('kind') != 'ReturnStmt': continue
-        call = strip(body['inner'][0].get('inner', [{}])[0])
+        call = strip_casts(body['inner'][0].get('inner', [{}])[0])
         if call.get('kind') != 'CXXMemberCallExpr' or len(call.get('inner', ())) != 5 or call['inner'][0].get('name') != 'resolve_built_in_game_data': continue
         indices = []
         for argument in call['inner'][3:]:
-            reference = strip(argument).get('referencedDecl', {}).get('id')
+            reference = strip_casts(argument).get('referencedDecl', {}).get('id')
             matches = [i for i, p in enumerate(parameters) if p.get('id') == reference]
             if len(matches) != 1: break
             indices.append(matches[0])
@@ -138,15 +136,13 @@ def resolver_helper_call(cast, rows, declarations):
     """Offsets of `cast(helper(args))` where helper is a pure game-function
     resolver: `return runtime.resolve_built_in_game_function(owner, lib, x)`.
     Returns (member call, offsets) or None."""
-    from .sr_mod_field_accessors import strip
-    from .sr_mod_object import constant_integer
-    operand = strip(cast.get('inner', [{}])[0])
+    operand = strip_casts(cast.get('inner', [{}])[0])
     arguments = operand.get('inner', [])[1:]
     if operand.get('kind') == 'CXXOperatorCallExpr' and len(operand.get('inner', ())) >= 2:
         arguments = operand['inner'][2:]  # a lambda: callee, object, arguments
     elif operand.get('kind') != 'CallExpr' or not operand.get('inner'):
         return None
-    callee = strip(operand['inner'][0])
+    callee = strip_casts(operand['inner'][0])
     if callee.get('kind') != 'DeclRefExpr' or callee.get('referencedDecl', {}).get('kind') not in ('FunctionDecl', 'CXXMethodDecl'):
         return None
     function = next((row for row in rows if row.get('kind') in ('FunctionDecl', 'CXXMethodDecl') and
@@ -157,7 +153,7 @@ def resolver_helper_call(cast, rows, declarations):
     body = next(n for n in function['inner'] if n.get('kind') == 'CompoundStmt')
     if len(body.get('inner', ())) != 1 or body['inner'][0].get('kind') != 'ReturnStmt':
         return None
-    member = strip(body['inner'][0].get('inner', [{}])[0])
+    member = strip_casts(body['inner'][0].get('inner', [{}])[0])
     if member.get('kind') != 'CXXMemberCallExpr' or len(member.get('inner', ())) != 4 or \
             member['inner'][0].get('name') != 'resolve_built_in_game_function':
         return None
@@ -172,7 +168,6 @@ def resolver_helper_call(cast, rows, declarations):
 
 def resolver_helper_members(rows):
     """Member calls that are the whole body of a pure resolver helper."""
-    from .sr_mod_field_accessors import strip
     result = set()
     for function in rows:
         # A lambda's body is dumped twice: in its call operator and in the
@@ -182,7 +177,7 @@ def resolver_helper_members(rows):
         body = next((n for n in function.get('inner', ()) if n.get('kind') == 'CompoundStmt'), None)
         if not body or len(body.get('inner', ())) != 1 or body['inner'][0].get('kind') != 'ReturnStmt':
             continue
-        member = strip(body['inner'][0].get('inner', [{}])[0])
+        member = strip_casts(body['inner'][0].get('inner', [{}])[0])
         if member.get('kind') == 'CXXMemberCallExpr' and member.get('inner', [{}])[0].get('name') == 'resolve_built_in_game_function':
             result.add(id(member))
     return result
@@ -196,8 +191,6 @@ def code_value_resolver_edits(rows, source_bytes, source):
     Escaped helpers, side effects, pointer dereferences and callable uses do
     not establish this contract and remain subject to ordinary admission.
     """
-    from .sr_mod_field_accessors import strip
-    from .sr_mod_object import canonical_type, span
     parents = {id(child): row for row in rows for child in row.get('inner', ())}
     edits, excluded = [], set()
     for function in rows:
@@ -207,16 +200,16 @@ def code_value_resolver_edits(rows, source_bytes, source):
         statements = body.get('inner', ())
         if len(statements) != 1 or statements[0].get('kind') != 'ReturnStmt':
             continue
-        returned = strip(statements[0].get('inner', [{}])[0])
+        returned = strip_casts(statements[0].get('inner', [{}])[0])
         if (returned.get('kind') not in ('CXXReinterpretCastExpr', 'CStyleCastExpr')
                 or canonical_type(returned).replace(' ', '') != 'void*'
                 or len(returned.get('inner', ())) != 1):
             continue
-        member = strip(returned['inner'][0])
+        member = strip_casts(returned['inner'][0])
         if (member.get('kind') != 'CXXMemberCallExpr' or len(member.get('inner', ())) != 4
                 or member['inner'][0].get('name') != 'resolve_built_in_game_function'):
             continue
-        owner, library = map(strip, member['inner'][1:3])
+        owner, library = map(strip_casts, member['inner'][1:3])
         if (owner.get('kind') not in ('DeclRefExpr', 'StringLiteral')
                 or library.get('kind') != 'DeclRefExpr'):
             continue
@@ -225,7 +218,7 @@ def code_value_resolver_edits(rows, source_bytes, source):
         if library_text not in (b'modframework::kGameLibrary', b'::modframework::kGameLibrary'):
             continue
         parameters = [n for n in function.get('inner', ()) if n.get('kind') == 'ParmVarDecl']
-        offset = strip(member['inner'][3])
+        offset = strip_casts(member['inner'][3])
         indices = [i for i, p in enumerate(parameters)
                    if offset.get('referencedDecl', {}).get('id') == p.get('id')]
         if len(parameters) != 1 or indices != [0]:

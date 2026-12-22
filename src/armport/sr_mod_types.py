@@ -3,8 +3,8 @@
 A resource family must refer to the same declaration as the global Android SDK
 probe in the same compiler invocation. Spelling alone never grants handle ABI.
 """
-from .sr_mod_object import (HOOK_REGISTRATION_PAIRS, ModObjectError, canonical_type, hook_arguments, nodes,
-                            one_reference, supported_type)
+from .sr_mod_ast import ModObjectError, canonical_type, nodes, one_reference, supported_type
+from .sr_mod_object import HOOK_REGISTRATION_PAIRS, hook_arguments
 from .sr_marshal import _HANDLE_ENUM
 from .sr_mod_templates import executable_nodes, static_game_offsets
 
@@ -227,7 +227,7 @@ def bind_native_contract(plan, root, abi_types):
     forwarding body and distinct source/native adapters.
     """
     import re
-    from .sr_mod_object import constant_integer
+    from .sr_mod_ast import constant_integer
     rows = list(executable_nodes(root))
     functions = {}
     function_ids = {row['id']: row for row in rows if (row.get('kind') == 'FunctionDecl' or

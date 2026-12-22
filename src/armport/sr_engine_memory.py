@@ -8,7 +8,8 @@ bodies. This pass never moves a transfer across another source instruction.
 from collections import Counter
 
 from .sr_engine_ir import patchable_region_guard, patchable_region_metadata, region_cold_label
-from .sr_decode import Mem, VReg
+from .sr_decode import Mem
+from .sr_decode_types import VReg
 from .sr_engine_labels import clone_private_labels
 from .sr_range_optimizer import count_instructions
 

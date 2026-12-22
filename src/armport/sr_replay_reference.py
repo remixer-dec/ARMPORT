@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Sequence
 
 from .io import sha256_file, write_json
-from .sr_replay import read_trace, scalar_replay_reason, trace_imports
+from .sr_replay import scalar_replay_reason
+from .sr_replay_trace import read_trace, trace_imports
 from .sr_replay_adapters import SCALAR_CLASSES
 from .sr_replay_payloads import load_payloads, required_payload_keys
 from .sr_trace import EVENT_NAMES, TraceError, load_trace_plan, _LENGTH_KIND

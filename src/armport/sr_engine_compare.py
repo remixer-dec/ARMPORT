@@ -2,6 +2,8 @@
 from collections import Counter
 import re
 
+from .sr_a64 import flags_saved, parse
+
 from .sr_engine_ir import patchable_region_guard, patchable_region_metadata, region_cold_label
 from .sr_decode import SysReg
 from .sr_engine_labels import clone_private_labels
@@ -10,7 +12,6 @@ from .sr_instruction_optimizer import optimize_instruction
 from .sr_range_optimizer import _NZCV_PRESERVING_OPS, count_instructions
 
 _OBSERVER = ('ldr w11, [x15, #0]', 'msr nzcv, x11')
-_PUBLISH = re.compile(r'mrs (x(?:1[1-3])), nzcv$')
 
 
 def apsr_observer(instruction):
@@ -37,10 +38,9 @@ def flag_compare(instruction, lines):
                                  for line in code):
         return False
     tail = tuple(code[compares[0]+1:])
-    published = _PUBLISH.fullmatch(tail[0]) if tail else None
-    if published is None:
+    flags = flags_saved(parse(tail[0])) if tail else None
+    if flags not in {11, 12, 13}:
         return False
-    flags = published[1][1:]
     merged = ((f'orr w12, w12, w{flags}', 'str w12, [x15, #0]'),
               (f'bfxil w{flags}, w12, #0, #28', f'str w{flags}, [x15, #0]'))
     return (any(tail[at:at+2] in merged for at in range(len(tail)-1))

@@ -12,14 +12,14 @@ from typing import Any, Sequence
 from bisect import bisect_left
 
 from .errors import InputError
-from .extract import (
-    _a32_immediate_control_target, _thumb_immediate_control_target,
-    _admit_reachable_with_deferred_unreachable, _arm_architecture_contract,
-    _collect_address_relocations, _executable_sections, _extract_function,
-    _hidden_name, _load_dependencies, _collect_relocated_code_pointer_seeds,
-)
 from .extract_decode import _decode_reachable
-from .extract_elf import _collect_relocations, _collect_symbols, _collect_exidx_seeds
+from .extract_elf import (
+    _arm_architecture_contract, _collect_address_relocations, _collect_exidx_seeds,
+    _collect_relocated_code_pointer_seeds, _collect_relocations, _collect_symbols, _executable_sections,
+    _hidden_name, _load_dependencies, collect_plt_symbols,
+)
+from .extract_function import _admit_reachable_with_deferred_unreachable, _extract_function
+from .extract_instructions import _a32_immediate_control_target, _thumb_immediate_control_target
 from .extract_models import _Symbol
 from .io import stable_digest
 
@@ -110,7 +110,6 @@ class DirectCallRecoveryIndex:
         if self._metadata is None:
             _, st, rt = self.types
             symbols, zero, mappings, names = _collect_symbols(self.elf, st)
-            from .extract_elf import collect_plt_symbols
             known_names = {**names, **collect_plt_symbols(self.elf, rt, st)}
             relocations = _collect_relocations(self.elf, rt, st)
             addresses = _collect_address_relocations(self.elf, rt, st)

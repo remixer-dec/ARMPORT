@@ -21,7 +21,8 @@ from unittest.mock import patch
 
 from armport.io import write_json
 from armport.sr_target_fn import NativeFunctionTargetRunner, build_native_function_target
-from armport.sr_verify_fn import SrFunctionBatch, SrFunctionHttpClient, SrFunctionIntercept, SrFunctionPage, encode_function_batch
+from armport.sr_function_abi import SrFunctionIntercept, SrFunctionPage
+from armport.sr_verify_fn import SrFunctionBatch, SrFunctionHttpClient, encode_function_batch
 try:
     from .sr_function_worker_canary import FUNCTION_PAGE, STACK, HEAP, SENTINEL, page
     from .sr_function_pilot_run import compare_batches

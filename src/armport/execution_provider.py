@@ -18,31 +18,14 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 from .io import stable_digest
 from .verification_boundary import (
-    AbiDeclaration,
-    ByteRange,
-    BoundaryObservation,
-    ExecutionRequest,
-    FrozenTarget,
-    MappedImageRegion,
-    LogicalMemoryRequirement,
-    MemoryRequirement,
-    ProjectedState,
-    ProjectedStateComponent,
-    RegionMapping,
-    RelocationRequirement,
-    RuntimeBinding,
-    RuntimeRequirement,
-    SourceImage,
-    SourceInstructionRange,
-    SourceRegion,
-    StateComponentClass,
-    StateComponentDeclaration,
-    StateProjectionDeclaration,
-    TargetEntry,
-    TranslationRegion,
-    TypedExit,
-    VerificationCaseResult,
-    VerificationBoundaryError,
+    AbiDeclaration, ByteRange, FrozenTarget, MappedImageRegion, LogicalMemoryRequirement,
+    MemoryRequirement, ProjectedState, ProjectedStateComponent, RegionMapping,
+    RelocationRequirement, RuntimeRequirement, SourceImage, SourceInstructionRange,
+    SourceRegion, StateComponentClass, StateComponentDeclaration, StateProjectionDeclaration,
+    TargetEntry, TranslationRegion, TypedExit, VerificationBoundaryError,
+)
+from .verification_execution import (
+    BoundaryObservation, ExecutionRequest, RuntimeBinding, VerificationCaseResult,
 )
 
 

@@ -10,7 +10,12 @@ import signal
 import struct
 
 from .errors import InputError
-from .sr_decode import decode, ElementList, Mem, UnsupportedEncoding
+from .sr_decode import decode, Mem, UnsupportedEncoding
+from .sr_decode_types import ElementList
+from .sr_function_abi import (
+    SR_FUNCTION_ABI_VERSION, SR_FUNCTION_GENERATED_CONTENT, SR_FUNCTION_GUARD_CONTENT,
+    SR_FUNCTION_INPUT_MAGIC,
+)
 
 STORE_ABORT_MEMORY_POLICY = "armv7-source-bound-neon-store-abort-memory-v1"
 
@@ -33,8 +38,6 @@ def neon_store_abort_contract(batch, observation, *, isa):
     ISA must come from decoded source ownership, never from instruction bytes.
     The original batch supplies the immutable executable instruction bytes.
     """
-    from .sr_verify_fn import (SR_FUNCTION_INPUT_MAGIC, SR_FUNCTION_ABI_VERSION,
-        SR_FUNCTION_GUARD_CONTENT, SR_FUNCTION_GENERATED_CONTENT)
     if isa!='A32' or observation.outcome!=3 or observation.signal_number!=signal.SIGSEGV:
         raise InputError('SR_ABORT_CONTRACT: unsupported ISA or exception')
     if len(batch)<128:

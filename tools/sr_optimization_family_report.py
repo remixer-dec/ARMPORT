@@ -23,9 +23,16 @@ from armport.sr_contract import get_sr_contract
 from armport.sr_fp_liveness import library_status_proof
 from armport.sr_verify_region_cfg import regional_branch_bindings
 from armport.sr_verify_struct import _expected_product_control_lines
-from armport.sr_function import (EmitLibrary, _FunctionEmitter, _Resolver,
-    _attach_host_ranges, attach_landing_pads, load_census_instances,
-    load_library_functions, product_registry)
+from armport.sr_assembly import _attach_host_ranges
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import (
+    EmitLibrary,
+    _Resolver,
+    attach_landing_pads,
+    load_census_instances,
+    load_library_functions,
+)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.sr_optimization_delivery_report import OWNERS, object_counts
 
@@ -152,7 +159,7 @@ def main():
         discovered = 0
         report('Discover owner control transfers', 45)
         for owner_index, owner in enumerate(selected.values()):
-            emitter = _FunctionEmitter(resolver, owner, census, registry, contract)
+            emitter = FunctionEmitter(resolver, owner, census, registry, contract)
             owner_pcs = len(owner.pcs)
             emitter.discover(progress_callback=lambda done, total, offset=discovered:
                 report('Discover owner control transfers',
@@ -165,7 +172,7 @@ def main():
     rows = []
     for index, (label, symbol) in enumerate(OWNERS):
         with workflow.stage(stages[index + 3]):
-            emitter = _FunctionEmitter(resolver, selected[symbol], census, registry, contract,
+            emitter = FunctionEmitter(resolver, selected[symbol], census, registry, contract,
                 range_optimizer_version='v2', engine_lowering_version='region-v2',
                 fp_status_liveness=True, vfp_alignment='host')
             report(f'{label}: translate instruction bodies', 0, completed=0,

@@ -2,6 +2,11 @@
 from collections import deque
 from dataclasses import dataclass, field
 
+from .extract_idioms import _bounded_a32_add_jump_table
+from .extract_instructions import _is_return_instruction, known_noreturn_call
+from .extract_models import _Entry
+from .extract_stack_facts import StackAddress, stack_transfer
+
 
 @dataclass
 class ControlFacts:
@@ -24,9 +29,6 @@ def a32_control_facts(body, start, relocations, *, roots=(), jump_tables=(), nam
     """
     import capstone as cs
     from capstone import arm_const as arm
-    from .extract_decode import _is_return_instruction, known_noreturn_call, _bounded_a32_add_jump_table
-    from .extract_models import _Entry
-    from .extract_stack_facts import StackAddress, stack_transfer
 
     if start % 4 or len(body) % 4:
         return None

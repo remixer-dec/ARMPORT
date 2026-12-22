@@ -7,7 +7,7 @@ from pathlib import Path
 
 from armport.errors import InputError
 from armport.sr_eh import EhAnalysis, EhFunction, _Image, _lsda_pads, bind_landing_pads
-from armport.sr_function import _Function, _Pc
+from armport.sr_program import _Function, _Pc
 
 
 MBEXP = Path("armport-workspace/runs/sr-c4-eh-20261001-v1/inputs/libMBExpMobile.so")

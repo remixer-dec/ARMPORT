@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+from functools import cache
 from typing import Any
 
 from .errors import InputError
@@ -368,3 +370,113 @@ def _decoder_contract(
         "successful_decode_is_not_state_evidence": True,
         "admitted": admitted,
     }
+
+
+def _candidate_entry_evidence(symbol: _Symbol) -> dict[str, Any]:
+    boundary = {
+        "source": symbol.boundary_source,
+        "section_index": symbol.section_index,
+        "size": symbol.size,
+    }
+    if symbol.section_offset is not None:
+        boundary["section_offset"] = symbol.section_offset
+    return {
+        "identity": {
+            "kind": symbol.identity_source,
+            "seed_sources": list(symbol.seed_sources),
+            "seeds": [
+                {
+                    "source": source,
+                    "confidence": _seed_confidence(source),
+                }
+                for source in symbol.seed_sources
+            ],
+        },
+        "boundary": boundary,
+        "entry_mode": (
+            "thumb" if symbol.thumb else "arm"
+        ) if symbol.thumb is not None else "unknown",
+        "ownership": _candidate_ownership_contract(symbol),
+        "state_conflicts": list(symbol.state_conflicts),
+    }
+
+
+def _candidate_ownership_contract(symbol: _Symbol) -> dict[str, Any]:
+    section_offset = symbol.section_offset
+    if section_offset is None:
+        section_offset = 0
+    entries = [
+        {
+            "name": symbol.name,
+            "offset": 0,
+            "mode": (
+                "thumb" if symbol.thumb else "arm"
+            ) if symbol.thumb is not None else "unknown",
+            "kind": "primary_function_entry",
+            "exported": symbol.exported,
+            "seed_sources": list(symbol.seed_sources),
+            "isa_state_proofs": [
+                proof.to_dict() for proof in symbol.isa_state_proofs
+            ],
+        },
+        *[
+            {
+                "name": entry.name,
+                "offset": entry.address - symbol.address,
+                "mode": (
+                    "thumb" if entry.thumb else "arm"
+                ) if entry.thumb is not None else "unknown",
+                "kind": entry.kind,
+                "exported": entry.exported,
+                "seed_sources": list(entry.seed_sources),
+                "isa_state_proofs": [
+                    proof.to_dict() for proof in entry.isa_state_proofs
+                ],
+            }
+            for entry in symbol.alternate_entries
+        ],
+    ]
+    identity = (
+        f"{symbol.section_index}:{section_offset}:{symbol.size}:"
+        + ",".join(
+            (
+                f"{item['offset']}:{item['mode']}:{item['name']}:"
+                + "+".join(
+                    str(proof.get("entry_digest") or proof.get("archive_sha256", ""))
+                    for proof in item["isa_state_proofs"]
+                )
+            )
+            for item in entries
+        )
+    )
+    return {
+        "contract": (
+            "multi_entry_group" if symbol.alternate_entries else "exclusive_function"
+        ),
+        "group_id": "exec-group-" + hashlib.sha256(
+            identity.encode("utf-8")
+        ).hexdigest()[:20],
+        "translated_once": True,
+        "entry_count": len(entries),
+        "entries": entries,
+    }
+
+
+def _seed_confidence(source: str) -> str:
+    if source.startswith(("initializer_relocation:", "relocated_code_pointer:")):
+        return "exact_elf_relocation"
+    if source.startswith("arm_exidx"):
+        return "exact_ehabi_entry"
+    if source == "direct_call":
+        return "exact_direct_control_edge"
+    if source == "abi_transparent_direct_tail":
+        return "exact_aapcs_tail_edge"
+    if source == "balanced_aapcs_direct_tail":
+        return "exact_aapcs_tail_edge"
+    if source in {"a32_mov_lr_pc_direct_call", "a32_pc_to_lr_direct_call"}:
+        return "exact_legacy_direct_call_edge"
+    if source == "pc_relative_thumb_code_pointer":
+        return "exact_pc_relative_thumb_code_pointer"
+    if source in {"symbol", "zero_sized_symbol", "sized_symbol_entry"}:
+        return "exact_symbol_table_entry"
+    return "exact_structural_evidence"

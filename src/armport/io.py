@@ -11,11 +11,12 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 from .emulator_resources import _measured
+from .errors import InputError
 
 
 JSONL_INDEX_SCHEMA_VERSION = 1
@@ -52,7 +53,6 @@ def required_setting(name: str, env_file: Path = Path(".env")) -> str:
 
     value = env_setting(name, env_file)
     if value is None:
-        from .errors import InputError
         raise InputError(f"SR_SETTING_MISSING: set {name} in .env or the environment")
     return value
 
@@ -618,6 +618,11 @@ def sha256_files(
 @_measured("identity")
 def stable_digest(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()
+
+
+def require_identity(record: Mapping[str, Any], field: str, label: str) -> None:
+    if record.get(field) != stable_digest({k: v for k, v in record.items() if k != field}):
+        raise InputError(f"SR_LEDGER_IDENTITY: {label} differs")
 
 
 @_measured("serialization", byte_result=True)

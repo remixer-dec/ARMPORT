@@ -16,7 +16,8 @@ import tarfile
 
 from armport.machine_paths import mod_sdk_dir, worker_toolchain_bin, worker_variant_dir
 from armport.workflow_progress import WorkflowProgress
-from armport.sr_mod_object import compiler_roots, nodes
+from armport.sr_mod_ast import nodes
+from armport.sr_mod_object import compiler_roots
 from armport.sr_mod_types import PROBE, resolve_signatures
 from armport.sr_mod_sdk_hooks import extract_public_hooks, public_adapter_view
 from armport.sr_mod_patch_declarations import extract_patch_buffers

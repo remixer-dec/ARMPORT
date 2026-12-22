@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from armport.sr_replay import read_trace
+from armport.sr_replay_trace import read_trace
 from armport.sr_replay_payloads import materialize_payloads
 from armport.sr_trace import BufferRule
 from tests.fixtures.sr_replay_fixture import meta, plan

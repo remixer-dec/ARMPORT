@@ -10,9 +10,9 @@ from elftools.elf.sections import SymbolTableSection
 from elftools.elf.relocation import RelocationSection
 
 from armport.elf_index import IndexedELFFile
-from armport.extract import (
+from armport.extract import _linked_compact_unwind_words
+from armport.extract_elf import (
     _arm_architecture_contract, _collect_symbols, _executable_sections,
-    _linked_compact_unwind_words,
     _collect_address_relocations, collect_plt_symbols,
 )
 from armport.extract_frames import compact_core_frame, a32_stack_frame_matches

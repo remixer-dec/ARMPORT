@@ -46,13 +46,8 @@ from armport.translation_engine import (
     build_function_plan,
     region_from_plan,
 )
-from armport.verification_boundary import (
-    BoundaryObservationValidator,
-    FrozenTarget,
-    MappedImageRegion,
-    VerificationBoundaryError,
-    execute_verification_case,
-)
+from armport.verification_boundary import FrozenTarget, MappedImageRegion, VerificationBoundaryError
+from armport.verification_execution import BoundaryObservationValidator, execute_verification_case
 from armport.verify import Assembler
 from armport.wide_data import build_wide_data_plan, wide_plan_for_function
 from armport.verification_dispatch import (

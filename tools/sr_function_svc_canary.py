@@ -13,11 +13,11 @@ import time
 from armport.errors import InputError
 from armport.io import write_json
 from armport.progress_reporting import ProgressReporter
-from armport.sr_verify_fn import (
-    SR_FUNCTION_INTERCEPT_SENTINEL, SR_FUNCTION_INTERCEPT_SVC,
-    SrFunctionBatch, SrFunctionHttpClient, SrFunctionIntercept, SrFunctionPage,
-    encode_function_batch,
+from armport.sr_function_abi import (
+    SR_FUNCTION_INTERCEPT_SENTINEL, SR_FUNCTION_INTERCEPT_SVC, SrFunctionIntercept,
+    SrFunctionPage,
 )
+from armport.sr_verify_fn import SrFunctionBatch, SrFunctionHttpClient, encode_function_batch
 if __package__:
     from .sr_function_pilot_run import compare_batches
     from .sr_function_worker_canary import FUNCTION_PAGE, HEAP, SENTINEL, STACK, page

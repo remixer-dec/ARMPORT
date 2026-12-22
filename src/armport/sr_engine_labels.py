@@ -2,9 +2,8 @@
 from collections.abc import Sequence
 import re
 
-_TOKEN = re.compile(r'(?<![A-Za-z0-9_.$])\.L[A-Za-z0-9_.$]+')
-_DEFINITION = re.compile(r'(\.L[A-Za-z0-9_.$]+):')
-_NAMED_LABEL = re.compile(r'([A-Za-z_.$][A-Za-z0-9_.$]*):')
+from .sr_a64 import INVERSE, Imm, is_gpr, parse, rename_labels
+
 _DATA_WIDTHS = {'.word': 4, '.quad': 8, '.xword': 8, '.hword': 2, '.byte': 1}
 
 
@@ -17,51 +16,37 @@ def clone_private_labels(lines, suffix):
     """
     labels = {}
     for line in lines:
-        code = line.partition('//')[0].strip()
-        if not code.endswith(':'):
+        inst = parse(line)
+        if not inst.code.endswith(':'):
             continue
-        definition = _DEFINITION.fullmatch(code)
-        if definition is None or definition[1] in labels:
+        if inst.label is None or not inst.label.startswith('.L') or inst.label in labels:
             return None
-        labels[definition[1]] = definition[1] + suffix
-    return tuple(_TOKEN.sub(lambda match: labels.get(match[0], match[0]), line)
-                 for line in lines)
+        labels[inst.label] = inst.label + suffix
+    return tuple(rename_labels(line, labels) for line in lines)
 
 
 _COLD_BRANCH_TARGET = re.compile(
     r"(?:\.Lsr_[A-Za-z0-9_]*cold_[0-9a-f]{8}|sr_region_cold_[0-9a-f]{8})"
 )
-_COLD_BRANCH_INVERSE = {
-    "cbz": "cbnz", "cbnz": "cbz", "tbz": "tbnz", "tbnz": "tbz",
-    "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs", "mi": "pl",
-    "pl": "mi", "vs": "vc", "vc": "vs", "hi": "ls", "ls": "hi",
-    "ge": "lt", "lt": "ge", "gt": "le", "le": "gt",
-}
+_INVERSE_TEST = {"cbz": "cbnz", "cbnz": "cbz", "tbz": "tbnz", "tbnz": "tbz"}
 
 
 def cold_branch(line):
-    if not line.lstrip().startswith(('cb', 'tb', 'b.')):
+    """(inverse branch without its target, target) of a conditional branch to cold code."""
+    inst = parse(line)
+    if not inst.args or not _COLD_BRANCH_TARGET.fullmatch(target := inst.args[-1].text):
         return None
-    text = line.strip()
-    match = re.fullmatch(r"(cbz|cbnz)\s+([wx](?:[0-9]|[12][0-9]|3[01])),\s*(\S+)", text)
-    if match and _COLD_BRANCH_TARGET.fullmatch(match[3]):
-        opcode, register, target = match.groups()
-        inverse = f"{_COLD_BRANCH_INVERSE[opcode]} {register},"
-    else:
-        match = re.fullmatch(
-            r"(tbz|tbnz)\s+([wx](?:[0-9]|[12][0-9]|3[01])),\s*(#[0-9]+),\s*(\S+)",
-            text,
-        )
-        if match and _COLD_BRANCH_TARGET.fullmatch(match[4]):
-            opcode, register, bit, target = match.groups()
-            inverse = f"{_COLD_BRANCH_INVERSE[opcode]} {register}, {bit},"
-        else:
-            match = re.fullmatch(r"b\.(eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)\s+(\S+)", text)
-            if not match or not _COLD_BRANCH_TARGET.fullmatch(match[2]):
-                return None
-            condition, target = match.groups()
-            inverse = f"b.{_COLD_BRANCH_INVERSE[condition]}"
-    return inverse, target
+    if inst.op in {"cbz", "cbnz"}:
+        if len(inst.args) != 2 or not is_gpr(inst.args[0]):
+            return None
+        return f"{_INVERSE_TEST[inst.op]} {inst.args[0].text},", target
+    if inst.op in {"tbz", "tbnz"}:
+        if len(inst.args) != 3 or not is_gpr(inst.args[0]) or type(inst.args[1]) is not Imm:
+            return None
+        return f"{_INVERSE_TEST[inst.op]} {inst.args[0].text}, {inst.args[1].text},", target
+    if inst.op.startswith("b.") and len(inst.args) == 1 and inst.op[2:] in INVERSE:
+        return f"b.{INVERSE[inst.op[2:]]}", target
+    return None
 
 
 # Reach of direct conditional branches, minus one word for the far end.
@@ -95,9 +80,9 @@ def _cold_branch_positions(lines, branches):
     offset, residue = 0, 0
     text = True
     for i, line in enumerate(lines):
-        code = line.partition('//')[0].strip()
-        if match := _NAMED_LABEL.fullmatch(code):
-            name = match[1]
+        inst = parse(line)
+        code = inst.code
+        if (name := inst.label) is not None:
             labels[name] = ((section, offset, residue) if text and name not in labels
                             else None)
             continue

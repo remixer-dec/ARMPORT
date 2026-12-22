@@ -14,13 +14,11 @@ from pathlib import Path
 
 from .errors import InputError, ToolchainError
 from .io import read_json, read_jsonl
+from .sr_function_abi import (
+    SR_FUNCTION_ABI_VERSION, SR_FUNCTION_INPUT_HEADER_BYTES, SR_FUNCTION_INPUT_MAGIC,
+)
 from .sr_verify_fn import (
-    SR_FUNCTION_ABI_VERSION,
-    SR_FUNCTION_EXECUTION_SEMANTICS_VERSION,
-    SR_FUNCTION_INPUT_HEADER_BYTES,
-    SR_FUNCTION_INPUT_MAGIC,
-    SrFunctionBatchResult,
-    parse_function_output,
+    SR_FUNCTION_EXECUTION_SEMANTICS_VERSION, SrFunctionBatchResult, parse_function_output,
 )
 
 

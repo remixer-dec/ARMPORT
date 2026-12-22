@@ -3,13 +3,19 @@
 Hardware FPSR is cumulative. The context marker
 lets signal observations reconstruct its current value between commits.
 """
-import re
+from .sr_a64 import Imm, Mem, Reg, parse
 
 from .sr_engine_ir import (
     PATCHABLE_REGION_GUARD_WORDS, patchable_region_guard, patchable_region_metadata,
     region_cold_label,
 )
 from .sr_range_optimizer import count_instructions
+
+def _names_status_word(line):
+    """Whether a line addresses the lazy-status word at ``[x15, #12]``."""
+    return any(type(arg) is Mem and arg.base == Reg('x', 15) and type(arg.offset) is Imm
+               and arg.offset.value == 12 for arg in parse(line).args)
+
 
 def lower_status_runs(pcs, bodies, results, decoded, entries, protected, status_rules,
                       *, routing_cost=1):
@@ -30,14 +36,13 @@ def lower_status_runs(pcs, bodies, results, decoded, entries, protected, status_
     previous = None
 
     def closed_body(lines):
-        code = [line.partition('//')[0].strip() for line in lines]
-        labels = {line[:-1] for line in code if line.endswith(':')}
-        for line in code:
-            opcode = line.partition(' ')[0]
-            if opcode in {'br', 'ret'}:
+        insts = [parse(line) for line in lines]
+        labels = {inst.label for inst in insts if inst.kind == 'label'}
+        for inst in insts:
+            if inst.op in {'br', 'ret'}:
                 return False
-            if (opcode in {'b', 'cbz', 'cbnz', 'tbz', 'tbnz'} or opcode.startswith('b.')):
-                if line.rsplit(' ', 1)[-1] not in labels:
+            if (inst.op in {'b', 'cbz', 'cbnz', 'tbz', 'tbnz'} or inst.op.startswith('b.')):
+                if not inst.args or inst.args[-1].text not in labels:
                     return False
         return True
 
@@ -91,7 +96,7 @@ def lower_status_runs(pcs, bodies, results, decoded, entries, protected, status_
                            and not {'fpscr'} & (result.reads | result.writes)))
             and _transparent_body(lines)
             and closed_body(lines)
-            and not any(re.search(r'\[x15,\s*#12\]', line) for line in lines))
+            and not any(_names_status_word(line) for line in lines))
         if not eligible or pc.rva != previous or pc.rva in entries or len(run) >= 4096:
             finish()
         if eligible:

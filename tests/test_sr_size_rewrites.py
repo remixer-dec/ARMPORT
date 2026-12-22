@@ -17,7 +17,9 @@ from armport.sr_contract import get_sr_contract
 from armport.sr_decode import decode
 from armport.sr_emission_options import EmissionOptions
 from armport.sr_engine_lowering import lowering_contract
-from armport.sr_function import EmitLibrary, _FunctionEmitter, _Resolver, product_registry
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import EmitLibrary, _Resolver
 from armport.sr_guest_optimizations import (DEFAULT_OPTIMIZATIONS, OPTIMIZATIONS,
                                             OPTION_PROPERTIES, option_disclaimers)
 from armport.sr_size_rewrites import (LDAR_RULE, MAPPED_TRAP_RULE, PAIRED_WORD_RULE,
@@ -570,9 +572,9 @@ class SizeOptionExecution(unittest.TestCase):
             instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=None),
             form_key=dict(base_mnemonic=decode(pc.isa, pc.encoding, BASE + pc.rva).mnemonic))
             for pc in owner.pcs}
-        _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
+        FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
                          **emitter_options).discover()
-        emitted = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
+        emitted = FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
                                    **emitter_options).emit()
         text, symbols = self.assemble([owner], resolver, emitter_options=emitter_options,
                                       handler_rvas=[pc.rva for pc in owner.pcs])
@@ -956,9 +958,9 @@ class ImageCalls(unittest.TestCase):
             form_key=dict(base_mnemonic=decode(pc.isa, pc.encoding, BASE + pc.rva).mnemonic))
             for owner in (caller, callee) for pc in owner.pcs}
         for owner in (caller, callee):
-            _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
+            FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
                              **options).discover()
-        emitted = [_FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
+        emitted = [FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
                                     **options).emit() for owner in (caller, callee)]
         return (caller, callee, resolver), emitted, options
 
@@ -1017,7 +1019,8 @@ class ImageCalls(unittest.TestCase):
                 self.assertEqual(set(self.transfers(emitted).values()), {'dispatch_call'})
 
     def test_b2_rederives_image_calls_and_rejects_undeclared_ones(self):
-        from armport.sr_function import _attach_host_ranges, entry_symbol
+        from armport.sr_assembly import _attach_host_ranges
+        from armport.sr_program import entry_symbol
         from armport.sr_image_constants import ImageWords
         from armport.sr_size_rewrites import IMAGE_WORDS_CONTRACT
         from armport.sr_verify_struct import _InstructionMapContract, _verify_structural_function

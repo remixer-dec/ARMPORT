@@ -74,7 +74,7 @@ def preserve_runtime_owners(items, baseline_dir, function_dir=None, progress=Non
         raise InputError('SR_RUNTIME_BASELINE: baseline source artifact differs')
     old = defaultdict(list)
     owners = defaultdict(set)
-    from .sr_function import _share_record_values
+    from .sr_map_records import _share_record_values
     shared = {}
     for row in read_jsonl(baseline_dir / 'sr-map.jsonl.gz'):
         _share_record_values((row,), shared)

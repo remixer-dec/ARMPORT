@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import time
 
-from armport.extract import _load_dependencies
+from armport.extract_elf import _load_dependencies
 from armport.io import read_json, read_jsonl, sha256_file, write_gzip_jsonl, write_json
 from armport.sr_callback_recovery import CallbackRecoveryIndex
 from armport.workflow_progress import WorkflowProgress

@@ -37,17 +37,11 @@ from .rule_verification_execution import (
     _target_r12_index,
 )
 from .verification_boundary import (
-    BoundaryObservation,
-    BoundaryObservationValidator,
-    ExecutionRequest,
-    FrozenTarget,
-    ProjectedState,
-    ProjectedStateComponent,
-    RuntimeBinding,
-    StateComponentClass,
-    StateComponentDeclaration,
-    StateProjectionDeclaration,
-    VerificationBoundaryError,
+    FrozenTarget, ProjectedState, ProjectedStateComponent, StateComponentClass,
+    StateComponentDeclaration, StateProjectionDeclaration, VerificationBoundaryError,
+)
+from .verification_execution import (
+    BoundaryObservation, BoundaryObservationValidator, ExecutionRequest, RuntimeBinding,
     execute_verification_case,
 )
 from .wide_projection import (

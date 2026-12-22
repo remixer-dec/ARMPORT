@@ -6,7 +6,13 @@ Native/unknown inputs never acquire a guest view through one successful use.
 from collections import deque
 import re
 
-from .sr_mod_object import ModObjectError, DATA_SCALARS, canonical_type, nodes, span, supported_type
+from .sr_mod_ast import (
+    DATA_SCALARS, ModObjectError, canonical_type, nodes, span, strip_casts, supported_type,
+)
+from .sr_mod_field_accessors import field_accessors, virtual_accessors
+from .sr_mod_provenance import direct_function, parameter_types
+from .sr_mod_records import RecordIndex
+from .sr_mod_templates import data_resolver_arguments, executable_nodes
 
 CASTS = {'CXXReinterpretCastExpr', 'CStyleCastExpr', 'CXXStaticCastExpr'}
 
@@ -42,8 +48,6 @@ def stored_type(value, *, readonly=False, record=None):
 
 
 def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_results=None):
-    from .sr_mod_provenance import parameter_types, direct_function
-    from .sr_mod_field_accessors import strip
     declarations = {row['id']: row for row in rows if row.get('id') and
                     row.get('kind') in ('VarDecl', 'ParmVarDecl', 'FunctionDecl', 'CXXMethodDecl', 'FieldDecl')}
     functions = {key: row for key, row in declarations.items() if row['kind'] in ('FunctionDecl', 'CXXMethodDecl')}
@@ -51,7 +55,7 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
         children = row.get('inner', ())
         reference = direct_function(children[0]) if children else None
         if row.get('kind') == 'CXXOperatorCallExpr' and children:
-            callee = strip(children[0])
+            callee = strip_casts(children[0])
             candidate = callee.get('referencedDecl', {})
             if candidate.get('kind') == 'CXXMethodDecl' and candidate.get('id') in functions:
                 return candidate
@@ -107,15 +111,15 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
                 if parameter_text is not None and index < len(parameter_text) and '&' not in parameter_text[index]: continue
                 # Passing a reference to a pointed-to scalar does not expose
                 # the base pointer variable itself (e.g. min(field<int>(p),n)).
-                exposed = strip(argument)
+                exposed = strip_casts(argument)
                 if exposed.get('kind') == 'UnaryOperator' and exposed.get('opcode') == '&':
-                    exposed = strip(exposed.get('inner', [{}])[0])
+                    exposed = strip_casts(exposed.get('inner', [{}])[0])
                 for node in (exposed,):
                     key = node.get('referencedDecl', {}).get('id') if node.get('kind') == 'DeclRefExpr' else node.get('referencedMemberDecl') if node.get('kind') == 'MemberExpr' else None
                     if key in declarations and declarations[key]['kind'] != 'FunctionDecl' and '*' in canonical_type(declarations[key]):
                         values.setdefault(key, set()).add('unknown')
         if row.get('kind') == 'UnaryOperator' and row.get('opcode') == '&':
-            for node in (strip(children[0]),) if children else ():
+            for node in (strip_casts(children[0]),) if children else ():
                 key = node.get('referencedDecl', {}).get('id') if node.get('kind') == 'DeclRefExpr' else node.get('referencedMemberDecl') if node.get('kind') == 'MemberExpr' else None
                 if key in declarations and declarations[key]['kind'] != 'FunctionDecl' and '*' in canonical_type(declarations[key]):
                     values.setdefault(key, set()).add('unknown')
@@ -155,7 +159,7 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
             if children:
                 callee_origin = origins(children[0])
                 if callee_origin == {'guest_data_callable'} and '*' in canonical_type(node): return {'guest'}
-                callee = strip(children[0])
+                callee = strip_casts(children[0])
                 pending_key = callee.get('referencedDecl', {}).get('id')
                 if not callee_origin and pending_key in inputs: return set()
             return {'unknown'}
@@ -167,7 +171,7 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
             base = origins(children[0]) if children else set()
             return base if base == {'guest'} else values.get(node.get('referencedMemberDecl'), {'unknown'})
         if kind == 'UnaryOperator' and node.get('opcode') == '&':
-            child = strip(children[0]) if children else {}
+            child = strip_casts(children[0]) if children else {}
             if child.get('kind') == 'CallExpr' and child.get('inner'):
                 callee = direct_function(child['inner'][0])
                 if callee and callee.get('id') in (field_helpers or {}): return origins(child)
@@ -195,10 +199,6 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
 
 
 def plan_pointer_views(source_bytes, root, source, seeds, abi_types):
-    from .sr_mod_field_accessors import field_accessors, virtual_accessors, strip
-    from .sr_mod_provenance import direct_function
-    from .sr_mod_records import RecordIndex
-    from .sr_mod_templates import executable_nodes, data_resolver_arguments
     rows = list(executable_nodes(root))
     data_helpers = data_resolver_arguments(rows)
     record_index = RecordIndex(root) if root.get('name') else None
@@ -386,7 +386,7 @@ def plan_pointer_views(source_bytes, root, source, seeds, abi_types):
                'guest' in values.get(row.get('id'), set())}
     for row in rows:
         if row.get('kind') not in CASTS or not row.get('inner') or '*' not in canonical_type(row): continue
-        operand = strip(row['inner'][0])
+        operand = strip_casts(row['inner'][0])
         key = operand.get('referencedDecl', {}).get('id') if operand.get('kind') == 'DeclRefExpr' else \
             operand.get('referencedMemberDecl') if operand.get('kind') == 'MemberExpr' else None
         if key in retyped:

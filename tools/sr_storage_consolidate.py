@@ -100,7 +100,8 @@ def share_bytes(source: Path, target: Path) -> int:
 
 
 def merge_function_cache(source: Path, destination: Path, *, apply: bool) -> Counter:
-    from armport.sr_verify_fn import SR_FUNCTION_OK, parse_function_output
+    from armport.sr_function_abi import SR_FUNCTION_OK
+    from armport.sr_verify_fn import parse_function_output
     from armport.sr_work_cache import BoundedWorkCache, read_cache_bytes
     source, destination = source.resolve(strict=True), destination.resolve(strict=True)
     if source == destination:

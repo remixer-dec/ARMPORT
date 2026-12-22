@@ -16,9 +16,13 @@ from unittest.mock import patch
 
 from elftools.elf.elffile import ELFFile
 
-from armport import sr_function
+from armport import sr_assembly, sr_function
 from armport.sr_emission_object import emission_object_map
-from armport.sr_function import _Emitted, _emit_parallel, _share_record_values
+from armport.sr_decode import UnsupportedEncoding, decode
+from armport.sr_function import Emitted, _emit_parallel
+from armport.sr_program import _Pc
+from armport.sr_template_core import TemplateInstance
+from armport.sr_map_records import _share_record_values
 from armport.sr_verify_struct import _binding_object_facts
 from armport.sr_work_cache import BoundedWorkCache
 
@@ -27,7 +31,7 @@ def _fixture_functions(*_args, **_kwargs):
     """Two A32 functions (mov; bx lr) standing in for a loaded library."""
     functions = []
     for ordinal, start in enumerate((0x1000, 0x2000)):
-        pcs = [sr_function._Pc(start + 4 * offset, "A32", 4, bytes.fromhex(encoding),
+        pcs = [_Pc(start + 4 * offset, "A32", 4, bytes.fromhex(encoding),
                                None, "owned_packet")
                for offset, encoding in enumerate(("0100a0e3", "1eff2fe1"))]
         functions.append(sr_function._Function(
@@ -49,13 +53,12 @@ def _fixture_library(directory):
 def _patch_fixture_emission(stack):
     """Make emit_library emit the fixture; returns the status-proof and cache-bind mocks."""
     census = {("A32", encoding, None):
-              sr_function.TemplateInstance("A32", bytes.fromhex(encoding), None,
+              TemplateInstance("A32", bytes.fromhex(encoding), None,
                                            {"base_mnemonic": name})
               for encoding, name in (("0100a0e3", "mov"), ("1eff2fe1", "bx"))}
     proof = {"schema": "armport_fp_status_liveness_v1", "decision": "EAGER"}
     stack.enter_context(patch.object(sr_function, "load_library_functions",
                                      side_effect=_fixture_functions))
-    stack.enter_context(patch.object(sr_function, "_DECODE_CACHE_BATCH_SIZE", 2))
     stack.enter_context(patch.object(sr_function, "load_census_templates", return_value=census))
     stack.enter_context(patch.object(sr_function, "attach_landing_pads",
                                      return_value=SimpleNamespace(summary=lambda: {})))
@@ -79,7 +82,7 @@ class _StubEmitter:
                     "template_hash": "ab" * 32, "shared_tail": False,
                     "peephole": {"rewritten": False, "rules": [], "version": "v2"}}
                    for index in range(3)]
-        return _Emitted(text, records, f"sr_f_{ordinal}", Counter(return_=1))
+        return Emitted(text, records, f"sr_f_{ordinal}", Counter(return_=1))
 
 
 def _resolver(count):
@@ -137,7 +140,7 @@ ret
                                check=True, capture_output=True)
                 sources.append(source)
                 standalone.append(original)
-            with patch.object(sr_function, "_assemble_one", wraps=sr_function._assemble_one) as assemble:
+            with patch.object(sr_assembly, "_assemble_one", wraps=sr_assembly._assemble_one) as assemble:
                 result = sr_function._assemble_all(sources, assembler="aarch64-linux-gnu-as",
                                                    workers=2, keep_map=False)
             self.assertEqual(assemble.call_count, 1)
@@ -187,12 +190,10 @@ ret
                                                 emission_workers=2, static_cache_root=cache,
                                                 options=policy)
                 self.assertEqual(cold["decision"], "PASS")
-                with patch.object(sr_function._FunctionEmitter, "emit",
+                with patch.object(sr_function.FunctionEmitter, "emit",
                                   side_effect=AssertionError("cache hit regenerated source")), \
                         patch.object(sr_function, "_prepare_emission_flags",
-                                     side_effect=AssertionError("cache hit recomputed flags")), \
-                        patch.object(sr_function, "decode",
-                                     side_effect=AssertionError("cache hit decoded a PC")):
+                                     side_effect=AssertionError("cache hit recomputed flags")):
                     warm = sr_function.emit_library(library, directory / "warm", workers=1,
                                                     emission_workers=1, static_cache_root=cache,
                                                     options=policy)
@@ -203,13 +204,6 @@ ret
 
                 invalidated = FunctionEmissionCache(library, policy, cache)
                 functions, _, _ = _fixture_functions()
-                keys = [(pc.rva, pc.isa, pc.encoding, pc.it_cond) for pc in functions[0].pcs]
-                self.assertIsNotNone(invalidated.restore_decodes(
-                    invalidated.decode_binding(keys), 0, keys))
-                rva, isa, _, condition = keys[0]
-                keys[0] = rva, isa, bytes.fromhex("0200a0e3"), condition
-                self.assertIsNone(invalidated.restore_decodes(
-                    invalidated.decode_binding(keys), 0, keys))
                 self.assertIsNone(invalidated.restore_flags(functions))
                 first = functions[0]
                 self.assertIsNone(invalidated.restore(first, sr_function.entry_symbol(
@@ -227,7 +221,7 @@ ret
             directory = Path(tmp)
             library, policy = _fixture_library(directory)
             cache = directory / "cache"
-            emit = sr_function._FunctionEmitter.emit
+            emit = sr_function.FunctionEmitter.emit
             emitted = []
 
             def interrupt_second(self):
@@ -242,13 +236,13 @@ ret
 
             with ExitStack() as stack:
                 _patch_fixture_emission(stack)
-                with patch.object(sr_function._FunctionEmitter, "emit", interrupt_second), \
+                with patch.object(sr_function.FunctionEmitter, "emit", interrupt_second), \
                         self.assertRaises(KeyboardInterrupt):
                     sr_function.emit_library(library, directory / "stopped", workers=1,
                                              emission_workers=1, static_cache_root=cache,
                                              options=policy)
                 emitted.clear()
-                with patch.object(sr_function._FunctionEmitter, "emit", record):
+                with patch.object(sr_function.FunctionEmitter, "emit", record):
                     resumed = sr_function.emit_library(library, directory / "resumed", workers=1,
                                                        emission_workers=1, static_cache_root=cache,
                                                        options=policy)
@@ -267,7 +261,7 @@ ret
         # The x86_64 route emits on amd64 and qualifies on arm64 (docker/).
         # Emitted bytes must not vary with the host, and the shared cache must
         # not replay one architecture's work for the other.
-        emit = sr_function._FunctionEmitter.emit
+        emit = sr_function.FunctionEmitter.emit
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             directory = Path(tmp)
             library, policy = _fixture_library(directory)
@@ -277,7 +271,7 @@ ret
                                               emission_workers=1, static_cache_root=cache,
                                               options=policy)
             with patch("platform.machine", return_value="x86_64"), \
-                    patch.object(sr_function._FunctionEmitter, "emit", autospec=True,
+                    patch.object(sr_function.FunctionEmitter, "emit", autospec=True,
                                  side_effect=emit) as emitted:
                 foreign = sr_function.emit_library(library, directory / "x86_64", workers=1,
                                                    emission_workers=1, static_cache_root=cache,
@@ -299,10 +293,10 @@ ret
             (0x1000, (0xe3a00001, "mov")), (0x1004, (0xe12fff1e, "bx")),
             (0x2000, (0xe3001234, "movw")), (0x2004, (0xe12fff1e, "bx")),
         )
-        pcs = [sr_function._Pc(rva, "A32", 4, word.to_bytes(4, "little"), None, "owned_packet")
+        pcs = [_Pc(rva, "A32", 4, word.to_bytes(4, "little"), None, "owned_packet")
                for rva, (word, _) in source]
         census = {(pc.isa, pc.encoding.hex(), pc.it_cond):
-                  sr_function.TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {"base_mnemonic": name})
+                  TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {"base_mnemonic": name})
                   for pc, (_, (_, name)) in zip(pcs, source, strict=True)}
         functions = [
             sr_function._Function(i, f"fixture-{i}", f"fixture_{i}", start, "arm", pcs[2*i:2*i+2],
@@ -315,13 +309,11 @@ ret
         resolver.build()
         contract, registry = get_sr_contract(), sr_function.product_registry()
         linter = TemplateLinter(contract)
-        baseline = [sr_function._FunctionEmitter(resolver, function, census, registry, contract,
+        baseline = [sr_function.FunctionEmitter(resolver, function, census, registry, contract,
                                                 template_linter=linter).emit()
                     for function in functions]
-        with patch.object(sr_function, "decode", wraps=sr_function.decode) as measured:
-            counts = sr_function._prepare_decodes(functions, library.image_base)
-        self.assertEqual(counts["decoder_calls"], measured.call_count)
-        self.assertEqual(measured.call_count, len(pcs))
+        counts = sr_function._prepare_decodes(functions, library.image_base)
+        self.assertEqual(counts["decoder_calls"], len(pcs))
         with patch("armport.sr_template_core.decode", side_effect=AssertionError("unexpected decode")):
             sr_function._discover_functions(resolver, census, registry, contract, linter, 2, lambda *_: None)
             prepared = _emit_parallel(resolver, census, registry, contract,
@@ -331,7 +323,7 @@ ret
 
     def test_prepared_decode_reuses_shared_copies_and_rejections(self):
         def pc(rva, encoding):
-            return sr_function._Pc(rva, "A32", len(encoding), encoding, None, "owned_packet")
+            return _Pc(rva, "A32", len(encoding), encoding, None, "owned_packet")
 
         first = pc(0x1000, bytes.fromhex("0000a0e1"))
         duplicate = pc(0x1000, first.encoding)
@@ -343,8 +335,24 @@ ret
         self.assertEqual(first.decoded.address, 0x10001000)
         self.assertIsInstance(unsupported.decoded, str)
 
+    def test_prepared_decode_relocates_only_position_independent_encodings(self):
+        rows = [("A32", "0100a0e3"), ("A32", "fefffeea"), ("A32", "04009fe5"), ("A32", "0f00a0e1"),
+                ("A32", "00f020e3"), ("T16", "0148"), ("T16", "01a0"), ("T16", "08b1"),
+                ("T32", "dff80400"), ("T32", "fff7feff"), ("T32", "4ff00100")]
+        for isa, encoding in rows:
+            raw = bytes.fromhex(encoding)
+            pcs = [_Pc(rva, isa, len(raw), raw, None, "owned_packet")
+                   for rva in (0x1000, 0x1004, 0x2000, 0x2002 if isa != "A32" else 0x2008)]
+            sr_function._prepare_decodes([SimpleNamespace(pcs=pcs)], 0x10000000)
+            for pc in pcs:
+                try:
+                    expected = decode(isa, raw, 0x10000000 + pc.rva, None)
+                except UnsupportedEncoding as failure:
+                    expected = str(failure)
+                self.assertEqual(pc.decoded, expected, (isa, encoding, hex(pc.rva)))
+
     def test_workers_write_sources_and_return_them_cleared(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(sr_function, "_FunctionEmitter", _StubEmitter):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sr_function, "FunctionEmitter", _StubEmitter):
             directory = Path(tmp)
             resolver = _resolver(40)
             items = _emit_parallel(resolver, {}, None, None, options={}, linter=None, workers=3,
@@ -367,7 +375,7 @@ ret
                 return item
 
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(sr_function, "_FunctionEmitter", PidEmitter), \
+                patch.object(sr_function, "FunctionEmitter", PidEmitter), \
                 patch.object(sr_function, "_EMISSION_WORKER_TASKS", 1):
             directory = Path(tmp)
             resolver = _resolver(40)
@@ -381,7 +389,7 @@ ret
                 self.assertEqual(list(item.records), expected.records)
 
     def test_without_directory_text_is_returned(self):
-        with patch.object(sr_function, "_FunctionEmitter", _StubEmitter):
+        with patch.object(sr_function, "FunctionEmitter", _StubEmitter):
             items = _emit_parallel(_resolver(5), {}, None, None, options={}, linter=None, workers=2,
                                    progress=lambda *args: None)
         self.assertTrue(all(item.text and item.imports is None for item in items))
@@ -442,7 +450,7 @@ class CompactMapRecordTests(unittest.TestCase):
         plain = self.rows()
         for row in plain:
             row["symbol"] = "sr_f"
-        sr_function._attach_host_ranges(Path("/unused"), plain, object_maps=maps)
+        sr_assembly._attach_host_ranges(Path("/unused"), plain, object_maps=maps)
         owner = sr_function.OwnerRecords(self.rows(), {})
         owner.symbol = "sr_f"
         sr_function._attach_owner_host_ranges(Path("/unused"), [owner], object_maps=maps)
@@ -485,9 +493,9 @@ class RuntimeOwnerPreservationTests(unittest.TestCase):
                 ".globl sr_f_f\nsr_f_f:\n  bl sr_thunk_a\n"
                 "  b sr_region_cold_1234\nsr_region_cold_1234:\n"
                 "  bl sr_candidate_only_helper\n  nop\n")
-            f = _Emitted("", [{**source, "transfer": transfer, "template_hash": "new"}], "sr_f_f",
+            f = Emitted("", [{**source, "transfer": transfer, "template_hash": "new"}], "sr_f_f",
                          Counter(), imports=("sr_thunk_a",))
-            g = _Emitted(".globl sr_f_g\nsr_f_g:\n", [{**old_rows[1]}], "sr_f_g", Counter())
+            g = Emitted(".globl sr_f_g\nsr_f_g:\n", [{**old_rows[1]}], "sr_f_g", Counter())
             items, report = preserve_runtime_owners([f, g], baseline, function_dir=current)
             self.assertEqual(items[0].text, old_text)
             self.assertIsNone(items[0].imports)  # rewritten over the worker's file

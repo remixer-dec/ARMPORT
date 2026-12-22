@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from armport.sr_mod_object import ModObjectError
+from armport.sr_mod_ast import ModObjectError
 from armport.sr_mod_pointer_views import stored_type, plan_pointer_views
 from armport.sr_mod_pointer_views import pointer_origins
 from armport.sr_mod_field_accessors import field_accessors
@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 class SrModPointerViewTests(unittest.TestCase):
     def test_operator_return_provenance_excludes_closure_storage_but_keeps_native_returns(self):
-        from armport.sr_mod_object import nodes
+        from armport.sr_mod_ast import nodes
         def ref(key):
             return dict(kind='DeclRefExpr', type=dict(qualType='void *'), referencedDecl=dict(id=key))
         parameter = dict(kind='ParmVarDecl', id='argument', type=dict(qualType='void *'))
@@ -49,7 +49,7 @@ class SrModPointerViewTests(unittest.TestCase):
             a=dict(kind='VarDecl',id='a',type=dict(qualType='void **'),inner=[call('helper',ref('seed'))])
             b=dict(kind='VarDecl',id='b',type=dict(qualType='void **'),inner=[ref('a')])
             # Include all compiler references in the usual flattened graph.
-            from armport.sr_mod_object import nodes
+            from armport.sr_mod_ast import nodes
             root=dict(inner=[function,a,b]); rows=list(nodes(root))
             if order: rows.reverse()
             origins,values=pointer_origins(rows,{'seed'})
@@ -154,7 +154,7 @@ class SrModPointerViewTests(unittest.TestCase):
         self.assertEqual(field_accessors(root)[0],{})
 
     def test_reference_to_pointed_scalar_keeps_base_but_pointer_reference_poison_remains(self):
-        from armport.sr_mod_object import nodes
+        from armport.sr_mod_ast import nodes
         parameter=dict(kind='ParmVarDecl',id='p',type=dict(qualType='void *'))
         ref=dict(kind='DeclRefExpr',type=dict(qualType='void *'),referencedDecl=dict(id='p'))
         scalar=dict(kind='UnaryOperator',opcode='*',type=dict(qualType='int'),inner=[ref])
@@ -266,7 +266,7 @@ class SrModPointerViewTests(unittest.TestCase):
                 root['inner'].append(dict(kind='CallExpr',inner=[
                     dict(kind='DeclRefExpr',referencedDecl=dict(kind='FunctionDecl',id='mutator',type=dict(qualType='void (void *&)'))),reference]))
             with self.subTest(mutation=mutation):
-                from armport.sr_mod_object import nodes
+                from armport.sr_mod_ast import nodes
                 self.assertEqual(pointer_origins(list(nodes(root)),{'argument'})[1]['argument'],{'guest','unknown'})
                 self.assert_checked_guest_view(source, root, {'argument'})
 
@@ -329,7 +329,7 @@ class SrModPointerViewTests(unittest.TestCase):
             else:
                 root['inner'].append(call(self.native_address()))
             with self.subTest(unsafe=unsafe):
-                from armport.sr_mod_object import nodes
+                from armport.sr_mod_ast import nodes
                 expected={'guest','native'} if unsafe=='native_caller' else {'guest','unknown'}
                 self.assertEqual(pointer_origins(list(nodes(root)),{'seed'})[1]['argument'],expected)
                 if unsafe=='native_caller':

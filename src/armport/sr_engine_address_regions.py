@@ -18,7 +18,8 @@ from .sr_engine_values import hoist_region_constants
 from .sr_engine_local import local_instruction_cost
 from .sr_engine_labels import clone_private_labels, cold_branch, line_size
 from .sr_range_optimizer import count_instructions
-from .sr_instruction_optimizer import instruction_code, optimize_instruction
+from .sr_a64 import instruction_code
+from .sr_instruction_optimizer import optimize_instruction
 from .sr_engine_remat import reentry_recipes
 from .sr_engine_cfg import AllocationCFG, guarded_fragment
 

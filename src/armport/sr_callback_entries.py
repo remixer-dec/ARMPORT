@@ -6,8 +6,12 @@ remain unresolved; they are never guessed from executable-looking numbers.
 """
 from __future__ import annotations
 
-from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_GRP_CALL, CS_GRP_JUMP
+import multiprocessing
+
+from capstone import CS_GRP_CALL, CS_GRP_JUMP
 from capstone import arm
+
+from .sr_address_taken_entries import decode_a32, pic_pointer_escapes
 
 # AAPCS core-register positions for callback-bearing C interfaces.
 CALLBACK_ARGUMENTS = {
@@ -17,16 +21,14 @@ CALLBACK_ARGUMENTS = {
 }
 
 
-def callback_arguments(pcs, imports, read_word):
+def callback_arguments(pcs, imports, read_word, *, instructions=None):
     """Return source-proved pointers; stack arguments are not admitted here."""
-    decoder = Cs(CS_ARCH_ARM, CS_MODE_ARM)
-    decoder.detail = True
-    decoded = {}
-    for pc in pcs:
-        if pc.isa == 'A32':
-            instruction = next(decoder.disasm(pc.encoding, pc.rva), None)
-            if instruction is not None:
-                decoded[pc.rva] = instruction
+    decoded = decode_a32(pcs) if instructions is None else instructions
+    # Only a direct call to one of these imports can produce a row.
+    if not any(imports.get(ops[0].imm) in CALLBACK_ARGUMENTS
+               for ins in decoded.values() if ins.group(CS_GRP_CALL)
+               for ops in (ins.operands,) if ops and ops[0].type == arm.ARM_OP_IMM):
+        return []
     leaders = {ops[0].imm & ~1 for ins in decoded.values()
                if ins.group(CS_GRP_JUMP) or ins.group(CS_GRP_CALL)
                for ops in (ins.operands,) if ops and ops[0].type == arm.ARM_OP_IMM}
@@ -90,8 +92,42 @@ def callback_arguments(pcs, imports, read_word):
     return rows
 
 
+_SCAN = None
+
+
+def _scan_functions(bounds):
+    """Return callback and escape rows for one slice of the bound functions."""
+    functions, imports, read_word = _SCAN
+    proofs, escapes = [], []
+    for function in functions[slice(*bounds)]:
+        instructions = decode_a32(function.pcs)
+        proofs.extend(callback_arguments(function.pcs, imports, read_word,
+                                         instructions=instructions))
+        escapes.extend(pic_pointer_escapes(function.pcs, read_word,
+                       getattr(function, 'indirect_call_idioms', ()), instructions=instructions))
+    return proofs, escapes
+
+
+def _scan_all(functions, imports, read_word, workers):
+    """Scan every function, in order; forked workers inherit the inputs."""
+    global _SCAN
+    size = 64
+    chunks = [(start, start + size) for start in range(0, len(functions), size)]
+    _SCAN = (functions, imports, read_word)
+    try:
+        if workers == 1 or len(chunks) < 2:
+            results = [_scan_functions(chunk) for chunk in chunks]
+        else:
+            with multiprocessing.get_context('fork').Pool(min(workers, len(chunks))) as pool:
+                results = list(pool.imap(_scan_functions, chunks))
+    finally:
+        _SCAN = None
+    return ([row for proofs, _ in results for row in proofs],
+            [row for _, escapes in results for row in escapes])
+
+
 def bind_callback_entries(functions, imports, sections, *, executable_sections=None,
-                          noncode_ranges=()):
+                          noncode_ranges=(), workers=1):
     """Add only unique, already owned instruction entries with matching ISA."""
     from .errors import InputError
     owners = {}
@@ -104,13 +140,7 @@ def bind_callback_entries(functions, imports, sections, *, executable_sections=N
             if offset >= 0 and offset + 4 <= len(data) and not address % 4:
                 return int.from_bytes(data[offset:offset+4], 'little')
         return None
-    proofs = []
-    from .sr_address_taken_entries import pic_pointer_escapes
-    escapes = []
-    for function in functions:
-        proofs.extend(callback_arguments(function.pcs, imports, read_word))
-        escapes.extend(pic_pointer_escapes(function.pcs, read_word,
-                       getattr(function, 'indirect_call_idioms', ())))
+    proofs, escapes = _scan_all(functions, imports, read_word, workers)
     for row in proofs:
         pointer = row['pointer']
         address, mode = pointer & ~1, 'thumb' if pointer & 1 else 'arm'

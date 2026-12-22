@@ -1,5 +1,8 @@
 """Architectural memory-alignment checks shared by instruction templates."""
 
+import re
+
+from .sr_a64 import Name, Reg, has_immediate
 from .sr_decode import Mem, decode
 from .sr_template_core import TemplateContext
 
@@ -54,3 +57,24 @@ def legacy_two_lane_alignment(encoding: bytes, isa: str, mnemonic: str) -> int:
     if hint not in {0, 1}:
         raise ValueError("invalid legacy lane alignment selector")
     return (2 << size) if hint else 1
+
+
+def word_alignment_check(insts, at=0):
+    """(register number, label) of a complete word check of x12 at ``at``, or None.
+
+    The check is ``and xT, x12, #3; cbz xT, L; brk; .word pc; L:`` with xT x16
+    or x17. Whether another line names L is the caller's concern.
+    """
+    if at + 5 > len(insts) or insts[at].op != 'and' or insts[at + 1].op != 'cbz':
+        return None
+    mask, branch, trap, word, end = insts[at:at + 5]
+    if (len(mask.args) != 3 or mask.args[0] not in {Reg('x', 16), Reg('x', 17)}
+            or mask.args[1] != Reg('x', 12) or not has_immediate(mask, 2, 3)
+            or end.kind != 'label' or branch.args != (mask.args[0], Name(end.label))
+            or trap.code != f'brk #{SR_MEMORY_ALIGNMENT_BRK}' or not is_code_word(word)):
+        return None
+    return mask.args[0].number, end.label
+
+
+def is_code_word(inst):
+    return inst.op == '.word' and re.fullmatch(r'0x[0-9a-f]{8}', inst.args[0].text) is not None

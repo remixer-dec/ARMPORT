@@ -12,7 +12,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from armport.io import sha256_file, write_json
-from armport.sr_replay import buffer_record, read_trace, write_trace
+from armport.sr_replay_trace import buffer_record, read_trace, write_trace
 from armport.sr_replay_payloads import (RAW_END_MAGIC, RAW_HEADER, RAW_ROW, RAW_ROW_MAGIC,
                                        load_payloads, materialize_payloads)
 from armport.sr_trace import BufferRule, TraceError, load_trace_plan, write_replay_capture_kit

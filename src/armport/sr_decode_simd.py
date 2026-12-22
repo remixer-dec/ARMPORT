@@ -7,21 +7,9 @@ sizes, alignment and writeback all come from the exact instruction bits.
 
 from __future__ import annotations
 
-from .sr_decode import (
-    Decoded,
-    ElementList,
-    Imm,
-    Mem,
-    Reg,
-    Scalar,
-    SysReg,
-    UnsupportedEncoding,
-    VReg,
-    VRegList,
-    _bit,
-    _bits,
-    _cond,
-    _make,
+from .sr_decode_types import (
+    Decoded, ElementList, Imm, Mem, Reg, Scalar, SysReg, UnsupportedEncoding, VReg, VRegList,
+    _bit, _bits, _make,
 )
 
 

@@ -5,10 +5,7 @@ from pathlib import Path
 
 from .errors import InputError
 from .io import stable_digest
-from .sr_decode import Decoded
-from .sr_decode_records import decode_record, encode_record
-from .sr_static_stage_cache import StaticStageCache, implementation_inputs
-from .sr_work_cache import work_environment_identities
+from .sr_static_stage_cache import StaticStageCache
 
 
 class FunctionEmissionCache:
@@ -31,17 +28,6 @@ class FunctionEmissionCache:
         self.stage = status_cache
         self.binding = {**status_cache.binding, "stage": stage,
                         "parameters": parameters, "files": list(files)}
-        codec = Path(__file__).with_name("sr_decode_records.py")
-        decoder_paths, _ = implementation_inputs(codec, codec.parent)
-        decoder, = work_environment_identities(({**decoder_paths, "driver": codec},))
-        self.decode_base = {
-            "stage": "sr-prepared-decodes",
-            "schema": 1,
-            "decoder": decoder,
-            "python": self.binding["python"],
-            "machine": self.binding["machine"],
-            "image_base": library.image_base,
-        }
 
     def _binding(self, function):
         return {**self.binding, "owner": [function.ordinal, function.function_id]}
@@ -90,48 +76,6 @@ class FunctionEmissionCache:
 
     def require_unchanged(self, phase):
         self.stage._require_unchanged_inputs(phase)
-
-    def decode_binding(self, keys):
-        # The decoder consumes only these arguments. Bind the ordered cohort
-        # so edits to templates or unrelated packet data can reuse its decodes.
-        return {**self.decode_base, "cohort": stable_digest(
-            [(rva, isa, encoding.hex(), it_cond) for rva, isa, encoding, it_cond in keys])}
-
-    def restore_decodes(self, binding, batch, keys):
-        rows = self.stage.cache.load_prepared(binding)
-        if rows is None:
-            legacy_binding = {**self.binding, "analysis": "prepared-decodes-v1", "batch": batch}
-            legacy = self.stage.cache.load_prepared(legacy_binding)
-            if legacy is None:
-                return None
-        try:
-            if rows is None:
-                if not isinstance(legacy, list) or len(legacy) != len(keys):
-                    raise ValueError("decode cohort differs")
-                rows = []
-                for row, (rva, isa, encoding, it_cond) in zip(legacy, keys, strict=True):
-                    if not isinstance(row, list) or len(row) != 5 or row[:4] != [
-                            rva, isa, encoding.hex(), it_cond]:
-                        raise ValueError("decode source PC differs")
-                    rows.append(row[4])
-            results = []
-            if not isinstance(rows, list) or len(rows) != len(keys):
-                raise ValueError("decode cohort differs")
-            for row, (rva, isa, encoding, _) in zip(rows, keys, strict=True):
-                decoded = decode_record(row)
-                if not isinstance(decoded, str) and (
-                        not isinstance(decoded, Decoded) or decoded.isa != isa
-                        or decoded.address != (self.decode_base["image_base"] + rva) & 0xffffffff
-                        or decoded.size != len(encoding)):
-                    raise ValueError("decode address or ISA differs")
-                results.append(decoded)
-        except (KeyError, TypeError, ValueError, RecursionError) as failure:
-            raise InputError("SR_EMIT_CACHE: invalid prepared decodes; bytes preserved") from failure
-        return results
-
-    def publish_decodes(self, binding, records):
-        self.require_unchanged("prepared decode cache publication")
-        return self._publish(binding, [encode_record(record) for record in records])
 
     def restore_flags(self, functions, analysis="guest-nzcv-v1", *, limit=15):
         binding = {**self.binding, "analysis": analysis}

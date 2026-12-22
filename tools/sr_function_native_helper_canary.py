@@ -12,7 +12,8 @@ from armport.errors import InputError
 from armport.io import write_json
 from armport.sr_target_fn import (NativeFunctionTargetRunner, SrTargetIntercept,
                                 SrTargetNativeEntry, SrTargetPcRange, build_native_function_target)
-from armport.sr_verify_fn import SrFunctionHttpClient, SrFunctionPage, encode_function_batch
+from armport.sr_function_abi import SrFunctionPage
+from armport.sr_verify_fn import SrFunctionHttpClient, encode_function_batch
 try:
     from .sr_function_dynamic_boundary_canary import boundary_batch, boundary_fixture
     from .sr_function_pilot_run import compare_batches, first_comparison_difference

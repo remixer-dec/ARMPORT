@@ -16,6 +16,7 @@ from typing import Mapping, Sequence, Any
 
 from .io import sha256_file
 from .sr_trace import TraceError
+from .sr_replay_trace import read_trace
 
 PAYLOAD_SCHEMA = "armport_sr_e2_payloads_v1"
 MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
@@ -61,8 +62,6 @@ def _validate(data: Mapping[BufferKey, bytes], records: Sequence[Mapping[str, An
 def write_payloads(path: Path, plan: Mapping[str, Any], trace: Path,
                    data: Mapping[BufferKey, bytes]) -> None:
     """Validate then exclusively write captured bytes; never manufacture them."""
-    from .sr_replay import read_trace
-
     _validate(data, read_trace(trace, plan))
     body = {"schema": PAYLOAD_SCHEMA, "trace_plan_id": plan["trace_plan_id"],
             "trace_sha256": sha256_file(trace), "buffers": [
@@ -120,8 +119,6 @@ def materialize_payloads(raw: Path, plan: Mapping[str, Any], trace: Path, output
     uses the existing complete-artifact trace binding, without nested identities.
     Controller retrieval independently requires a stopped, error-free session.
     """
-    from .sr_replay import read_trace
-
     if raw.stat().st_size > MAX_SIDECAR_BYTES:
         raise TraceError("SR_E2_PAYLOAD_LIMIT: native capture exceeds bound")
     records = read_trace(trace, plan)

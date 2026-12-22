@@ -4,15 +4,13 @@ The layout is published in x14/x17 while context bit 1 is set. Signal and
 qualification snapshots can reconstruct guest lanes from v16-v31. Regions
 with mixed-width aliases or excessive register pressure use ordinary lowering.
 """
-import re
-
+from .sr_a64 import Imm, Reg, Shift, parse
 from .sr_engine_ir import _overlap
 from .sr_engine_values import materialize_constant
 
 _PUBLISH_LAYOUT = ('mov w11, #3', 'str w11, [x15, #12]')
 _PUBLISH_LAYOUT_KEEP_STATUS = ('ldr w11, [x15, #12]', 'orr w11, w11, #2',
                                'str w11, [x15, #12]')
-_DESCRIPTOR = re.compile(r'(movz|movk) (x14|x17), #(\d+)(?:, lsl #(16|32|48))?')
 
 
 def _constant(register, value):
@@ -27,15 +25,17 @@ def _constant(register, value):
 def _read_descriptor(body, start, register):
     if start == len(body):
         return None
-    head = _DESCRIPTOR.fullmatch(body[start])
-    if head is None or head[1] != 'movz' or head[2] != register or head[4] is not None:
+    number = Reg('x', int(register[1:]))
+    head = parse(body[start])
+    if head.op != 'movz' or len(head.args) != 2 or head.args[0] != number or type(head.args[1]) is not Imm:
         return None
-    at, value = start + 1, int(head[3])
+    at, value = start + 1, head.args[1].value
     while at < len(body):
-        keep = _DESCRIPTOR.fullmatch(body[at])
-        if keep is None or keep[1] != 'movk' or keep[2] != register or keep[4] is None:
+        keep = parse(body[at])
+        if (keep.op != 'movk' or len(keep.args) != 3 or keep.args[0] != number
+                or type(keep.args[1]) is not Imm or type(keep.args[2]) is not Shift):
             break
-        value |= int(keep[3]) << int(keep[4])
+        value |= keep.args[1].value << (keep.args[2].amount or 0)
         at += 1
     # Compare against the complete allocator encoding. This excludes repeated
     # shifts, extra bits, and any instruction or label inside the construction.

@@ -34,7 +34,7 @@ from .sr_templates_ctl import emit_control_harness
 
 
 SR_DECODE_GATE_SCHEMA_VERSION: Final = 3
-_SOURCES: Final = ("sr_decode.py", "sr_decode_simd.py", "sr_decode_gnu.py",
+_SOURCES: Final = ("sr_decode_types.py", "sr_decode.py", "sr_decode_simd.py", "sr_decode_gnu.py",
                    "sr_decode_consensus.py", "sr_decode_gate.py")
 
 

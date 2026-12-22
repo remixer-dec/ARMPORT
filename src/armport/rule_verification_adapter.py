@@ -34,29 +34,13 @@ from .translation_engine import (
 )
 from .target_maps import resolve_target_maps
 from .verification_boundary import (
-    AbiDeclaration,
-    ByteRange,
-    FrozenTarget,
-    MappedImageRegion,
-    LogicalMemoryRequirement,
-    MemoryRequirement,
-    ProjectedState,
-    ProjectedStateComponent,
-    RelocationRequirement,
-    RegionMapping,
-    RuntimeRequirement,
-    SourceImage,
-    SourceInstructionRange,
-    SourceRegion,
-    StateComponentClass,
-    StateComponentDeclaration,
-    StateProjectionDeclaration,
-    TargetEntry,
-    TypedExit,
-    VerificationBoundaryError,
-    validate_verification_boundary,
-    ExecutionRequest,
+    AbiDeclaration, ByteRange, FrozenTarget, MappedImageRegion, LogicalMemoryRequirement,
+    MemoryRequirement, ProjectedState, ProjectedStateComponent, RelocationRequirement,
+    RegionMapping, RuntimeRequirement, SourceImage, SourceInstructionRange, SourceRegion,
+    StateComponentClass, StateComponentDeclaration, StateProjectionDeclaration, TargetEntry,
+    TypedExit, VerificationBoundaryError, validate_verification_boundary,
 )
+from .verification_execution import ExecutionRequest
 from .verify import Assembler
 
 

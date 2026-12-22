@@ -19,6 +19,7 @@ from types import MappingProxyType
 from pathlib import Path
 
 from .errors import InputError, ToolchainError
+from .sr_function_abi import SrFunctionIntercept
 
 _ROW = struct.Struct('<4I')
 _LIMIT = 128 * 1024 * 1024
@@ -244,7 +245,6 @@ class NativeIntercepts(Sequence):
         return len(self._data) // _ROW.size
 
     def __getitem__(self, index):
-        from .sr_verify_fn import SrFunctionIntercept
         if isinstance(index, slice):
             return tuple(self[i] for i in range(*index.indices(len(self))))
         if index < 0:

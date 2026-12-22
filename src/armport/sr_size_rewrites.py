@@ -28,7 +28,12 @@ from __future__ import annotations
 
 import re
 
-from .sr_memory_alignment import SR_MAPPED_ALIGNMENT_BRK, SR_MEMORY_ALIGNMENT_BRK
+from .sr_a64 import (ALL_HOST_REGISTERS, INVERSE, Imm, Lane, ListLane, Mem, Name, PairRules, Reg, Shift,
+                     has_immediate, instruction_code as _code, instruction_facts, is_core,
+                     is_dead_scratch, is_dead_vector, is_gpr, is_wide, local_labels,
+                     make, parse, register_bits, rename_labels, same_width)
+from .sr_memory_alignment import (SR_MAPPED_ALIGNMENT_BRK, SR_MEMORY_ALIGNMENT_BRK, is_code_word,
+                                  word_alignment_check)
 from .sr_vfp_layout import OPTION as VFP_LAYOUT_OPTION, RULE as VFP_LAYOUT_RULE
 
 LDAR_RULE = 'ldar-alignment-check'
@@ -51,15 +56,7 @@ SIZE_RULES = frozenset(RULE_OPTIONS)
 
 _BRK = f'brk #{SR_MEMORY_ALIGNMENT_BRK}'
 _MAPPED_BRK = f'brk #{SR_MAPPED_ALIGNMENT_BRK}'
-_WORD = re.compile(r'\.word 0x([0-9a-f]{8})')
-_LABEL = re.compile(r'(\.L[A-Za-z0-9_.$]+):')
-_PLAIN = re.compile(r'(ldr|str) (w(?:[0-9]|[12][0-9]|30)|wzr), \[x12\]')
-_TRANSFER = re.compile(
-    r'(ldr|str) ([wx](?:[0-9]|[12][0-9]|30)|[wx]zr), \[(x(?:[0-9]|1[0-9]|2[0-8]))(?:, #(-?[0-9]+))?\]')
-
-
-def _code(line):
-    return line.partition('//')[0].strip()
+_X12 = Mem(Reg('x', 12), None, None, False, '[x12]')
 
 
 def _instruction(line):
@@ -68,46 +65,52 @@ def _instruction(line):
     return bool(code) and not code.endswith(':')
 
 
-def _references(lines, label):
+def _references(insts, label):
     """Uses of ``label`` other than its definition."""
-    pattern = re.compile(rf'(?<![\w.$]){re.escape(label)}(?![\w.$])')
-    return sum(1 for line in lines if _code(line) != label + ':' and pattern.search(_code(line)))
+    return sum(1 for inst in insts if inst.label != label and label in local_labels(inst.text))
 
 
-_CHECK = re.compile(r'and (x1[67]), x12, #3')
-_SINGLE = r's(?:[0-9]|[12][0-9]|3[01])'
-_VECTOR = r'v(?:[0-9]|[12][0-9]|3[01])'
-_SINGLE_ACCESS = re.compile(rf'(ldr|str) s((?:[0-9]|[12][0-9]|3[01])), \[x12(?:, #0)?\]')
-# ``mov sN, vM.s[k]`` or the lane-zero insert ``mov vN.s[0], vM.s[k]``.
-_SINGLE_EXTRACT = re.compile(
-    rf'mov (?:s|v)((?:[0-9]|[12][0-9]|3[01]))(?:\.s\[0\])?, ({_VECTOR})\.s\[([0-3])\]')
-_LANE_ACCESS = re.compile(rf'(ld1|st1) \{{({_VECTOR})\.s\}}\[([0-3])\], \[x12\]')
-
-
-def _single_access(code, at, transfer):
-    """(lines consumed, replacement) for a 4-byte FP access at ``code[at]``, or None.
+def _single_access(insts, at, transfer):
+    """(lines consumed, replacement) for a 4-byte FP access at ``insts[at]``, or None.
 
     The word moves through ``transfer``, the check register. A store may
-    first extract its lane into the stored S register; the extract stays.
+    first extract its lane into the stored S register, or into lane zero of
+    that vector; the extract stays.
     """
-    if (access := _LANE_ACCESS.fullmatch(code[at])) is not None:
-        lane = f'{access[2]}.s[{access[3]}]'
-        if access[1] == 'ld1':
-            return 1, (f'ldar {transfer}, [x12]', f'mov {lane}, {transfer}')
-        return 1, (f'mov {transfer}, {lane}', f'stlr {transfer}, [x12]')
-    extract = _SINGLE_EXTRACT.fullmatch(code[at])
-    first = at + (extract is not None)
-    access = _SINGLE_ACCESS.fullmatch(code[first]) if first < len(code) else None
-    if access is None or extract is not None and (access[1] != 'str' or access[2] != extract[1]):
+    if at >= len(insts):
         return None
-    if access[1] == 'ldr':
-        return 1, (f'ldar {transfer}, [x12]', f'fmov s{access[2]}, {transfer}')
-    return first - at + 1, (*code[at:first], f'fmov {transfer}, s{access[2]}',
-                            f'stlr {transfer}, [x12]')
+    first = insts[at]
+    if first.op in {'ld1', 'st1'}:
+        lane, memory = first.args if len(first.args) == 2 else (None, None)
+        if type(lane) is not ListLane or lane.kind != 's' or lane.index > 3 or memory != _X12:
+            return None
+        lane = Lane(lane.number, 's', lane.index)
+        if first.op == 'ld1':
+            return 1, (make('ldar', transfer, '[x12]'), make('mov', lane, transfer))
+        return 1, (make('mov', transfer, lane), make('stlr', transfer, '[x12]'))
+    extracted = None
+    if first.op == 'mov' and len(first.args) == 2:
+        target, lane = first.args
+        if (type(lane) is Lane and lane.kind == 's' and lane.valid
+                and (type(target) is Reg and target.kind == 's'
+                     or type(target) is Lane and target.kind == 's' and target.index == 0)):
+            extracted = target.number
+    access = insts[at + 1] if extracted is not None and at + 1 < len(insts) else first
+    if access.op not in {'ldr', 'str'} or len(access.args) != 2:
+        return None
+    data, memory = access.args
+    if (type(data) is not Reg or data.kind != 's' or type(memory) is not Mem or not memory.plain
+            or memory.base != _X12.base
+            or extracted is not None and (access.op != 'str' or data.number != extracted)):
+        return None
+    if access.op == 'ldr':
+        return 1, (make('ldar', transfer, '[x12]'), make('fmov', data, transfer))
+    prefix = () if extracted is None else (first,)
+    return len(prefix) + 1, (*prefix, make('fmov', transfer, data), make('stlr', transfer, '[x12]'))
 
 
-def _check_register_dead(code, start, number):
-    """No path from ``code[start]`` reads x``number`` (16 or 17) before writing it.
+def _check_register_dead(insts, start, number):
+    """No path from ``insts[start]`` reads x``number`` (16 or 17) before writing it.
 
     Templates keep no x16/x17 value across guest PCs (re-entry recipes treat
     both as runtime scratch), so the fall-through end, RET and a direct
@@ -115,28 +118,27 @@ def _check_register_dead(code, start, number):
     leave through AAPCS IP0/IP1: helpers take their input in x16, and x17 is
     veneer scratch. Unknown instructions read everything.
     """
-    from .sr_instruction_optimizer import instruction_facts
-    rest = code[start:]
-    labels = {line[:-1]: i for i, line in enumerate(rest) if line.endswith(':')}
-    earlier = {line[:-1] for line in code[:start] if line.endswith(':')}
+    rest = insts[start:]
+    labels = {inst.label: i for i, inst in enumerate(rest) if inst.kind == 'label'}
+    earlier = {inst.label for inst in insts[:start] if inst.kind == 'label'}
     live_in = [False] * (len(rest) + 1)
     for _ in range(len(rest) + 1):
         changed = False
         for i in reversed(range(len(rest))):
-            line = rest[i]
-            op, _, operands = line.partition(' ')
-            if not line or line.endswith(':') or line.startswith('.'):
+            inst = rest[i]
+            op = inst.op
+            if inst.kind in {'empty', 'label', 'directive'}:
                 live = live_in[i + 1]
             elif op == 'ret':
                 live = False
             elif op in {'bl', 'blr', 'br'}:
-                live = number == 16 or f'x{number}' in operands
+                live = number == 16 or number in inst.registers
             else:
-                uses, definitions, _ = instruction_facts(line, ordered=True)
+                uses, definitions, _ = instruction_facts(inst.text, ordered=True)
                 if number in uses:
                     live = True
                 elif op in {'b', 'cbz', 'cbnz', 'tbz', 'tbnz'} or op.startswith('b.'):
-                    target = operands.rsplit(' ', 1)[-1]
+                    target = inst.code.rsplit(' ', 1)[-1]
                     if target in labels:
                         taken = live_in[labels[target]]
                     elif target in earlier:
@@ -155,6 +157,12 @@ def _check_register_dead(code, start, number):
     return not live_in[0]
 
 
+def _checked_register(insts, at):
+    """The register of an alignment check only its own branch passes, or None."""
+    check = word_alignment_check(insts, at) if at + 5 < len(insts) else None
+    return check[0] if check is not None and _references(insts, check[1]) == 1 else None
+
+
 def ldar_alignment_checks(lines):
     """A word-alignment check of x12 followed by a 4-byte access of [x12] -> LDAR/STLR.
 
@@ -168,26 +176,23 @@ def ldar_alignment_checks(lines):
     address exactly; D accesses keep their check (LDAR X needs 8 bytes).
     """
     lines = list(lines)
-    code = [_code(line) for line in lines]
+    insts = [parse(line) for line in lines]
     output, at, changed = [], 0, False
     while at < len(lines):
-        window = code[at:at + 6]
-        check = _CHECK.fullmatch(window[0]) if window else None
-        if (check is not None and len(window) == 6
-                and window[1] == f'cbz {check[1]}, {window[4][:-1]}' and window[2] == _BRK
-                and _WORD.fullmatch(window[3]) and window[4].endswith(':')
-                and _references(code, window[4][:-1]) == 1):
-            number = int(check[1][1:])
-            if ((access := _PLAIN.fullmatch(window[5])) is not None
-                    and (access[2] == f'w{number}' and access[1] == 'ldr'
-                         or _check_register_dead(code, at + 6, number))):
-                output.append(f"{'ldar' if access[1] == 'ldr' else 'stlr'} {access[2]}, [x12]")
+        register = _checked_register(insts, at)
+        if register is not None:
+            transfer, access = Reg('w', register), insts[at + 5]
+            if (access.op in {'ldr', 'str'} and len(access.args) == 2 and is_core(access.args[0])
+                    and access.args[0].kind == 'w' and access.args[1] == _X12
+                    and (access.args[0] == transfer and access.op == 'ldr'
+                         or _check_register_dead(insts, at + 6, register))):
+                output.append(make('ldar' if access.op == 'ldr' else 'stlr', *access.args).text)
                 at += 6
                 changed = True
                 continue
-            found = _single_access(code, at + 5, f'w{number}')
-            if found is not None and _check_register_dead(code, at + 5 + found[0], number):
-                output.extend(found[1])
+            found = _single_access(insts, at + 5, transfer)
+            if found is not None and _check_register_dead(insts, at + 5 + found[0], register):
+                output.extend(inst.text for inst in found[1])
                 at += 5 + found[0]
                 changed = True
                 continue
@@ -205,12 +210,11 @@ def paired_word_transfers(lines):
     lines = list(lines)
     output, at, changed = [], 0, False
     while at < len(lines):
-        first = _TRANSFER.fullmatch(_code(lines[at]))
-        second = _TRANSFER.fullmatch(_code(lines[at + 1])) if at + 1 < len(lines) else None
-        if first is not None and second is not None and _pairable(first, second):
-            offset = int(first[4] or 0)
-            address = f'[{first[3]}, #{offset}]' if offset else f'[{first[3]}]'
-            output.append(f"{'ldp' if first[1] == 'ldr' else 'stp'} {first[2]}, {second[2]}, {address}")
+        first = _transfer(lines[at], 'wx')
+        second = _transfer(lines[at + 1], 'wx') if first and at + 1 < len(lines) else None
+        paired = _pair(first, second) if second else None
+        if paired is not None:
+            output.append(paired)
             at += 2
             changed = True
             continue
@@ -219,47 +223,42 @@ def paired_word_transfers(lines):
     return tuple(output), changed
 
 
-def _pairable(first, second):
-    if first[1] != second[1] or first[3] != second[3] or first[2][0] != second[2][0]:
-        return False
-    size = 4 if first[2][0] == 'w' else 8
-    low, high = int(first[4] or 0), int(second[4] or 0)
-    if high != low + size or low % size or not -64 * size <= low <= 63 * size:
-        return False
-    if first[1] == 'ldr':
-        base = int(first[3][1:])
-        numbers = [None if name[1:] == 'zr' else int(name[1:]) for name in (first[2], second[2])]
-        if None in numbers or numbers[0] == numbers[1] or numbers[0] == base:
-            return False
-    return True
+def _transfer(line, kinds):
+    """(op, data register, base, offset) of an immediate-offset LDR/STR, or None.
 
-
-_PAIR_TRANSFER = re.compile(
-    r'(ldr|str) ([wx](?:[0-9]|[12][0-9]|30)|[wx]zr|s(?:[0-9]|[12][0-9]|3[01])), '
-    r'\[(x(?:[0-9]|1[0-9]|2[0-8]))(?:, #(-?[0-9]+))?\]')
-
-
-def _cross_pair(first, second):
-    """The LDP/STP of two transfers that run back to back, or None.
-
-    ``first`` and ``second`` are _PAIR_TRANSFER matches. The pair touches
-    the same bytes with the same base value. Each element stays single-copy
-    atomic; a load pair needs distinct destinations, and the first must not
-    be the base the second address reads.
+    ``kinds`` names the data register kinds. Frame (x29), link and SP bases
+    do not qualify.
     """
-    if first[1] != second[1] or first[3] != second[3] or first[2][0] != second[2][0]:
+    inst = parse(line)
+    if inst.op not in {'ldr', 'str'} or len(inst.args) != 2:
         return None
-    size = 8 if first[2][0] == 'x' else 4
-    low, high = int(first[4] or 0), int(second[4] or 0)
+    data, memory = inst.args
+    if (type(data) is not Reg or data.kind not in kinds or type(memory) is not Mem
+            or memory.writeback or memory.extend is not None
+            or not is_wide(memory.base) or memory.base.number > 28
+            or not (memory.offset is None or type(memory.offset) is Imm)):
+        return None
+    return inst.op, data, memory.base, memory.offset.value if memory.offset else 0
+
+
+def _pair(first, second):
+    """The LDP/STP of two _transfer results that run back to back, or None.
+
+    The pair touches the same bytes with the same base value. Each element
+    stays single-copy atomic; a load pair needs distinct destinations, and
+    the first must not be the base the second address reads.
+    """
+    (op, data, base, low), (other_op, other, other_base, high) = first, second
+    if op != other_op or base != other_base or data.kind != other.kind:
+        return None
+    size = 8 if data.kind == 'x' else 4
     if high != low + size or low % size or not -64 * size <= low <= 63 * size:
         return None
-    if first[1] == 'ldr':
-        if 'zr' in first[2] or 'zr' in second[2] or first[2] == second[2]:
-            return None
-        if first[2][0] != 's' and int(first[2][1:]) == int(first[3][1:]):
-            return None
-    address = f'[{first[3]}, #{low}]' if low else f'[{first[3]}]'
-    return f"{'ldp' if first[1] == 'ldr' else 'stp'} {first[2]}, {second[2]}, {address}"
+    if op == 'ldr' and (data.zero or other.zero or data == other
+                        or data.gpr and data.number == base.number):
+        return None
+    address = f'[{base.text}, #{low}]' if low else f'[{base.text}]'
+    return make('ldp' if op == 'ldr' else 'stp', data, other, address).text
 
 
 def _cross_pair_members(records, pcs, index, entries):
@@ -288,13 +287,6 @@ def _barrier(code):
         op in _CONTROL_OPS or op.startswith(('b.', 'ld', 'st', 'prfm')))
 
 
-def _register_number(name):
-    """Host register number in instruction_facts numbering, or None for zr."""
-    if name.endswith('zr'):
-        return None
-    return int(name[1:]) + (32 if name[0] == 's' else 0)
-
-
 def _movable_window(lines, referenced, fixed):
     """Whether a transfer may move across ``lines``.
 
@@ -302,7 +294,6 @@ def _movable_window(lines, referenced, fixed):
     register access, directive or referenced label, and neither reads nor
     writes a register in ``fixed`` (instruction_facts numbering).
     """
-    from .sr_instruction_optimizer import ALL_HOST_REGISTERS, instruction_facts
     for line in lines:
         code = _code(line)
         if not code:
@@ -314,7 +305,7 @@ def _movable_window(lines, referenced, fixed):
         if code.startswith('.') or _barrier(code):
             return False
         uses, definitions, _ = instruction_facts(code, ordered=True)
-        if set(uses) >= set(ALL_HOST_REGISTERS) or fixed & (set(uses) | set(definitions)):
+        if uses >= ALL_HOST_REGISTERS or fixed & (uses | definitions):
             return False
     return True
 
@@ -354,14 +345,12 @@ def pair_cross_pc_transfers(bodies, records, pcs, *, entries, outside):
         to = next((i for i, line in enumerate(second) if _barrier(_code(line))), None)
         if at is None or to is None:
             continue
-        earlier = _PAIR_TRANSFER.fullmatch(_code(first[at]))
-        later = _PAIR_TRANSFER.fullmatch(_code(second[to]))
-        paired = None if earlier is None or later is None else _cross_pair(earlier, later)
+        earlier, later = _transfer(first[at], 'wxs'), _transfer(second[to], 'wxs')
+        paired = _pair(earlier, later) if earlier and later else None
         if paired is None:
             continue
         # The moved transfer's data register and the base must keep their values.
-        moved = _register_number(later[2])
-        fixed = {int(earlier[3][1:])} | ({moved} if moved is not None else set())
+        fixed = {earlier[2].number} | parse(later[1].text).registers
         if not _movable_window((*first[at + 1:], *second[:to]), referenced, fixed):
             continue
         if not any(_instruction(line) for i, line in enumerate(second) if i != to):
@@ -372,7 +361,7 @@ def pair_cross_pc_transfers(bodies, records, pcs, *, entries, outside):
     return final, pairs
 
 
-_GUEST_START = re.compile(r'\.Lg_([0-9a-f]{8}):')
+_GUEST_START = re.compile(r'\.Lg_[0-9a-f]{8}:')
 
 
 def cross_pc_store_pairs_may_change(text, counters):
@@ -382,7 +371,7 @@ def cross_pc_store_pairs_may_change(text, counters):
     changes only functions that merged a cross-PC pair, or whose hot text
     still has two consecutive member bodies (``.Lg_`` .. ``.Lge_``) where the
     first's last memory or control instruction and the second's first one
-    are stores ``_cross_pair`` merges. Every other condition of
+    are stores ``_pair`` merges. Every other condition of
     ``pair_cross_pc_transfers`` only refuses more, so this is a superset.
     """
     if counters.get('cross_pc_pairs', 0):
@@ -400,10 +389,8 @@ def cross_pc_store_pairs_may_change(text, counters):
     for first, second in zip(bodies, bodies[1:]):
         if not first or not second:
             continue
-        earlier = _PAIR_TRANSFER.fullmatch(first[-1])
-        later = _PAIR_TRANSFER.fullmatch(second[0])
-        if (earlier is not None and later is not None and earlier[1] == 'str'
-                and _cross_pair(earlier, later) is not None):
+        earlier, later = _transfer(first[-1], 'wxs'), _transfer(second[0], 'wxs')
+        if earlier and later and earlier[0] == 'str' and _pair(earlier, later) is not None:
             return True
     return False
 
@@ -424,163 +411,189 @@ def mapped_alignment_traps(lines, guest_pc):
     return tuple(output), changed
 
 
-_GPR = r'[wx](?:[0-9]|[12][0-9]|30)'
-_CONDITION = r'eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le'
-_INVERSE = dict(zip(('eq', 'ne', 'cs', 'cc', 'hs', 'lo', 'mi', 'pl',
-                     'vs', 'vc', 'hi', 'ls', 'ge', 'lt', 'gt', 'le'),
-                    ('ne', 'eq', 'cc', 'cs', 'lo', 'hs', 'pl', 'mi',
-                     'vc', 'vs', 'ls', 'hi', 'lt', 'ge', 'le', 'gt')))
-_IMMEDIATE = r'#(-?0x[0-9a-f]+|-?[0-9]+)'
-_CONSTANT = re.compile(rf'(movz|movn|mov) ({_GPR}), {_IMMEDIATE}(?:, lsl #(16))?'
-                       rf'|(orr) ({_GPR}), [wx]zr, {_IMMEDIATE}')
-_SELECT = re.compile(rf'csel ({_GPR}), ({_GPR}|[wx]zr), ({_GPR}|[wx]zr), ({_CONDITION})')
-_LOAD = re.compile(rf'(ldr|ldrb|ldrh|ldrsb|ldrsh|ldrsw) ({_GPR}), (\[[^]!]*\])')
-_COPY = re.compile(rf'mov ({_GPR}), ({_GPR})')
-_INVERT = re.compile(rf'mvn ({_GPR}), ({_GPR})')
-_ADD_IMMEDIATE = re.compile(rf'(add|sub) ({_GPR}), ({_GPR}), {_IMMEDIATE}(?:, lsl #(12))?')
-_REGISTER_ADDRESS = re.compile(
-    rf'add (x(?:[0-9]|[12][0-9]|30)), (x(?:[0-9]|[12][0-9]|30)), ({_GPR})(?:, (uxtw|sxtw))?')
-_BASE_ACCESS = re.compile(
-    r'(ldr|str|ldrb|strb|ldrh|strh|ldrsb|ldrsh|ldrsw) '
-    r'([wx](?:[0-9]|[12][0-9]|30)|[wx]zr|[bhsdq](?:[0-9]|[12][0-9]|3[01])), \[(x\d+)\]')
-_COPY_INDEX = re.compile(rf'(?:mov ({_GPR}), ({_GPR})|(?:add|sub) ({_GPR}), ({_GPR}), #0)')
-_INDEXED_ACCESS = re.compile(
-    r'(ldr|str|ldrb|strb|ldrh|strh|ldrsb|ldrsh|ldrsw) ([^,]+), '
-    rf'\[(x(?:[0-9]|[12][0-9]|30)), ({_GPR})(, (?:uxtw|sxtw))?\]')
-_SCRATCH = frozenset({4, 5, 6, 7, 8, 11, 12, 13, 14})
-_FP_SCRATCH = r'(?:1[6-9]|2[0-9]|3[01])'
-_FROM_GPR = re.compile(rf'fmov ([sd])({_FP_SCRATCH}), ({_GPR}|[wx]zr)')
-_TO_GPR = re.compile(rf'fmov ({_GPR}), ([sd])({_FP_SCRATCH})')
-_INSERT_LANE = re.compile(rf'mov ({_VECTOR})\.([sd])\[([0-3])\], v({_FP_SCRATCH})\.([sd])\[0\]')
-_EXTRACT_LANE = re.compile(
-    rf'mov (?:([sd])({_FP_SCRATCH})|v({_FP_SCRATCH})\.([sd])\[0\]), ({_VECTOR})\.([sd])\[([0-3])\]')
-# A write of some lanes only, which liveness counts as a whole definition.
-_PARTIAL_VECTOR = re.compile(r'[a-z0-9]+ \{?v(\d+)\.[0-9]*[bhsd]\}?\[')
-
-
-def _number(register):
-    return int(register[1:])
-
-
-def _dead_after(register, live):
-    return _number(register) in _SCRATCH and _number(register) not in live
-
-
-def _constant(text):
+def _constant(inst):
     """(register, value) of MOVZ/MOVN/MOV #imm or ORR zr, #imm; None otherwise."""
-    match = _CONSTANT.fullmatch(text)
-    if match is None:
+    register = inst.args[0]
+    if not is_gpr(register):
         return None
-    if match[5]:
-        bits = 32 if match[6][0] == 'w' else 64
-        return match[6], int(match[7], 0) & ((1 << bits) - 1)
-    value = _constant_value(match)
-    return None if value is None else (match[2], value)
-
-
-def _constant_value(match):
-    bits = 32 if match[2][0] == 'w' else 64
-    value = int(match[3], 0)
-    if match[1] in {'movz', 'movn'}:
+    ones = (1 << register_bits(register)) - 1
+    if inst.op == 'orr':
+        if not has_immediate(inst, 2) or not is_core(inst.args[1]) or not inst.args[1].zero:
+            return None
+        return register, inst.args[2].value & ones
+    if type(inst.args[1]) is not Imm:
+        return None
+    value = inst.args[1].value
+    if len(inst.args) == 3 and (inst.op == 'mov' or inst.args[2] != Shift('lsl', 16, 'lsl #16')):
+        return None
+    if inst.op != 'mov':
         if not 0 <= value <= 0xffff:
             return None
-        value <<= int(match[4] or 0)
-        if match[1] == 'movn':
+        value <<= 16 if len(inst.args) == 3 else 0
+        if inst.op == 'movn':
             value = ~value
-    elif match[4]:
-        return None
-    return value & ((1 << bits) - 1)
+    return register, value & ones
 
 
 def _addsub_encodable(value):
     return 0 <= value <= 0xfff or (value & 0xfff == 0 and value >> 12 <= 0xfff)
 
 
+# Dead-temporary folds. Each receives the producer, its consumer and the
+# registers live after both, and returns (replacement, kind) or None.
+_FOLDS = PairRules()
+
+
+@_FOLDS.rule('movz movn mov orr', {2, 3}, 'csel', {4})
+def _fold_constant_select(first, second, live):
+    if (constant := _constant(first)) is None:
+        return None
+    temporary, value = constant
+    destination, true, false, condition = second.args
+    if (not is_gpr(destination) or not is_core(true, false) or condition.text not in INVERSE
+            or not same_width(temporary, true, false, destination)
+            or (true == temporary) == (false == temporary) or not is_dead_scratch(temporary, live)):
+        return None
+    zero = Reg(destination.kind, 31)
+    # csel d, K, o, c == c ? K : o; csinc/csinv give zr+1 / ~zr on the false arm.
+    other, when = (false, INVERSE[condition.text]) if true == temporary else (true, condition.text)
+    if value == 0:
+        arms = (zero, false) if true == temporary else (true, zero)
+        return (make('csel', destination, *arms, condition),), 'constant-select'
+    if value in {1, (1 << register_bits(destination)) - 1}:
+        return (make('csinc' if value == 1 else 'csinv', destination, other, zero, when),), 'constant-select'
+    return None
+
+
+@_FOLDS.rule('ldr ldrb ldrh ldrsb ldrsh ldrsw', {2}, 'mov', {2})
+def _fold_load_destination(first, second, live):
+    # A faulting load writes nothing in either form.
+    (data, memory), (destination, source) = first.args, second.args
+    if (not is_gpr(data, destination, source) or type(memory) is not Mem or memory.writeback
+            or source != data or destination == source or not same_width(destination, data)
+            or not is_dead_scratch(data, live)):
+        return None
+    return (make(first.op, destination, memory),), 'load-destination'
+
+
+@_FOLDS.rule('movz movn mov orr', {2, 3}, 'mvn', {2})
+def _fold_inverted_constant(first, second, live):
+    if (constant := _constant(first)) is None:
+        return None
+    temporary, value = constant
+    destination, source = second.args
+    if (not is_gpr(destination) or source != temporary or not same_width(destination, temporary)
+            or not is_dead_scratch(temporary, live)):
+        return None
+    for shift in (0, 16):
+        if value & ~(0xffff << shift) == 0:
+            suffix = (f'lsl #{shift}',) if shift else ()
+            return (make('movn', destination, f'#{value >> shift}', *suffix),), 'inverted-constant'
+    return None
+
+
+_CORE_KIND = {'s': 'w', 'd': 'x'}
+
+
+@_FOLDS.rule('fmov', {2}, 'mov', {2})
+def _fold_lane_from_register(first, second, live):
+    (scratch, source), (lane, moved) = first.args, second.args
+    if (type(scratch) is not Reg or scratch.kind not in 'sd' or not is_core(source)
+            or source.kind != _CORE_KIND[scratch.kind]
+            or type(lane) is not Lane or lane.kind != scratch.kind or not lane.valid
+            or moved != Lane(scratch.number, scratch.kind, 0) or lane.number == scratch.number
+            or not is_dead_vector(scratch.number, live)):
+        return None
+    return (make('mov', lane, source),), 'lane-from-register'
+
+
+@_FOLDS.rule('mov', {2}, 'fmov', {2})
+def _fold_lane_to_register(first, second, live):
+    # The consumer reads lane zero only; a lane-zero insert writes exactly that.
+    (scratch, lane), (destination, moved) = first.args, second.args
+    if (type(lane) is not Lane or lane.kind not in 'sd' or not lane.valid or not is_gpr(destination)
+            or type(scratch) not in {Reg, Lane}
+            or destination.kind != _CORE_KIND[lane.kind]
+            or scratch not in (Reg(lane.kind, scratch.number), Lane(scratch.number, lane.kind, 0))
+            or moved != Reg(lane.kind, scratch.number) or not is_dead_vector(scratch.number, live)):
+        return None
+    return (make('mov', destination, lane),), 'lane-to-register'
+
+
+_ACCESSES = 'ldr str ldrb strb ldrh strh ldrsb ldrsh ldrsw'
+
+
+def _stores(inst, register):
+    data = inst.args[0]
+    return inst.op.startswith('str') and is_gpr(data) and data.number == register.number
+
+
+def _is_extend(shift):
+    return type(shift) is Shift and shift.op in {'uxtw', 'sxtw'} and shift.amount is None
+
+
+@_FOLDS.rule('mov add sub', {2, 3}, _ACCESSES, {2})
+def _fold_copied_index(first, second, live):
+    temporary, source = first.args[:2]
+    memory = second.args[1]
+    if (not is_gpr(temporary, source) or not (len(first.args) == 2 if first.op == 'mov'
+                                              else has_immediate(first, 2, 0))
+            or type(memory) is not Mem or memory.writeback or not is_wide(memory.base)
+            or memory.offset != temporary or not (memory.extend is None or _is_extend(memory.extend))
+            or not same_width(source, temporary) or memory.base.number == temporary.number
+            or _stores(second, temporary) or not is_dead_scratch(temporary, live)):
+        return None
+    extend = f', {memory.extend.op}' if memory.extend else ''
+    return (make(second.op, second.args[0], f'[{memory.base.text}, {source.text}{extend}]'),), 'copied-index'
+
+
+def _signed_amount(inst):
+    """The signed addend of ``add/sub r, r, #imm{, lsl #12}``, or None."""
+    if (not is_gpr(*inst.args[:2]) or type(inst.args[2]) is not Imm
+            or len(inst.args) == 4 and inst.args[3] != Shift('lsl', 12, 'lsl #12')):
+        return None
+    amount = inst.args[2].value << (12 if len(inst.args) == 4 else 0)
+    return amount if inst.op == 'add' else -amount
+
+
+@_FOLDS.rule('add sub', {3, 4}, 'add sub', {3, 4})
+def _fold_immediate_chain(first, second, live):
+    inner, outer = _signed_amount(first), _signed_amount(second)
+    if inner is None or outer is None:
+        return None
+    (temporary, source), (destination, middle) = first.args[:2], second.args[:2]
+    if (middle != temporary or not same_width(temporary, source, destination)
+            or not is_dead_scratch(temporary, live)):
+        return None
+    mask = (1 << register_bits(temporary)) - 1
+    total = (inner + outer) & mask
+    if total == 0:
+        return (make('mov', destination, source),), 'immediate-chain'
+    for op, amount in (('add', total), ('sub', (-total) & mask)):
+        if _addsub_encodable(amount):
+            return (make(op, destination, source, f'#{amount}'),), 'immediate-chain'
+    return None
+
+
+@_FOLDS.rule('add', {3, 4}, _ACCESSES, {2})
+def _fold_register_address(first, second, live):
+    temporary, base, index, *extend = first.args
+    data, memory = second.args
+    if (not is_wide(temporary, base) or not is_gpr(index) or type(data) is not Reg or data.kind == 'sp'
+            or extend and not _is_extend(extend[0]) or bool(extend) != (index.kind == 'w')
+            or type(memory) is not Mem or memory != Mem(temporary, None, None, False, f'[{temporary.text}]')
+            or _stores(second, temporary) or not is_dead_scratch(temporary, live)):
+        return None
+    suffix = f', {extend[0].op}' if extend else ''
+    return (make(second.op, data, f'[{base.text}, {index.text}{suffix}]'),), 'register-address'
+
+
 def _temporary_fold(first, second, live):
     """(replacement, kind) for one dead-temporary fold, or None."""
-    if (constant := _constant(first)) and (select := _SELECT.fullmatch(second)):
-        temporary, value = constant
-        destination, true, false, condition = select.groups()
-        width = destination[0]
-        if (not temporary[0] == true[0] == false[0] == width
-                or (true == temporary) == (false == temporary) or not _dead_after(temporary, live)):
-            return None
-        ones = (1 << (32 if width == 'w' else 64)) - 1
-        zero = width + 'zr'
-        # csel d, K, o, c == c ? K : o; csinc/csinv give zr+1 / ~zr on the false arm.
-        other, when = (false, _INVERSE[condition]) if true == temporary else (true, condition)
-        if value == 0:
-            arms = (zero, false) if true == temporary else (true, zero)
-            return (f'csel {destination}, {arms[0]}, {arms[1]}, {condition}',), 'constant-select'
-        if value in {1, ones}:
-            op = 'csinc' if value == 1 else 'csinv'
-            return (f'{op} {destination}, {other}, {zero}, {when}',), 'constant-select'
-        return None
-    if (load := _LOAD.fullmatch(first)) and (copy := _COPY.fullmatch(second)):
-        # A faulting load writes nothing in either form.
-        if (copy[2] == load[2] and copy[1] != copy[2] and copy[1][0] == load[2][0]
-                and _dead_after(load[2], live)):
-            return (f'{load[1]} {copy[1]}, {load[3]}',), 'load-destination'
-        return None
-    if (constant := _constant(first)) and (invert := _INVERT.fullmatch(second)):
-        temporary, value = constant
-        if invert[2] != temporary or invert[1][0] != temporary[0] or not _dead_after(temporary, live):
-            return None
-        for shift in (0, 16):
-            if value & ~(0xffff << shift) == 0:
-                suffix = f', lsl #{shift}' if shift else ''
-                return (f'movn {invert[1]}, #{value >> shift}{suffix}',), 'inverted-constant'
-        return None
-    if (move := _FROM_GPR.fullmatch(first)) and (insert := _INSERT_LANE.fullmatch(second)):
-        kind, scratch, source = move.groups()
-        if (insert[4] != scratch or not kind == insert[2] == insert[5]
-                or source[0] != ('w' if kind == 's' else 'x') or insert[1] == f'v{scratch}'
-                or kind == 'd' and int(insert[3]) > 1 or 32 + int(scratch) in live):
-            return None
-        return (f'mov {insert[1]}.{kind}[{insert[3]}], {source}',), 'lane-from-register'
-    if (extract := _EXTRACT_LANE.fullmatch(first)) and (move := _TO_GPR.fullmatch(second)):
-        # The consumer reads lane zero only; a lane-zero insert writes exactly that.
-        kind, scratch = extract[1] or extract[4], extract[2] or extract[3]
-        if (move[2] != kind or move[3] != scratch or extract[6] != kind
-                or move[1][0] != ('w' if kind == 's' else 'x')
-                or kind == 'd' and int(extract[7]) > 1 or 32 + int(scratch) in live):
-            return None
-        return (f'mov {move[1]}, {extract[5]}.{kind}[{extract[7]}]',), 'lane-to-register'
-    if (copy := _COPY_INDEX.fullmatch(first)) and (access := _INDEXED_ACCESS.fullmatch(second)):
-        temporary, source = (copy[1], copy[2]) if copy[1] else (copy[3], copy[4])
-        data = access[2]
-        if (access[4] != temporary or source[0] != temporary[0] or access[3][1:] == temporary[1:]
-                or (access[1].startswith('str') and data[0] in 'wx' and data[1:] == temporary[1:])
-                or not _dead_after(temporary, live)):
-            return None
-        return (f'{access[1]} {data}, [{access[3]}, {source}{access[5] or ""}]',), 'copied-index'
-
-    if (inner := _ADD_IMMEDIATE.fullmatch(first)) and (outer := _ADD_IMMEDIATE.fullmatch(second)):
-        if (outer[3] != inner[2] or not inner[2][0] == inner[3][0] == outer[2][0]
-                or not _dead_after(inner[2], live)):
-            return None
-        bits = 32 if inner[2][0] == 'w' else 64
-        mask = (1 << bits) - 1
-
-        def signed(match):
-            amount = int(match[4], 0) << int(match[5] or 0)
-            return amount if match[1] == 'add' else -amount
-        total = (signed(inner) + signed(outer)) & mask
-        if total == 0:
-            return (f'mov {outer[2]}, {inner[3]}',), 'immediate-chain'
-        for op, amount in (('add', total), ('sub', (-total) & mask)):
-            if _addsub_encodable(amount):
-                return (f'{op} {outer[2]}, {inner[3]}, #{amount}',), 'immediate-chain'
-        return None
-    if (address := _REGISTER_ADDRESS.fullmatch(first)) and (access := _BASE_ACCESS.fullmatch(second)):
-        temporary, base, index, extend = address.groups()
-        if (access[3] != temporary or (extend is None) != (index[0] == 'x')
-                or (access[1].startswith('str') and _number(access[2]) == _number(temporary)
-                    and access[2][0] in 'wx')
-                or not _dead_after(temporary, live)):
-            return None
-        suffix = f', {extend}' if extend else ''
-        return (f'{access[1]} {access[2]}, [{base}, {index}{suffix}]',), 'register-address'
+    for fold in _FOLDS.select(first, second):
+        folded = fold(first, second, live)
+        if folded is not None:
+            return folded
     return None
 
 
@@ -591,24 +604,27 @@ def scratch_temporaries(lines, *, independent=True):
     templates). Region members may carry scratch into the next PC, so every
     scratch register stays live at their exits.
     """
-    from .sr_instruction_optimizer import ALL_HOST_REGISTERS, instruction_liveness
+    from .sr_instruction_optimizer import instruction_liveness
     live_out = frozenset() if independent else ALL_HOST_REGISTERS
     output, changed = tuple(lines), False
     while True:
         live, facts = instruction_liveness(output, live_out=live_out, ordered=True)
         # Vectors partially written at or after each line.
+        # Liveness counts a write of some lanes only as a whole definition.
+        insts = [parse(line) for line in output]
         partial = [frozenset()] * (len(output) + 1)
         for index in reversed(range(len(output))):
-            match = _PARTIAL_VECTOR.match(_code(output[index]))
-            partial[index] = partial[index + 1] | ({32 + int(match[1])} if match else set())
+            target = insts[index].args[0] if insts[index].args else None
+            partial[index] = partial[index + 1] | (
+                {32 + target.number} if type(target) in {Lane, ListLane} else frozenset())
         rewritten, at, swept = [], 0, False
         while at < len(output):
             if at + 1 < len(output):
                 # The consumer's own result never keeps the old temporary alive.
                 after = (live[at + 1] - facts[at + 1][1]) | partial[at + 2]
-                folded = _temporary_fold(_code(output[at]), _code(output[at + 1]), after)
+                folded = _temporary_fold(insts[at], insts[at + 1], after)
                 if folded is not None:
-                    rewritten.extend(folded[0])
+                    rewritten.extend(inst.text for inst in folded[0])
                     at += 2
                     swept = True
                     continue
@@ -648,33 +664,27 @@ def enabled_body_rules(options):
     return frozenset(rule for rule in BODY_RULES if RULE_OPTIONS[rule] in options)
 
 
-_TERMINAL = re.compile(r'(b [^\s,]+|br x\d+|ret|brk #\d+)')
-
-
 def ends_without_fallthrough(lines):
     """True when control cannot run past the last line of this body."""
-    code = [line for line in map(_code, lines) if line]
-    if not code:
+    insts = [inst for inst in map(parse, lines) if inst.kind != 'empty']
+    if not insts:
         return False
-    last = code[-1]
-    if _WORD.fullmatch(last):
-        return len(code) > 1 and code[-2].startswith('brk #')
-    return _TERMINAL.fullmatch(last) is not None
+    last = insts[-1]
+    if is_code_word(last):
+        return len(insts) > 1 and insts[-2].op == 'brk'
+    return (last.op in {'b', 'br', 'brk'} and len(last.args) == 1
+            or last.op == 'ret' and not last.args)
 
 
 def referenced_labels(lines):
     """Every ``.L`` label named as an operand anywhere in ``lines``."""
-    found = set()
-    for line in lines:
-        code = _code(line)
-        if not code or code.endswith(':') or code.startswith('.'):
-            continue
-        found.update(re.findall(r'(?<![\w.$])(\.L[A-Za-z0-9_.$]+)', code))
-    return found
+    return {label for line in lines if parse(line).kind not in {'empty', 'label', 'directive'}
+            for label in local_labels(line)}
 
 
 _MISMATCH = '.Lsr_ret_mismatch_'
 _MISMATCH_SLOT = '.Lsr_ret_mismatch_@'
+_RETURN_TAIL = re.compile(r'sr_ret_tail_([0-9a-f]{8})')
 
 
 def return_tail_label(rva):
@@ -692,22 +702,18 @@ def _return_core(lines, rva, guest):
     lines = tuple(lines)
     skip = f'.Lsr_cond_skip_{guest:08x}'
     condition = None
-    first = re.fullmatch(rf'b\.({_CONDITION}) {re.escape(skip)}', _code(lines[0])) if lines else None
-    if first is not None:
+    first = parse(lines[0]) if lines else None
+    if first is not None and first.op.startswith('b.') and first.args == (Name(skip),):
         if _code(lines[-1]) != skip + ':':
             return None
-        condition, lines = first[1], lines[1:-1]
-    code = [_code(line) for line in lines]
-    instructions = [line for line in code if line]
+        condition, lines = first.op[2:], lines[1:-1]
+    insts = [inst for inst in map(parse, lines) if inst.kind != 'empty']
     own = f'{_MISMATCH}{rva:08x}'
-    if (not instructions or instructions[-1] != 'ret'
-            or any(line.endswith(':') or line.startswith('.') or line.startswith('brk ')
-                   for line in instructions)
+    if (not insts or insts[-1].code != 'ret'
+            or any(inst.kind in {'label', 'directive'} or inst.op == 'brk' for inst in insts)
             or not referenced_labels(lines) <= {own}):
         return None
-    core = tuple(re.sub(rf'(?<![\w.$]){re.escape(own)}(?![\w.$])', _MISMATCH_SLOT, line)
-                 for line in lines)
-    return condition, core
+    return condition, tuple(rename_labels(line, {own: _MISMATCH_SLOT}) for line in lines)
 
 
 def share_return_tails(bodies):
@@ -735,7 +741,7 @@ def share_return_tails(bodies):
                                  for line in core)]
         for index, rva, condition in members:
             replaced[index] = ((f'b {label}',) if condition is None
-                               else (f'b.{_INVERSE[condition]} {label}',))
+                               else (f'b.{INVERSE[condition]} {label}',))
             if rva != first and any(_MISMATCH_SLOT in line for line in core):
                 unused.append(rva)
     return replaced, tuple(tails), tuple(unused)
@@ -750,10 +756,12 @@ def expand_shared_return(lines, rva, guest, source_lines):
     code = [line for line in map(_code, lines) if line]
     if len(code) != 1:
         return None
-    branch = re.fullmatch(rf'(?:b|b\.({_CONDITION})) (sr_ret_tail_([0-9a-f]{{8}}))', code[0])
-    if branch is None:
+    branch = parse(code[0])
+    condition = branch.op[2:] or None
+    tail_label = _RETURN_TAIL.fullmatch(branch.args[-1].text) if branch.args else None
+    if tail_label is None or len(branch.args) != 1 or branch.op != 'b' and condition not in INVERSE:
         return None
-    label = branch[2] + ':'
+    label = tail_label[0] + ':'
     starts = [i for i, line in enumerate(source_lines) if _code(line) == label]
     if len(starts) != 1:
         return None
@@ -764,14 +772,12 @@ def expand_shared_return(lines, rva, guest, source_lines):
             break
     else:
         return None
-    first = int(branch[3], 16)
-    own = tuple(re.sub(rf'(?<![\w.$]){re.escape(f"{_MISMATCH}{first:08x}")}(?![\w.$])',
-                       f'{_MISMATCH}{rva:08x}', line) for line in tail)
-    if branch[1] is None:
+    own = tuple(rename_labels(line, {_MISMATCH + tail_label[1]: f'{_MISMATCH}{rva:08x}'}) for line in tail)
+    if condition is None:
         body = own
     else:
         skip = f'.Lsr_cond_skip_{guest:08x}'
-        body = (f'b.{_INVERSE[branch[1]]} {skip}', *own, skip + ':')
+        body = (f'b.{INVERSE[condition]} {skip}', *own, skip + ':')
     # The expansion must itself be a shareable return of this PC.
     return body if _return_core(body, rva, guest) is not None else None
 
@@ -783,9 +789,9 @@ def shared_return_tail_sizes(records, source_lines):
         if SHARED_RETURN_RULE not in record.get('engine_lowering', {}).get('rules', ()):
             continue
         for line in source_lines:
-            match = re.search(r'(?<![\w.$])(sr_ret_tail_[0-9a-f]{8})(?![\w.$])', _code(line))
-            if match and not _code(line).endswith(':'):
-                sizes.setdefault(match[1], None)
+            for arg in parse(line).args:
+                if _RETURN_TAIL.fullmatch(arg.text):
+                    sizes.setdefault(arg.text, None)
     for name in sizes:
         label = name + ':'
         starts = [i for i, line in enumerate(source_lines) if _code(line) == label]

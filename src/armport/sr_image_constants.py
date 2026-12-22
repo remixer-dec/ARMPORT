@@ -27,7 +27,8 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
 from .sr_contract import GUEST_INDEX_TO_HOST_W
-from .sr_decode import Imm, Mem, Reg, RegList, Shifted, VReg
+from .sr_decode import Imm, Mem, Reg, RegList
+from .sr_decode_types import VReg
 from .sr_guest_flags import _decode, is_call_site
 from .sr_image import reject_packed_relocations
 

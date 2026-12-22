@@ -7,7 +7,7 @@ import argparse
 from pathlib import Path
 
 from armport.io import read_json
-from armport.sr_function import EmitLibrary
+from armport.sr_program import EmitLibrary
 from armport.sr_patch_rebuild import prepare_patch_rebuild, reemit_patch_rebuild
 from armport.sr_patch_declare import load_patch_declarations
 

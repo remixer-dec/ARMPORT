@@ -9,7 +9,7 @@ from armport.errors import InputError
 from armport.io import sha256_file, write_json
 from armport.sr_source_function_boundaries import load_declared_function_boundaries
 from armport.sr_b3 import build_source_intercept_index
-from armport.sr_verify_fn import SrFunctionIntercept
+from armport.sr_function_abi import SrFunctionIntercept
 
 
 class SourceFunctionBoundaryTests(unittest.TestCase):

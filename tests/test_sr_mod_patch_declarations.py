@@ -2,7 +2,7 @@
 import copy
 import unittest
 
-from armport.sr_mod_object import ModObjectError, nodes
+from armport.sr_mod_ast import ModObjectError, nodes
 from armport.sr_mod_patch_declarations import extract_patch_buffers
 
 

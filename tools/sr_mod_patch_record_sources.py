@@ -5,7 +5,7 @@ loop. It makes no claim that every API call or dynamic patch was extracted.
 """
 import re
 
-from armport.sr_mod_object import ModObjectError, canonical_type
+from armport.sr_mod_ast import ModObjectError, canonical_type
 from armport.sr_mod_patch_declarations import closed_compiler_bindings
 
 

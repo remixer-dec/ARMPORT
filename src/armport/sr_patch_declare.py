@@ -7,7 +7,7 @@ from .io import read_json, sha256_file, stable_digest
 from .sr_contract import SR_CONTRACT_ID
 from .sr_decode import UnsupportedEncoding, decode
 from .sr_patch import _Elf, _bytes, _uint, require_same_instruction_boundary
-from .sr_ledger import require_identity
+from .io import require_identity
 
 
 def declare_instruction_patches(*, source: Path, library: str, guest_base: int, declarations) -> dict:

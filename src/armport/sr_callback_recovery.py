@@ -16,6 +16,13 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from .errors import InputError
+from .extract_decode import _decode_reachable
+from .extract_elf import (
+    _arm_architecture_contract, _collect_address_relocations, _collect_relocations, _collect_symbols,
+    _executable_sections, _hidden_name, _load_dependencies, collect_plt_symbols,
+)
+from .extract_function import _extract_function
+from .extract_models import _DecodeRejected, _Symbol
 from .sr_address_taken_entries import pic_pointer_escapes
 
 
@@ -100,13 +107,6 @@ class CallbackRecoveryIndex:
                 dict(proof, caller=packet['function_id']))
 
     def recover(self):
-        from .extract import (_arm_architecture_contract, _collect_address_relocations,
-                              collect_plt_symbols, _executable_sections,
-                              _extract_function, _hidden_name, _load_dependencies)
-        from .extract_decode import _decode_reachable
-        from .extract_elf import _collect_relocations, _collect_symbols
-        from .extract_models import _DecodeRejected, _Symbol
-
         spans = sorted(self.spans)
         starts, ends = [], []
         for low, high in spans:

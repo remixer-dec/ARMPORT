@@ -8,7 +8,7 @@ from tools.sr_function_failure_replay import (saved_batch_bindings, saved_input_
 from armport.errors import InputError
 from tools.sr_function_worker_canary import FUNCTION_PAGE, canaries
 from tools.sr_neon_memory_canary import input_batch
-from armport.sr_verify_fn import SrFunctionPage
+from armport.sr_function_abi import SrFunctionPage
 
 
 class SavedBatchBindingsTests(unittest.TestCase):

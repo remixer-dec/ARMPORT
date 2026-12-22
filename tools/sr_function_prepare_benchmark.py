@@ -13,8 +13,10 @@ from armport.progress_reporting import ProgressReporter
 from armport.sr_b3 import SrSourceInterceptIndex, RETURN_SENTINEL
 from armport.sr_function_prepare import NativeArtifactPreparer, NativeInterceptIndex, build_function_preparer
 from armport.sr_function_transport import encode_artifact_patch
-from armport.sr_verify_fn import (SrFunctionIntercept, SrFunctionPage, SrFunctionBatch,
-                                encode_function_batch, _function_artifact_copy_prefix)
+from armport.sr_function_abi import SrFunctionIntercept, SrFunctionPage
+from armport.sr_verify_fn import (
+    SrFunctionBatch, encode_function_batch, _function_artifact_copy_prefix,
+)
 
 
 def main():

@@ -15,10 +15,10 @@ from armport.sr_b3 import (
 from armport.sr_target_fn import (
     NativeFunctionTargetRunner, SrTargetIntercept, SrTargetPcRange, build_native_function_target,
 )
-from armport.sr_verify_fn import (
-    SrFunctionBatch, SrFunctionIntercept, SrFunctionPage, encode_function_batch,
-    SR_FUNCTION_INTERCEPT_SENTINEL,
+from armport.sr_function_abi import (
+    SrFunctionIntercept, SrFunctionPage, SR_FUNCTION_INTERCEPT_SENTINEL,
 )
+from armport.sr_verify_fn import SrFunctionBatch, encode_function_batch
 try:
     from .sr_function_worker_canary import canaries, FUNCTION_PAGE, TARGET, IMPORT
 except ImportError:

@@ -5,8 +5,10 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from armport.sr_mod_object import (ModObjectError, companion_source, compiler_roots,
-                                  object_routes, plan_builtin, source_root)
+from armport.sr_mod_ast import ModObjectError
+from armport.sr_mod_object import (
+    companion_source, compiler_roots, object_routes, plan_builtin, source_root,
+)
 
 
 def fixture(namespace='fixture', name='replacement', pointer='void *'):
@@ -139,13 +141,13 @@ class SrModObjectTests(unittest.TestCase):
                         # A separate checked-field pass may already own the
                         # widened operand. Its rewrite must survive wrapping.
                         field = b'sr_mod::guest_field<unsigned int>(base, offset)'
-                        with patch('armport.sr_mod_pointer_views.plan_pointer_views',
+                        with patch('armport.sr_mod_object.plan_pointer_views',
                                    return_value=([(a, a+4, field)], set(), {'indirect_game_calls': []})):
                             _, composed = plan_builtin(source, root, 'mods/builtin/fixture.cpp')
                         self.assertIn(b'sr_mod::guest_pointer_cast<void *>(', composed)
                         self.assertEqual(composed.count(field), 1)
                         self.assertNotIn(b'word', composed)
-                        with patch('armport.sr_mod_pointer_views.plan_pointer_views',
+                        with patch('armport.sr_mod_object.plan_pointer_views',
                                    return_value=([(begin-1, a+4, field)], set(), {'indirect_game_calls': []})):
                             # The error names both edits: line, original text, replacement.
                             with self.assertRaisesRegex(ModObjectError,

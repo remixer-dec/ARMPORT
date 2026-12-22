@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Mapping, Any
 
 from .io import sha256_file
-from .sr_replay import read_trace
+from .sr_replay_trace import read_trace
 from .sr_trace import TraceError
 
 HEADER = struct.Struct("<8s32sII")

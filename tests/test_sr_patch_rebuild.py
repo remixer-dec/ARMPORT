@@ -9,7 +9,7 @@ from unittest.mock import patch
 from armport.errors import InputError
 from armport.io import read_json, read_jsonl, sha256_file, stable_digest, write_gzip_jsonl, write_json, write_jsonl
 from armport.sr_contract import SR_CONTRACT_ID
-from armport.sr_function import EmitLibrary
+from armport.sr_program import EmitLibrary
 from armport.sr_patch_rebuild import prepare_patch_rebuild, reemit_patch_rebuild
 
 

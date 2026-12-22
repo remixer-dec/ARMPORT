@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from armport.errors import InputError
 from armport.io import read_jsonl, write_gzip_jsonl
-from armport.sr_function import product_registry, template_identity_hash
+from armport.sr_emitter import template_identity_hash
+from armport.sr_function import product_registry
 from armport.sr_patch import (
     NOP, QualificationIndex, _Elf, _UniqueSymbolIndex, _linked_map, branch_bytes, local_branch_matches, place_replacement,
     require_same_instruction_boundary, write_patch_plan,

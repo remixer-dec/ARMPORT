@@ -97,9 +97,16 @@ def audit(qualification_root, output, preview_compiler=False):
         original_texts={owner:(emission/name/'functions'/(entry['symbol']+'.s')).read_text()
                         for owner,entry in primary.items()}
         from armport.sr_contract import get_sr_contract
-        from armport.sr_function import (EmitLibrary, _Resolver, _FunctionEmitter,
-            load_library_functions, attach_landing_pads, load_census_instances,
-            product_registry, local_subroutine_targets)
+        from armport.sr_emitter import FunctionEmitter
+        from armport.sr_function import product_registry
+        from armport.sr_private_frames import local_subroutine_targets
+        from armport.sr_program import (
+            EmitLibrary,
+            _Resolver,
+            load_library_functions,
+            attach_landing_pads,
+            load_census_instances,
+        )
         spec=EmitLibrary(name,Path(library['source']),Path(library['packets']),
             Path(library['census']),library['image_base'],Path(library['executable_ownership']))
         functions,plt,shared=load_library_functions(spec)
@@ -113,7 +120,7 @@ def audit(qualification_root, output, preview_compiler=False):
             # Reconstruct all source-proved entry requirements before any
             # preview emission, including continuation-only leaf owners.
             for function in functions:
-                _FunctionEmitter(resolver,function,census,registry,contract).discover()
+                FunctionEmitter(resolver,function,census,registry,contract).discover()
             resolver.private_frame_owners.clear()
             for function in functions:local_subroutine_targets(resolver,function)
             source_dir=output.with_suffix('.sources')/name
@@ -124,7 +131,7 @@ def audit(qualification_root, output, preview_compiler=False):
                     for target in re.findall(r'^bl (sr_f_[0-9a-f]+)$',old_text,re.M))
                 if (function.function_id not in declared and
                         function.ordinal not in resolver.private_frame_owners and not own_calls):continue
-                emitted=_FunctionEmitter(resolver,function,census,registry,contract).emit()
+                emitted=FunctionEmitter(resolver,function,census,registry,contract).emit()
                 previews[function.function_id]=emitted.text
                 (source_dir/(emitted.symbol+'.s')).write_text(emitted.text)
             counts['previewed_owners']+=len(previews)

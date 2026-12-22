@@ -13,14 +13,10 @@ from armport.sr_b3 import (
     build_real_batch, load_prelinked_pages, packet_index, source_intercepts,
 )
 from armport.sr_target_fn import NativeFunctionTargetRunner, SrProductFunctionImage, SrTargetIntercept
+from armport.sr_function_abi import SR_FUNCTION_INTERCEPT_FUNCTION
 from armport.sr_verify_fn import (
-    SR_FUNCTION_INTERCEPT_FUNCTION,
-    SrFunctionCandidate,
-    SrFunctionHttpClient,
-    add_target_fault_guards,
-    compare_function_results,
-    encode_function_batch,
-    load_function_candidates,
+    SrFunctionCandidate, SrFunctionHttpClient, add_target_fault_guards,
+    compare_function_results, encode_function_batch, load_function_candidates,
 )
 
 

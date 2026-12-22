@@ -66,7 +66,7 @@ class PerformancePipelineTests(unittest.TestCase):
     def test_reused_artifact_rejects_old_frame_abi_despite_matching_config(self):
         with patch.object(sys,'path',[str(Path('tools').resolve()),*sys.path]):
             from tools.sr_fp_status_qualify import validate_reused_construction
-        from armport.sr_function import PRIVATE_CALL_FRAME_POLICY
+        from armport.sr_private_frames import PRIVATE_CALL_FRAME_POLICY
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             config=dict(emissions=['emission-1','emission-2'],libraries=[dict(name='guest.so')])

@@ -17,7 +17,8 @@ from types import SimpleNamespace
 from armport.errors import InputError
 from armport.io import write_json
 from armport.sr_b3 import source_call_returns
-from armport.sr_verify_fn import SrFunctionHttpClient, SrFunctionIntercept
+from armport.sr_function_abi import SrFunctionIntercept
+from armport.sr_verify_fn import SrFunctionHttpClient
 try:
     from .sr_function_worker_canary import FUNCTION_PAGE, TARGET, SENTINEL, batch, branch_word
 except ImportError:

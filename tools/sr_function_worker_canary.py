@@ -12,19 +12,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from armport.progress_reporting import ProgressReporter
-from armport.sr_verify_fn import (
-    SR_FUNCTION_INTERCEPT_FUNCTION,
-    SR_FUNCTION_INTERCEPT_IMPORT,
-    SR_FUNCTION_INTERCEPT_SENTINEL,
-    SR_FUNCTION_INTERCEPT_SVC,
-    SR_FUNCTION_PAGE_EXECUTE,
-    SR_FUNCTION_PAGE_READ,
-    SrFunctionBatch,
-    SrFunctionHttpClient,
-    SrFunctionIntercept,
-    SrFunctionPage,
-    encode_function_batch,
+from armport.sr_function_abi import (
+    SR_FUNCTION_INTERCEPT_FUNCTION, SR_FUNCTION_INTERCEPT_IMPORT,
+    SR_FUNCTION_INTERCEPT_SENTINEL, SR_FUNCTION_INTERCEPT_SVC, SR_FUNCTION_PAGE_EXECUTE,
+    SR_FUNCTION_PAGE_READ, SrFunctionIntercept, SrFunctionPage,
 )
+from armport.sr_verify_fn import SrFunctionBatch, SrFunctionHttpClient, encode_function_batch
 
 
 DEFAULT_ENDPOINT = os.environ.get("ARMPORT_ENDPOINT")

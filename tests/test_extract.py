@@ -6,27 +6,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 from armport.extract import (
-    _admit_aligned_a32_residual_lookup,
-    _admit_reachable_with_deferred_unreachable,
-    _DecodeDependencyCache,
-    _DiscoveredTarget,
-    _IsaStateProof,
-    _Mapping,
-    _RelocationEvidence,
-    _Seed,
-    _Symbol,
-    _collect_relocated_code_pointer_seeds,
-    _decode_reachable,
-    _executable_sections,
-    _function_identity,
-    _load_dependencies,
-    _merge_discovered_targets,
-    _runtime_layout_for_bounded_size,
+    _DecodeDependencyCache, _merge_discovered_targets, _runtime_layout_for_bounded_size,
     scan_elf,
 )
-from armport.extract_elf import _proven_plt_layout
-from armport.extract_models import _DecodedFunction, _Entry
-from armport.extract_runtime import RuntimeLayoutRegion
+from armport.extract_decode import _decode_reachable
+from armport.extract_elf import (
+    _collect_relocated_code_pointer_seeds, _executable_sections, _load_dependencies,
+    _proven_plt_layout,
+)
+from armport.extract_function import (
+    _admit_aligned_a32_residual_lookup, _admit_reachable_with_deferred_unreachable,
+    _function_identity,
+)
+from armport.extract_models import (
+    RuntimeLayoutRegion, _DecodedFunction, _DiscoveredTarget, _Entry, _IsaStateProof, _Mapping,
+    _RelocationEvidence, _Seed, _Symbol,
+)
+from armport.extract_walk import _decode_reachable_known_mode
 
 from .helpers import (
     write_arm_call_elf,
@@ -528,8 +524,8 @@ class ExtractTests(unittest.TestCase):
             elf = Path(temporary) / "input.o"
             write_arm_elf(elf)
             with patch(
-                "armport.extract_decode._decode_reachable",
-                wraps=_decode_reachable,
+                "armport.extract_decode._decode_reachable_known_mode",
+                wraps=_decode_reachable_known_mode,
             ) as decode:
                 functions, rejected = scan_elf(elf)
 

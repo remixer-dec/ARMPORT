@@ -10,19 +10,18 @@ from unittest.mock import patch
 
 from armport.sr_contract import get_sr_contract
 from armport.sr_engine_labels import relax_cold_conditional_branches
+from armport.sr_emitter import LONG_BRANCH_GUEST_BYTES, FunctionEmitter, template_identity_hash
 from armport.sr_function import (
-    CATCH_POP_LINES,
-    FRAME_LINES,
-    EmitLibrary,
-    LONG_BRANCH_GUEST_BYTES,
-    _Function,
-    _FunctionEmitter,
-    _Pc,
-    _Resolver,
     product_registry,
     run_sr_emit,
-    template_identity_hash,
-    local_subroutine_targets,
+)
+from armport.sr_transfers import CATCH_POP_LINES, FRAME_LINES
+from armport.sr_private_frames import local_subroutine_targets
+from armport.sr_program import (
+    EmitLibrary,
+    _Function,
+    _Pc,
+    _Resolver,
     load_library_functions,
     attach_landing_pads,
 )
@@ -142,8 +141,8 @@ class TransferRuleTests(unittest.TestCase):
             "instance_key": {"isa": "A32", "encoding": pc.encoding.hex(), "it_cond": None},
             "form_key": {"base_mnemonic": "push"},
         } for pc in function.pcs}
-        baseline = _FunctionEmitter(resolver, function, census, product_registry(), self.contract).emit()
-        candidate = _FunctionEmitter(resolver, function, census, product_registry(), self.contract,
+        baseline = FunctionEmitter(resolver, function, census, product_registry(), self.contract).emit()
+        candidate = FunctionEmitter(resolver, function, census, product_registry(), self.contract,
             engine_lowering_version="region-v2", guest_facts={"stack_alignment": True}).emit()
         for before, after in zip(baseline.records, candidate.records, strict=True):
             self.assertEqual(before["guest_pc"], after["guest_pc"])
@@ -153,7 +152,10 @@ class TransferRuleTests(unittest.TestCase):
         self.assertIn("tbz w11, #12, .Lsr_stack_pair_", candidate.text)
 
     def test_construction_reuse_requires_current_frame_policy(self):
-        from armport.sr_function import PRIVATE_CALL_FRAME_POLICY, require_current_frame_policy
+        from armport.sr_private_frames import (
+            PRIVATE_CALL_FRAME_POLICY,
+            require_current_frame_policy,
+        )
         require_current_frame_policy(dict(private_call_frame_policy=PRIVATE_CALL_FRAME_POLICY))
         for value in (None,'owner-local-v1','unknown'):
             with self.subTest(policy=value),self.assertRaises(InputError):
@@ -179,8 +181,8 @@ class TransferRuleTests(unittest.TestCase):
         guest = BASE + rva
         instance = TemplateInstance("A32", _word(word), None, {"base_mnemonic": "b"})
         template = control_template(instance, TemplateContext(guest, self.contract, guest_pc=guest))
-        emitter = _FunctionEmitter(self.resolver, function, {}, product_registry(), self.contract)
-        return emitter.transfer(function.pcs[(rva - function.start) // 4], guest, template), emitter
+        emitter = FunctionEmitter(self.resolver, function, {}, product_registry(), self.contract)
+        return emitter.transfers.transfer(function.pcs[(rva - function.start) // 4], guest, template), emitter
 
     def _emit_text(self, function, resolver=None) -> str:
         return self._emit(function, resolver).text
@@ -189,12 +191,12 @@ class TransferRuleTests(unittest.TestCase):
         census = {(pc.isa, pc.encoding.hex(), None): {
             "instance_key": {"isa": pc.isa, "encoding": pc.encoding.hex(), "it_cond": None},
             "form_key": {"base_mnemonic": "x"}} for pc in function.pcs}
-        with patch("armport.sr_function.TemplateInstance.from_census_record",
+        with patch("armport.sr_program.TemplateInstance.from_census_record",
                    side_effect=lambda record: TemplateInstance(
                        record["instance_key"]["isa"],
                        bytes.fromhex(record["instance_key"]["encoding"]), None,
                        {"base_mnemonic": "b"})):
-            emitter = _FunctionEmitter(resolver or self.resolver, function, census,
+            emitter = FunctionEmitter(resolver or self.resolver, function, census,
                                        product_registry(), self.contract)
             emitter.discover()
             return emitter.emit()
@@ -211,7 +213,7 @@ class TransferRuleTests(unittest.TestCase):
         self.assertIn(f"b.eq .Lg_{0x8000 + 4 * (count - 1):08x}", emitted.text)
         self.assertNotIn(".Lsr_cond_skip_", emitted.text)
         # Near miss: the same owner beyond the bounded reach is re-emitted long.
-        with patch("armport.sr_function.CONDITIONAL_BRANCH_REACH", 4096):
+        with patch("armport.sr_emitter.CONDITIONAL_BRANCH_REACH", 4096):
             emitted = self._emit(large, resolver)
         self.assertFalse(any("branch_form" in record for record in emitted.records))
         self.assertIn(".Lsr_cond_skip_10008000:", emitted.text)
@@ -246,7 +248,7 @@ class TransferRuleTests(unittest.TestCase):
             resolver = _Resolver(self.library,functions,{},{}); resolver.build()
             census = {('T16','ffe7',None):dict(instance_key=dict(
                 isa='T16',encoding='ffe7',it_cond=None),form_key=dict(base_mnemonic='b'))}
-            emitter = _FunctionEmitter(resolver,first,census,product_registry(),self.contract)
+            emitter = FunctionEmitter(resolver,first,census,product_registry(),self.contract)
             lines,record = emitter.emit_pc(first.pcs[0],BASE+0x5000)
             self.assertEqual(record['transfer'],'elided' if joined else 'continuation')
             self.assertEqual(lines,['nop'] if joined else ['b sr_fc_10005002'])
@@ -278,7 +280,7 @@ class TransferRuleTests(unittest.TestCase):
                                      "cbnz w17, .Lsr_ret_mismatch_0000100c"))
         self.assertEqual(lines[-2:], ("ldp x29, x30, [sp], #32", "ret"))
         self.assertTrue(all(not line.startswith(("cmp", "tst", "subs")) for line in lines))
-        self.assertIn(".Lsr_ret_mismatch_0000100c:", emitter.trailer)
+        self.assertIn(".Lsr_ret_mismatch_0000100c:", emitter.transfers.trailer)
 
     def test_jump_table_dispatch_is_flag_free(self) -> None:
         self.fn0.jump_tables[0x1008] = (0x1000, 0x1008, 0x1008)
@@ -292,17 +294,17 @@ class TransferRuleTests(unittest.TestCase):
         self.assertEqual(bind_source_jump_tables([owner]), 1)
         resolver = _Resolver(self.library, [owner], {}, {})
         resolver.build()
-        emitter = _FunctionEmitter(resolver, owner, {}, product_registry(), self.contract)
+        emitter = FunctionEmitter(resolver, owner, {}, product_registry(), self.contract)
         targets = owner.jump_tables[0x1004]
-        lines = emitter.jump_table(owner.pcs[1], BASE + 0x1004, targets)
-        self.assertEqual(lines, emitter.jump_table(
+        lines = emitter.transfers.jump_table(owner.pcs[1], BASE + 0x1004, targets)
+        self.assertEqual(lines, emitter.transfers.jump_table(
             owner.pcs[1], BASE + 0x1004, (*reversed(targets), *targets)))
         self.assertEqual(sum(line.startswith('b .Lg_') for line in lines), len(targets))
         self.assertTrue(any(line.startswith('tbnz x13, #63,') for line in lines))
         self.assertFalse(any(line.startswith(('cmp ', 'tst ', 'subs ', 'msr ', 'mrs '))
                              for line in lines))
         with self.assertRaisesRegex(InputError, 'SR_EMIT_JUMP_TABLE'):
-            emitter.jump_table(owner.pcs[1], BASE + 0x1004, (*targets, 0x9000))
+            emitter.transfers.jump_table(owner.pcs[1], BASE + 0x1004, (*targets, 0x9000))
 
     def test_unknown_return_requires_exact_activation_address_and_cleans_catch(self) -> None:
         self.fn0.returns.clear()
@@ -314,7 +316,7 @@ class TransferRuleTests(unittest.TestCase):
         self.assertEqual(lines.count('ldp x29, x30, [sp], #32'), 2)
         self.assertEqual(lines.count(CATCH_POP_LINES[0]), 2)
         self.assertEqual(lines[-1], 'b sr_dispatch_jump')
-        self.assertFalse(emitter.trailer)
+        self.assertFalse(emitter.transfers.trailer)
         self.assertTrue(all(not line.startswith(('cmp', 'tst', 'subs')) for line in lines))
 
     def test_large_function_uses_local_long_return_and_jump_table_branches(self) -> None:
@@ -322,26 +324,26 @@ class TransferRuleTests(unittest.TestCase):
         large = _function(3, 0x5000, words, returns={0x5000})
         resolver = _Resolver(self.library, [large], {}, {})
         resolver.build()
-        emitter = _FunctionEmitter(resolver, large, {}, product_registry(), self.contract)
-        self.assertTrue(emitter.long_branches)
+        emitter = FunctionEmitter(resolver, large, {}, product_registry(), self.contract)
+        self.assertTrue(emitter.transfers.long_branches)
 
         return_template = control_template(
             TemplateInstance("A32", _word(0xE12FFF1E), None, {"base_mnemonic": "bx"}),
             TemplateContext(BASE + 0x5000, self.contract, guest_pc=BASE + 0x5000),
         )
-        return_lines, kind = emitter.dynamic_transfer(large.pcs[0], BASE + 0x5000,
+        return_lines, kind = emitter.transfers.dynamic_transfer(large.pcs[0], BASE + 0x5000,
                                                       return_template)
         self.assertEqual(kind, "return")
         self.assertIn("cbz w17, .Lsr_ret_ok_00005000", return_lines)
         self.assertTrue(any(line.startswith("brk #") for line in return_lines))
-        self.assertNotIn(".Lsr_ret_mismatch_00005000:", emitter.trailer)
+        self.assertNotIn(".Lsr_ret_mismatch_00005000:", emitter.transfers.trailer)
 
         large.jump_tables[0x5004] = (0x5000, large.pcs[-1].rva)
         table_template = control_template(
             TemplateInstance("A32", _word(0xE12FFF13), None, {"base_mnemonic": "bx"}),
             TemplateContext(BASE + 0x5004, self.contract, guest_pc=BASE + 0x5004),
         )
-        table_lines, kind = emitter.dynamic_transfer(large.pcs[1], BASE + 0x5004,
+        table_lines, kind = emitter.transfers.dynamic_transfer(large.pcs[1], BASE + 0x5004,
                                                      table_template)
         self.assertEqual(kind, "jump_table")
         self.assertEqual(sum(line.startswith("cbnz w13") for line in table_lines), 2)
@@ -361,12 +363,12 @@ class TransferRuleTests(unittest.TestCase):
         )
         resolver = _Resolver(self.library, [below, at], {}, {})
         resolver.build()
-        self.assertFalse(_FunctionEmitter(
+        self.assertFalse(FunctionEmitter(
             resolver, below, {}, product_registry(), self.contract,
-        ).long_branches)
-        self.assertTrue(_FunctionEmitter(
+        ).transfers.long_branches)
+        self.assertTrue(FunctionEmitter(
             resolver, at, {}, product_registry(), self.contract,
-        ).long_branches)
+        ).transfers.long_branches)
 
     def test_identity_hash_ignores_embedded_pc(self) -> None:
         first = TemplateResult(lines=("b.ne .Lsr_cond_skip_10001000", "nop", ".Lsr_cond_skip_10001000:"))
@@ -548,7 +550,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             census = {('A32',caller.pcs[0].encoding.hex(),None):dict(
                 instance_key=dict(isa='A32',encoding=caller.pcs[0].encoding.hex(),it_cond=None),
                 form_key=dict(base_mnemonic='b'))}
-            emitted = _FunctionEmitter(resolver,caller,census,product_registry(),get_sr_contract()).emit()
+            emitted = FunctionEmitter(resolver,caller,census,product_registry(),get_sr_contract()).emit()
             self.assertEqual(emitted.records[0]['transfer'],
                              'trap:SR_ISA_MISMATCH' if wrong_isa else 'trap:SR_UNOWNED')
             self.assertIn('b .Lsr_trap_',emitted.text)
@@ -562,7 +564,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
                 census[(pc.isa, pc.encoding.hex(), pc.it_cond)] = dict(
                     instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=pc.it_cond),
                     form_key=dict(base_mnemonic=_family(pc)))
-        emitters = [_FunctionEmitter(resolver, f, census, product_registry(), get_sr_contract(),
+        emitters = [FunctionEmitter(resolver, f, census, product_registry(), get_sr_contract(),
                                     **emitter_options)
                     for f in functions]
         for emitter in emitters:
@@ -572,7 +574,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             objects = []
             for i, emitter in enumerate(emitters):
                 source = root/f'{i}.s'; obj = root/f'{i}.o'
-                assembly = _FunctionEmitter(resolver,functions[i],census,
+                assembly = FunctionEmitter(resolver,functions[i],census,
                     product_registry(),get_sr_contract(),**emitter_options).emit().text
                 for rva in handler_rvas:
                     assembly = assembly.replace(f'.Lg_{rva:08x}:',
@@ -738,7 +740,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=None),
             form_key=dict(base_mnemonic=decode(pc.isa, pc.encoding, BASE+pc.rva).mnemonic))
             for pc in function.pcs}
-        emitter = _FunctionEmitter(resolver, function, census, product_registry(),
+        emitter = FunctionEmitter(resolver, function, census, product_registry(),
                                    get_sr_contract(), engine_lowering_version='region-v2',
                                    guest_facts=facts)
         emitter.discover()
@@ -802,7 +804,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=None),
             form_key=dict(base_mnemonic=decode(pc.isa, pc.encoding, BASE+pc.rva).mnemonic))
             for pc in function.pcs}
-        emitter = _FunctionEmitter(resolver, function, census, product_registry(),
+        emitter = FunctionEmitter(resolver, function, census, product_registry(),
                                    get_sr_contract(), **options)
         emitter.discover()
         emitted = emitter.emit()
@@ -1358,7 +1360,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         for value in (0,1):self.compare_arm([owner],0x1000,text,symbols,(value,))
 
     def test_private_calls_share_return_frame_across_owner_continuations(self):
-        from armport.sr_function import uses_private_call_frame
+        from armport.sr_private_frames import uses_private_call_frame
         for start, shared_start, saved in ((0x1000,0x3000,4),(0x2400,0x4800,6)):
             branch = 0xea000000 | (((shared_start+4-(start+0x28)-8)//4)&0xffffff)
             root=_function(0,start,[
@@ -1395,7 +1397,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
                 self.assertFalse(resolver.private_frame_owners)
 
     def test_rejected_closure_cannot_fall_back_to_incompatible_private_epilogue(self):
-        from armport.sr_function import require_compatible_private_continuations
+        from armport.sr_private_frames import require_compatible_private_continuations
         root=_function(0,0x1000,[0xeb000001,0xe12fff13,0xe1a00000,0xea0003fc])
         leaf=_function(1,0x2000,[0xe1a00000,0xe12fff1e],returns={0x2004})
         resolver=_Resolver(self.library_for_calls(),[root,leaf],{},{});resolver.build()
@@ -1545,8 +1547,8 @@ class CatchOwnerTests(unittest.TestCase):
         guest = BASE + rva
         instance = TemplateInstance("A32", _word(word), None, {"base_mnemonic": "b"})
         template = control_template(instance, TemplateContext(guest, self.contract, guest_pc=guest))
-        emitter = _FunctionEmitter(self.resolver, function, {}, product_registry(), self.contract)
-        return emitter.transfer(function.pcs[(rva - function.start) // 4], guest, template)
+        emitter = FunctionEmitter(self.resolver, function, {}, product_registry(), self.contract)
+        return emitter.transfers.transfer(function.pcs[(rva - function.start) // 4], guest, template)
 
     def test_sigsetjmp_call_becomes_runtime_setjmp_and_registers_its_return_pad(self) -> None:
         lines, kind = self._transfer(self.fn0, 0x1000, 0xEB000BFE)
@@ -1588,12 +1590,12 @@ class CatchOwnerTests(unittest.TestCase):
                     "instance_key": {"isa": pc.isa, "encoding": pc.encoding.hex(), "it_cond": None},
                     "form_key": {"base_mnemonic": "x"},
                 }
-        with patch("armport.sr_function.TemplateInstance.from_census_record",
+        with patch("armport.sr_program.TemplateInstance.from_census_record",
                    side_effect=lambda record: TemplateInstance(
                        record["instance_key"]["isa"],
                        bytes.fromhex(record["instance_key"]["encoding"]), None,
                        {"base_mnemonic": "b"})):
-            emitter = _FunctionEmitter(self.resolver, self.fn0, census, product_registry(),
+            emitter = FunctionEmitter(self.resolver, self.fn0, census, product_registry(),
                                        self.contract)
             emitter.discover()
             text = emitter.emit().text

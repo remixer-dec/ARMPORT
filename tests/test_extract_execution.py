@@ -63,7 +63,7 @@ class ExtractExecutionTests(unittest.TestCase):
                                 '00402de90fe0a0e103f094e70080bde8')),
                             lambda p: write_arm_elf(p, valid=False)):
                 fixture(source)
-                with patch('armport.extract_execution.compact_decode', side_effect=lambda d: d):
+                with patch('armport.extract.compact_decode', side_effect=lambda d: d):
                     original = scan_elf(source)
                 self.assertEqual(scan_elf(source), original)
 
@@ -107,7 +107,7 @@ class ExtractExecutionTests(unittest.TestCase):
             source = root/'source.elf'
             subprocess.run([linker, '-e', 'f0', '-Ttext', '0x10000',
                             str(root/'source.o'), '-o', str(source)], check=True, capture_output=True)
-            with patch('armport.extract_execution.compact_decode', side_effect=lambda d: d):
+            with patch('armport.extract.compact_decode', side_effect=lambda d: d):
                 expected = scan_elf(source)
             events = []
             for workers in (2, 3):

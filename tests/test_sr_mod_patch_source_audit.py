@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 from sr_mod_patch_record_sources import extract_record_buffers
 from sr_mod_patch_source_audit import materialize_callback_words
 from sr_mod_readiness_inventory import inventory
-from armport.sr_mod_object import ModObjectError
+from armport.sr_mod_ast import ModObjectError
 from tests.test_sr_mod_patch_declarations import typed, integer, array
 
 

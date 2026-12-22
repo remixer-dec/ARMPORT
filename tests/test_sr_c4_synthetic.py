@@ -6,12 +6,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from armport.extract import _decode_reachable, _load_dependencies
+from armport.extract_decode import _decode_reachable
+from armport.extract_elf import _load_dependencies
 from armport.extract_models import _Symbol
 from armport.ownership import _interfunction_alignment_evidence
 from armport.sr_c4_synthetic import compare_logs, decode_log
 from armport.sr_contract import get_sr_contract
-from armport.sr_function import EmitLibrary, _FunctionEmitter, _Resolver, product_registry
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import EmitLibrary, _Resolver
 from armport.sr_template_core import TemplateInstance
 from tests.helpers import write_arm_elf
 from tests.test_sr_function import BASE, _function, _word
@@ -88,7 +91,7 @@ class FallthroughCallTests(unittest.TestCase):
                 "instance_key": {"isa": "A32", "encoding": pc.encoding.hex(), "it_cond": None},
                 "form_key": {"base_mnemonic": "bl" if pc.encoding[3] == 0xEB else "mov"},
             }
-        emitter = _FunctionEmitter(resolver, fn0, census, product_registry(), contract)
+        emitter = FunctionEmitter(resolver, fn0, census, product_registry(), contract)
         return emitter, fn0
 
     def test_elided_call_leaving_the_packet_is_a_real_call(self) -> None:

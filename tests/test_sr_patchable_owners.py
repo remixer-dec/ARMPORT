@@ -2,7 +2,9 @@ from pathlib import Path
 import unittest
 from armport.errors import InputError
 from armport.sr_contract import get_sr_contract
-from armport.sr_function import EmitLibrary, _Function, _Pc, _Resolver, _FunctionEmitter, product_registry
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import EmitLibrary, _Function, _Pc, _Resolver
 
 class PatchableOwnerTests(unittest.TestCase):
     def emitter(self, spans):
@@ -13,7 +15,7 @@ class PatchableOwnerTests(unittest.TestCase):
                            [(0x1000,'arm','primary')])
         resolver=_Resolver(library,[function],{},{});resolver.build()
         marker=object()
-        emitter=_FunctionEmitter(resolver,function,{},product_registry(),get_sr_contract(),
+        emitter=FunctionEmitter(resolver,function,{},product_registry(),get_sr_contract(),
                                  engine_lowering_version='region-v2',guest_facts={'image_words':marker})
         return emitter,marker
 
@@ -21,7 +23,7 @@ class PatchableOwnerTests(unittest.TestCase):
         for spans,disabled in [(((0x1000,4),),True),(((0x1004,4),),False),((),False)]:
             with self.subTest(spans=spans):
                 emitter,marker=self.emitter(spans)
-                self.assertIs(emitter.image_words,None if disabled else marker)
+                self.assertIs(emitter.facts.image_words,None if disabled else marker)
 
     def test_malformed_source_ranges_reject(self):
         for span in [(0x1001,4),(0x1000,0),(0x1000,3),(-4,4),(2**32-4,8)]:

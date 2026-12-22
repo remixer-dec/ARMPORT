@@ -3,7 +3,7 @@ import unittest
 
 from armport.sr_b3 import SrSourceInterceptIndex
 from armport.sr_math_input_contracts import build_constraint_index
-from armport.sr_verify_fn import SrFunctionIntercept
+from armport.sr_function_abi import SrFunctionIntercept
 
 
 def instruction(offset, mnemonic, symbol=None):

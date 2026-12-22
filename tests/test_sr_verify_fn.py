@@ -12,32 +12,16 @@ from armport.errors import InputError
 from armport.io import stable_digest
 
 from armport.sr_target_exec import SrObservation
+from armport.sr_function_abi import (
+    SR_FUNCTION_INTERCEPT_FUNCTION, SR_FUNCTION_INTERCEPT_SENTINEL, SR_FUNCTION_GUARD_CONTENT,
+    SR_FUNCTION_PAGE_EXECUTE, SR_FUNCTION_PAGE_READ, SrFunctionIntercept, SrFunctionPage,
+)
 from armport.sr_verify_fn import (
-    SR_FUNCTION_INTERCEPT_FUNCTION,
-    SR_FUNCTION_INTERCEPT_SENTINEL,
-    SR_FUNCTION_GUARD_CONTENT,
-    SR_FUNCTION_PAGE_EXECUTE,
-    SR_FUNCTION_PAGE_READ,
-    SrFunctionBatch,
-    SrFunctionBatchResult,
-    SrFunctionHttpClient,
-    SrFunctionTransportError,
-    SrFunctionCandidate,
-    SrFunctionEvent,
-    SrFunctionIntercept,
-    SrFunctionPage,
-    SrFunctionVectorResult,
-    add_target_fault_guards,
-    admit_s_tier_candidates,
-    compare_function_results,
-    encode_function_batch,
-    function_evidence_record,
-    pilot_promotion_report,
-    prerequisite_report,
-    publish_d_tier,
-    select_stratified_pilot,
-    update_function_batch_coordinates,
-    validate_function_plan,
+    SrFunctionBatch, SrFunctionBatchResult, SrFunctionHttpClient, SrFunctionTransportError,
+    SrFunctionCandidate, SrFunctionEvent, SrFunctionVectorResult, add_target_fault_guards,
+    admit_s_tier_candidates, compare_function_results, encode_function_batch,
+    function_evidence_record, pilot_promotion_report, prerequisite_report, publish_d_tier,
+    select_stratified_pilot, update_function_batch_coordinates, validate_function_plan,
     measure_function_campaign_exact_pc_gate,
 )
 import armport.sr_verify_fn as fn_module
@@ -615,8 +599,10 @@ class SrFunctionVerificationTests(unittest.TestCase):
         self.assertEqual({item.event_index for item in differences}, {0, None})
 
     def test_cutoff_output_exposes_only_a_well_formed_event_prefix(self) -> None:
-        from armport.sr_verify_fn import (_EVENT, _OUTPUT_HEADER, SR_FUNCTION_ABI_VERSION,
-                                          SR_FUNCTION_OUTPUT_MAGIC, parse_function_output)
+        from armport.sr_function_abi import (
+            _EVENT, _OUTPUT_HEADER, SR_FUNCTION_ABI_VERSION, SR_FUNCTION_OUTPUT_MAGIC,
+        )
+        from armport.sr_verify_fn import parse_function_output
         def output(status, events, failure=7):
             body = b"".join(_EVENT.pack(vector, index, 1, 0x14002000, 0x14001008, 1, 2, 3, 4,
                                         0x18010FC0, 4, bytes(64), 0, 0) for vector, index in events)

@@ -414,7 +414,8 @@ class FlagBoundary(unittest.TestCase):
 
     def test_flag_liveness_requires_a_declared_boundary(self):
         from armport.errors import InputError
-        from armport.sr_function import EmitLibrary, emit_library
+        from armport.sr_function import emit_library
+        from armport.sr_program import EmitLibrary
         library = EmitLibrary('lib.so', Path('/nonexistent'), Path('/nonexistent'),
                               Path('/nonexistent'), BASE)
         for options, message in (
@@ -727,7 +728,7 @@ class VfpFlagExecution(unittest.TestCase):
             if (instruction.control is None and not instruction.conditional
                     and facts.live_in[index] == 0 and facts.live_out[index] == 0
                     and flag_effects(instruction) == (0, 0)):
-                # The product's T3 body rewrite (sr_function._guest_rewrites).
+                # The product's T3 body rewrite (sr_function_facts.FunctionFacts.rewrite).
                 result = replace(result, lines=drop_dead_flag_save(result.lines)[0])
                 results[pc.rva] = result
             bodies.append(result.lines)
@@ -766,7 +767,7 @@ class VfpFlagExecution(unittest.TestCase):
         self.check(pcs, plan)
 
     def forwarded(self, source):
-        """The product's compare forwarding (sr_function._forward_compare)."""
+        """The product's compare forwarding (sr_function_facts.FunctionFacts)."""
         from armport.sr_engine_compare import apsr_observer
         from armport.sr_engine_lowering import lower_regions
         from armport.sr_guest_flags import FPSCR_DOMAIN

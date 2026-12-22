@@ -8,12 +8,14 @@ from collections import Counter
 from pathlib import Path
 
 from armport.errors import InputError
-from armport.extract import (
+from armport.extract import _merge_discovered_targets
+from armport.extract_decode import _decode_reachable
+from armport.extract_elf import (
     _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
-    _collect_relocations, _collect_symbols, _decode_reachable, _executable_sections,
-    _load_dependencies, _merge_discovered_targets, _a32_immediate_control_target,
+    _collect_relocations, _collect_symbols, _executable_sections, _load_dependencies,
 )
-from armport.extract_decode import _a32_pc_to_lr_call_predecessor
+from armport.extract_instructions import _a32_immediate_control_target
+from armport.extract_idioms import _a32_pc_to_lr_call_predecessor
 from armport.extract_models import _Symbol, _Entry, _DiscoveredTarget
 from armport.io import read_json, read_jsonl, sha256_file, write_json
 from armport.progress_reporting import ProgressReporter

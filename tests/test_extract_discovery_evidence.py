@@ -8,31 +8,24 @@ import capstone
 from capstone import CS_ARCH_ARM, CS_MODE_LITTLE_ENDIAN, CS_MODE_THUMB, Cs
 from capstone import arm_const
 
-from armport.extract_decode import (
-    _known_noreturn_call,
-    _padding_evidence,
-    _pc_literal_entry_has_exact_definition,
-    _pc_relative_thumb_code_pointer_target,
-    _prove_local_frame_exit_entries,
-    _prove_local_noreturn_entries,
+from armport.extract_idioms import (
+    _pc_literal_entry_has_exact_definition, _pc_relative_thumb_code_pointer_target,
+    _prove_local_frame_exit_entries, _prove_local_noreturn_entries,
     _thumb_equivalent_guard_reentry,
 )
+from armport.extract_instructions import known_noreturn_call
+from armport.extract_walk import _padding_evidence
 from armport.extract_models import _Entry, _Symbol, _DiscoveredTarget
-from armport.extract_runtime import RuntimeLayoutRegion
+from armport.extract_models import RuntimeLayoutRegion
 from armport.extract_switch import thumb_relative_switch
 from armport.extract import (
-    _decode_reachable,
-    _load_dependencies,
-    _merge_discovered_targets,
-    _recover_a32_pc_relative_literal_tail_states,
-    _recover_a32_branch_stub_states,
-    _recover_ehabi_a32_frame_states,
-    _recover_ehabi_thumb_frame_states,
-    _recover_pc_relative_control_consensus_states,
-    _reachable_control_consensus_hits,
-    _recover_unexplained_tail_entry,
-    scan_elf,
+    _merge_discovered_targets, _recover_a32_pc_relative_literal_tail_states,
+    _recover_a32_branch_stub_states, _recover_ehabi_a32_frame_states,
+    _recover_ehabi_thumb_frame_states, _recover_pc_relative_control_consensus_states,
+    _reachable_control_consensus_hits, _recover_unexplained_tail_entry, scan_elf,
 )
+from armport.extract_decode import _decode_reachable
+from armport.extract_elf import _load_dependencies
 from tests.helpers import write_arm_elf
 
 
@@ -723,7 +716,7 @@ class ExtractDiscoveryEvidenceTests(unittest.TestCase):
         # first three instructions. Later A32 LDR PC words resemble T32 BLX.
         # Their targets being known ARM entries must not supply Thumb state.
         body = bytes.fromhex("70402de9011181e003f094e703f094e7")
-        from armport.extract import _thumb_immediate_control_target
+        from armport.extract_instructions import _thumb_immediate_control_target
         for address in (0x1000, 0x90000):
             known = {
                 target[0]: target[1]
@@ -755,7 +748,7 @@ class ExtractDiscoveryEvidenceTests(unittest.TestCase):
         # A Thumb call pattern starting inside another T32 instruction is
         # not an instruction boundary, even on an otherwise linear path.
         body = bytes.fromhex("40f200f00ef800bf")
-        from armport.extract import _thumb_immediate_control_target
+        from armport.extract_instructions import _thumb_immediate_control_target
         target = _thumb_immediate_control_target(body[2:6], 2)
         self.assertIsNotNone(target)
         self.assertEqual(_reachable_control_consensus_hits(
@@ -1344,10 +1337,10 @@ class ExtractDiscoveryEvidenceTests(unittest.TestCase):
         self.assertIsNone(table)
 
     def test_noreturn_contract_is_exact_and_fail_closed(self):
-        self.assertTrue(_known_noreturn_call("__cxa_rethrow@@CXXABI_1.3"))
-        self.assertTrue(_known_noreturn_call("_ZSt9terminatev"))
-        self.assertTrue(_known_noreturn_call("_Unwind_Resume"))
-        self.assertFalse(_known_noreturn_call("__cxa_rethrow_helper"))
+        self.assertTrue(known_noreturn_call("__cxa_rethrow@@CXXABI_1.3"))
+        self.assertTrue(known_noreturn_call("_ZSt9terminatev"))
+        self.assertTrue(known_noreturn_call("_Unwind_Resume"))
+        self.assertFalse(known_noreturn_call("__cxa_rethrow_helper"))
 
     def test_structural_noreturn_target_stops_caller_fallthrough(self):
         raw = bytes.fromhex(

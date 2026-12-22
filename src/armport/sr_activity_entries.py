@@ -4,9 +4,11 @@ from __future__ import annotations
 from typing import Any
 
 from .errors import InputError
-from .extract import (_admit_reachable_with_deferred_unreachable,
+from .extract_elf import (
     _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
-    _executable_sections, _extract_function, _hidden_name, _load_dependencies)
+    _executable_sections, _hidden_name, _load_dependencies,
+)
+from .extract_function import _admit_reachable_with_deferred_unreachable, _extract_function
 from .extract_decode import _decode_reachable
 from .extract_elf import _collect_relocations, _collect_symbols
 from .extract_models import _Symbol

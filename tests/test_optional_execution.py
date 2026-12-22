@@ -49,25 +49,13 @@ from armport.remote_executor import (
 )
 from armport.translation_engine import TranslationRegion
 from armport.verification_boundary import (
-    AbiDeclaration,
-    BoundaryObservation,
-    BoundaryMismatch,
-    ByteRange,
-    FrozenTarget,
-    MappedImageRegion,
-    ProjectedState,
-    ProjectedStateComponent,
-    RegionMapping,
-    SourceImage,
-    SourceInstructionRange,
-    SourceRegion,
-    StateComponentClass,
-    StateComponentDeclaration,
-    StateProjectionDeclaration,
-    TargetEntry,
+    AbiDeclaration, ByteRange, FrozenTarget, MappedImageRegion, ProjectedState,
+    ProjectedStateComponent, RegionMapping, SourceImage, SourceInstructionRange, SourceRegion,
+    StateComponentClass, StateComponentDeclaration, StateProjectionDeclaration, TargetEntry,
     TypedExit,
-    ExecutionRequest,
-    VerificationCaseResult,
+)
+from armport.verification_execution import (
+    BoundaryObservation, BoundaryMismatch, ExecutionRequest, VerificationCaseResult,
 )
 from armport.rule_verification_adapter import (
     DIRECT_RULE_SOURCE_EXECUTOR_VERSION,

@@ -7,7 +7,8 @@ from collections.abc import Mapping
 
 from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
 
-from .sr_decode import UnsupportedEncoding, VReg
+from .sr_decode import UnsupportedEncoding
+from .sr_decode_types import VReg
 from .sr_template_core import TemplateInstance
 from .sr_templates_ctl import ControlUnsupported, decode_instance
 

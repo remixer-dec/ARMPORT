@@ -28,18 +28,9 @@ from typing import Final
 
 from .sr_contract import GUEST_INDEX_TO_HOST_W
 from .sr_decode import (
-    Coproc,
-    Decoded,
-    Imm,
-    Mem,
-    Reg,
-    RegList,
-    Shifted,
-    Target,
-    UnsupportedEncoding,
-    VRegList,
-    decode,
+    Coproc, Decoded, Imm, Mem, Reg, RegList, Shifted, Target, UnsupportedEncoding, decode,
 )
+from .sr_decode_types import VRegList
 from .sr_target_exec import SrLandingPad
 from .sr_memory_alignment import memory_alignment_guard
 from .sr_template_core import (

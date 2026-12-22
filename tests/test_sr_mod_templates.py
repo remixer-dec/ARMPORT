@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from armport.sr_mod_templates import concrete_nodes, executable_nodes, static_game_offsets
 from armport.sr_mod_templates import code_value_resolver_edits
-from armport.sr_mod_object import ModObjectError, nodes
+from armport.sr_mod_ast import ModObjectError, nodes
 from armport.sr_mod_provenance import direct_function, parameter_types
 from armport.sr_mod_field_accessors import virtual_accessors
 

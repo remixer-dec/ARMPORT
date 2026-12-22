@@ -7,10 +7,9 @@ the proof, so a control join cannot silently inherit the adjacent LR producer.
 """
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, arm
 
-from .extract_decode import (_a32_indirect_load_call_target,
-                             _a32_mov_lr_pc_call_predecessor)
+from .extract_idioms import _a32_indirect_load_call_target, _a32_mov_lr_pc_call_predecessor
 from .extract_models import _Entry
-from .extract import _a32_immediate_control_target, _thumb_immediate_control_target
+from .extract_instructions import _a32_immediate_control_target, _thumb_immediate_control_target
 
 
 def bind_source_indirect_calls(functions):

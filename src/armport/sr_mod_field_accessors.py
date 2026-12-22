@@ -1,11 +1,6 @@
 """Recognize compiler-owned, pure template field accessors without names/PCs."""
-from .sr_mod_object import canonical_type, nodes
-
-
-def strip(node):
-    while node.get('kind') in ('ImplicitCastExpr', 'ParenExpr') and len(node.get('inner', ())) == 1:
-        node = node['inner'][0]
-    return node
+from .sr_mod_ast import canonical_type, nodes, strip_casts
+from .sr_mod_provenance import direct_function
 
 
 def copy_read(statements, parameters, name):
@@ -15,16 +10,16 @@ def copy_read(statements, parameters, name):
     if len(declared) != 1 or declared[0].get('kind') != 'VarDecl' or declared[0].get('type', {}).get('qualType') != name: return False
     value = declared[0]['id']
     call = statements[1].get('inner', ())
-    if len(call) != 4 or strip(call[0]).get('referencedDecl', {}).get('name') != 'memcpy': return False
-    target = strip(call[1])
+    if len(call) != 4 or strip_casts(call[0]).get('referencedDecl', {}).get('name') != 'memcpy': return False
+    target = strip_casts(call[1])
     if target.get('kind') != 'UnaryOperator' or target.get('opcode') != '&' or \
-            strip(target.get('inner', [{}])[0]).get('referencedDecl', {}).get('id') != value: return False
-    addition = strip(call[2])
+            strip_casts(target.get('inner', [{}])[0]).get('referencedDecl', {}).get('id') != value: return False
+    addition = strip_casts(call[2])
     if addition.get('kind') != 'BinaryOperator' or addition.get('opcode') != '+' or len(addition.get('inner', ())) != 2: return False
-    base, offset = map(strip, addition['inner'])
+    base, offset = map(strip_casts, addition['inner'])
     if base.get('kind') != 'CXXStaticCastExpr' or not canonical_type(base).rstrip(' *').endswith(('char', 'uint8_t')): return False
-    base = strip(base.get('inner', [{}])[0])
-    returned = strip(statements[2].get('inner', [{}])[0])
+    base = strip_casts(base.get('inner', [{}])[0])
+    returned = strip_casts(statements[2].get('inner', [{}])[0])
     return base.get('referencedDecl', {}).get('id') == parameters[0]['id'] and \
         offset.get('referencedDecl', {}).get('id') == parameters[1]['id'] and \
         returned.get('referencedDecl', {}).get('id') == value
@@ -53,9 +48,9 @@ def field_accessors(root):
                          if n.get('kind') in ('CXXReinterpretCastExpr', 'CXXStaticCastExpr', 'CStyleCastExpr') and n.get('id'))
             continue
         if len(statements) != 1 or statements[0].get('kind') != 'ReturnStmt': continue
-        expression = strip(statements[0].get('inner', [{}])[0])
+        expression = strip_casts(statements[0].get('inner', [{}])[0])
         if expression.get('kind') != 'UnaryOperator' or expression.get('opcode') != '*': continue
-        cast = strip(expression.get('inner', [{}])[0])
+        cast = strip_casts(expression.get('inner', [{}])[0])
         # field<T>: *(T*)(base+offset) returning T&; or a pointer slot read
         # by value, *(T**)(base+offset) returning T* (a field<T*>).
         name = types[0].get('name', '')
@@ -64,13 +59,13 @@ def field_accessors(root):
                      if cast_type in (value+' *', value+' **')), None)
         if cast.get('kind') != 'CXXReinterpretCastExpr' or leaf is None: continue
         slot_read = cast_type == leaf+' **'
-        addition = strip(cast.get('inner', [{}])[0])
+        addition = strip_casts(cast.get('inner', [{}])[0])
         if addition.get('kind') != 'BinaryOperator' or addition.get('opcode') != '+' or len(addition.get('inner', ())) != 2: continue
-        base, offset = map(strip, addition['inner'])
+        base, offset = map(strip_casts, addition['inner'])
         if base.get('kind') != 'CXXStaticCastExpr' or canonical_type(base) not in ('char *', 'const char *', 'unsigned char *', 'const unsigned char *', 'std::uint8_t *', 'const std::uint8_t *'): continue
-        base = strip(base.get('inner', [{}])[0])
+        base = strip_casts(base.get('inner', [{}])[0])
         if base.get('kind') == 'CXXConstCastExpr' and canonical_type(base) == 'void *' and canonical_type(parameters[0]) == 'const void *':
-            base = strip(base.get('inner', [{}])[0])
+            base = strip_casts(base.get('inner', [{}])[0])
         if base.get('referencedDecl', {}).get('id') != parameters[0]['id'] or offset.get('referencedDecl', {}).get('id') != parameters[1]['id']: continue
         if not canonical_type(primary).startswith(leaf+(' *(' if slot_read else ' &(')): continue
         for function in functions[1:]:
@@ -92,7 +87,6 @@ def virtual_accessors(root, accessors):
     The result is a code word, never an LP64 function pointer. Retain original
     bodies for native uses and route only proven guest call sites.
     """
-    from .sr_mod_provenance import direct_function
     result, bodies = {}, set()
     for template in nodes(root):
         if template.get('kind') != 'FunctionTemplateDecl': continue
@@ -104,16 +98,16 @@ def virtual_accessors(root, accessors):
             statements = body.get('inner', ())
             if len(types) != 1 or '(*' not in canonical_type(types[0]).replace(' ', '') or len(parameters) != 2: continue
             if len(statements) != 1 or statements[0].get('kind') != 'ReturnStmt': continue
-            outer = strip(statements[0].get('inner', [{}])[0])
+            outer = strip_casts(statements[0].get('inner', [{}])[0])
             if outer.get('kind') != 'CallExpr' or len(outer.get('inner', ())) != 3: continue
             code = direct_function(outer['inner'][0])
             if not code or accessors.get(code['id']) != canonical_type(types[0]): continue
-            inner, offset = map(strip, outer['inner'][1:])
+            inner, offset = map(strip_casts, outer['inner'][1:])
             if offset.get('referencedDecl', {}).get('id') != parameters[1]['id']: continue
             if inner.get('kind') != 'CallExpr' or len(inner.get('inner', ())) != 3: continue
             data = direct_function(inner['inner'][0])
             if not data or accessors.get(data['id']) != 'void *': continue
-            base, slot = map(strip, inner['inner'][1:])
+            base, slot = map(strip_casts, inner['inner'][1:])
             if base.get('referencedDecl', {}).get('id') != parameters[0]['id'] or slot.get('kind') != 'IntegerLiteral' or int(slot.get('value', '-1'), 0) != 0: continue
             result[function['id']] = canonical_type(types[0])
             bodies.update(id(n) for n in nodes(body))

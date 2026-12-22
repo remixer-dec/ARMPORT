@@ -10,7 +10,7 @@ from armport.coverage_union import CoverageUnionError, union_of
 from armport.errors import InputError
 from armport.io import read_json, sha256_file, stable_digest, write_gzip_jsonl, write_json
 from armport.sr_contract import SR_CONTRACT_ID
-from armport.sr_function import EmitLibrary
+from armport.sr_program import EmitLibrary
 from armport.sr_ledger import (
     SCHEMA, LedgerLibrary, exact_key, join_tiers, load_a9_publication,
     load_sr_ledger, publish_sr_ledger, validate_emission_summary,

@@ -16,21 +16,13 @@ from .sr_engine_observation import observation_records
 from .io import read_json, read_jsonl
 from .sr_decode import Mem, UnsupportedEncoding, decode
 from .sr_memory_alignment import legacy_two_lane_alignment
-from .sr_verify_fn import (
-    SR_FUNCTION_INTERCEPT_FUNCTION,
-    SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN,
-    SR_FUNCTION_INTERCEPT_IMPORT,
-    SR_FUNCTION_INTERCEPT_IMPORT_NORETURN,
-    SR_FUNCTION_INTERCEPT_SENTINEL,
-    SR_FUNCTION_INTERCEPT_SVC,
-    SR_FUNCTION_PAGE_EXECUTE,
-    SR_FUNCTION_PAGE_READ,
-    SR_FUNCTION_PAGE_WRITE,
-    SrFunctionBatch,
-    SrFunctionCandidate,
-    SrFunctionIntercept,
-    SrFunctionPage,
+from .sr_function_abi import (
+    SR_FUNCTION_INTERCEPT_FUNCTION, SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN,
+    SR_FUNCTION_INTERCEPT_IMPORT, SR_FUNCTION_INTERCEPT_IMPORT_NORETURN,
+    SR_FUNCTION_INTERCEPT_SENTINEL, SR_FUNCTION_INTERCEPT_SVC, SR_FUNCTION_PAGE_EXECUTE,
+    SR_FUNCTION_PAGE_READ, SR_FUNCTION_PAGE_WRITE, SrFunctionIntercept, SrFunctionPage,
 )
+from .sr_verify_fn import SrFunctionBatch, SrFunctionCandidate
 
 
 PAGE_BYTES: Final = 4096
@@ -554,7 +546,8 @@ def source_noreturn_contract(packets):
     """
     functions = set()
     imports = set()
-    from .extract_decode import known_noreturn_call, proved_noreturn_function
+    from .extract_idioms import proved_noreturn_function
+    from .extract_instructions import known_noreturn_call
     for packet in packets:
         exits = packet.get('extraction_evidence', {}).get('control_exit_summary', {})
         if proved_noreturn_function(exits):

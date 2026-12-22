@@ -379,7 +379,8 @@ def _emit_multiple(decoded: Any, instance: TemplateInstance, context: TemplateCo
 
 def pair_block_transfers(result, decoded, context):
     """Keep the scalar order on page crossings and before the alignment trap."""
-    from .sr_decode import RegList, VRegList
+    from .sr_decode import RegList
+    from .sr_decode_types import VRegList
 
     lines = result.lines
     if (decoded is None or not decoded.operands or decoded.control is not None

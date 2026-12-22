@@ -20,9 +20,11 @@ from armport.sr_function_fault_contract import STORE_ABORT_MEMORY_POLICY
 from armport.sr_target_fn import NativeFunctionTargetRunner, SrTargetPcRange, build_native_function_target
 from armport.sr_template_core import TemplateContext, TemplateInstance
 from armport.sr_templates_fp import emit_fp
+from armport.sr_function_abi import (
+    SrFunctionPage, SrFunctionIntercept, SR_FUNCTION_INTERCEPT_SENTINEL,
+)
 from armport.sr_verify_fn import (
-    SrFunctionBatch, SrFunctionPage, SrFunctionIntercept, SrFunctionHttpClient,
-    SR_FUNCTION_INTERCEPT_SENTINEL, compare_function_results, encode_function_batch,
+    SrFunctionBatch, SrFunctionHttpClient, compare_function_results, encode_function_batch,
 )
 try:
     from .sr_function_worker_canary import FUNCTION_PAGE, SENTINEL, STACK, HEAP, page

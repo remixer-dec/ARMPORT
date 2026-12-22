@@ -33,17 +33,15 @@ from armport.sr_b3 import (
 from armport.sr_coverage_fn import SrCoverageCounters, load_retained_coverage_input
 from armport.sr_target_fn import NativeFunctionTargetRunner, SrProductFunctionImage, SrTargetPcRange
 from armport.sr_vectors import SR_FUNCTION_VECTOR_GENERATOR_VERSION
+from armport.sr_function_abi import (
+    SrFunctionIntercept, SR_FUNCTION_INPUT_MAGIC, SR_FUNCTION_ABI_VERSION,
+    SR_FUNCTION_GENERATED_CONTENT, SR_FUNCTION_GUARD_CONTENT, SrFunctionPage,
+)
 from armport.sr_verify_fn import (
-    SrFunctionIntercept, SrFunctionHttpClient, load_function_candidates,
-    encode_function_batch, add_target_fault_guards,
-    SR_FUNCTION_INPUT_MAGIC, SR_FUNCTION_ABI_VERSION,
-    SR_FUNCTION_GENERATED_CONTENT, SR_FUNCTION_GUARD_CONTENT,
-    SR_FUNCTION_INPUT_PROFILES,
-    SR_FUNCTION_MAX_OUTPUT_BYTES,
-    SrFunctionPage,
-    parse_function_output,
-    compare_function_results,
-    load_observation_contracts, observation_contract_label,
+    SrFunctionHttpClient, load_function_candidates, encode_function_batch,
+    add_target_fault_guards, SR_FUNCTION_INPUT_PROFILES, SR_FUNCTION_MAX_OUTPUT_BYTES,
+    parse_function_output, compare_function_results, load_observation_contracts,
+    observation_contract_label,
 )
 try:
     from .sr_function_pilot_run import spec, load_blocks, target_bindings, composed_target_bindings, compare_batches, first_comparison_difference, COVERAGE_CPU_BUDGET_US

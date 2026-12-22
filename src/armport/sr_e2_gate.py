@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from .io import sha256_file, stable_digest, write_json
-from .sr_replay import ReplaySession, compare_traces, write_trace
+from .sr_replay import ReplaySession, compare_traces
+from .sr_replay_trace import write_trace
 from .sr_target_exec import (NativeTargetExecutor, assemble_template, build_native_executor,
                              deterministic_selftest_state)
 from .sr_template_core import TemplateContext, TemplateInstance

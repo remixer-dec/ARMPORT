@@ -12,7 +12,7 @@ unchanged.
 """
 import re
 
-from .sr_mod_object import nodes
+from .sr_mod_ast import nodes
 
 GAME_METHODS = {'resolve_built_in_game_function', 'resolve_built_in_game_data',
                 'hook_built_in_function', 'patch_built_in_bytes', 'resolve_built_in_guest_call_target'}

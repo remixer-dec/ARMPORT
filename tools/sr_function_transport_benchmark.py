@@ -15,7 +15,8 @@ from pathlib import Path
 
 from armport.errors import InputError
 from armport.io import write_json
-from armport.sr_verify_fn import SrFunctionHttpClient, _INPUT_HEADER
+from armport.sr_function_abi import _INPUT_HEADER
+from armport.sr_verify_fn import SrFunctionHttpClient
 
 
 def benchmark(args):

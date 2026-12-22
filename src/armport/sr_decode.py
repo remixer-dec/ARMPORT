@@ -19,15 +19,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Final, Union
+from typing import Final
+from .sr_decode_types import (
+    CONDITIONS, Control, Coproc, Decoded, Imm, Mem, Operand, Reg, RegList, Shifted, SysReg,
+    Target, UnsupportedEncoding, _bit, _bits, _cond, _make, _ror32, _sext,
+)
+from .sr_decode_simd import decode_neon_data_processing, decode_neon_load_store, decode_vfp
 
 
 SR_DECODE_SCHEMA_VERSION: Final = 1
 
-CONDITIONS: Final = (
-    "eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc",
-    "hi", "ls", "ge", "lt", "gt", "le", "al",
-)
 _DP_OPCODES: Final = (
     "and", "eor", "sub", "rsb", "add", "adc", "sbc", "rsc",
     "tst", "teq", "cmp", "cmn", "orr", "mov", "bic", "mvn",
@@ -35,123 +36,9 @@ _DP_OPCODES: Final = (
 _SHIFT_KINDS: Final = ("lsl", "lsr", "asr", "ror")
 
 
-class UnsupportedEncoding(ValueError):
-    """The word is outside the implemented, verified decode tables."""
-
-
 # --------------------------------------------------------------------------
 # Operands
 # --------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class Reg:
-    """A core register r0-r15."""
-
-    n: int
-
-
-@dataclass(frozen=True, slots=True)
-class Imm:
-    """An immediate value exactly as the instruction uses it."""
-
-    value: int
-    # A32/T32 modified immediates whose rotation is nonzero update the
-    # shifter carry-out in logical flag-setting forms.
-    carry_from_rotation: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Shifted:
-    """A register shifted by an immediate (architectural amount) or register."""
-
-    reg: int
-    kind: str  # lsl, lsr, asr, ror, rrx
-    amount: int | None = None
-    amount_reg: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class Mem:
-    """A memory operand with ARM P/U/W semantics."""
-
-    base: int
-    imm: int | None = None
-    reg: int | None = None
-    shift_kind: str | None = None
-    shift_amount: int = 0
-    add: bool = True
-    index: bool = True  # pre-indexed (P=1); False means post-indexed
-    wback: bool = False
-    align: int | None = None  # NEON alignment in bytes
-
-
-@dataclass(frozen=True, slots=True)
-class RegList:
-    regs: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class VReg:
-    """An extension register: kind s/d/q."""
-
-    kind: str
-    n: int
-
-
-@dataclass(frozen=True, slots=True)
-class VRegList:
-    """A consecutive extension-register list (VLDM/VSTM/VPUSH/VPOP)."""
-
-    kind: str
-    first: int
-    count: int
-
-
-@dataclass(frozen=True, slots=True)
-class Scalar:
-    """A D-register element ``d<n>[index]``."""
-
-    d: int
-    index: int
-
-
-@dataclass(frozen=True, slots=True)
-class ElementList:
-    """A NEON structure list.
-
-    ``lane`` is None for whole registers, an int for one lane, and -1 for
-    all-lanes replication.
-    """
-
-    regs: tuple[int, ...]
-    lane: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SysReg:
-    name: str
-
-
-@dataclass(frozen=True, slots=True)
-class Target:
-    """An immediate control target (absolute guest address, no ISA bit)."""
-
-    address: int
-    isa: str  # "arm" or "thumb"
-
-
-@dataclass(frozen=True, slots=True)
-class Coproc:
-    """Raw coprocessor fields for the rare generic coprocessor forms."""
-
-    fields: tuple[tuple[str, int], ...]
-
-
-Operand = Union[
-    Reg, Imm, Shifted, Mem, RegList, VReg, VRegList, Scalar, ElementList,
-    SysReg, Target, Coproc,
-]
 
 
 # --------------------------------------------------------------------------
@@ -159,80 +46,9 @@ Operand = Union[
 # --------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class Control:
-    """Architectural PC-write behavior of one instruction.
-
-    ``pc_write`` names the ARM pseudocode helper:
-
-    * ``branch``: BranchWritePC, ISA unchanged, bit 0 ignored (Thumb) /
-      bits 1:0 ignored (ARM).
-    * ``bx``: BXWritePC, ISA selected by bit 0 of the value.
-    * ``load``: LoadWritePC, same as BXWritePC on ARMv7.
-    * ``alu``: ALUWritePC, BXWritePC in ARM state, BranchWritePC in Thumb.
-    """
-
-    kind: str  # branch, compare_branch, table_branch, call, indirect_branch,
-               # indirect_call, pc_load, pc_alu
-    pc_write: str
-    link: bool = False
-    target: Target | None = None
-    target_register: int | None = None
-    return_address: int | None = None  # guest LR value written by a link
-
-
-@dataclass(frozen=True, slots=True)
-class Decoded:
-    isa: str  # A32, T16, T32
-    address: int
-    size: int
-    raw: int
-    mnemonic: str
-    cond: str | None
-    setflags: bool
-    operands: tuple[Operand, ...]
-    datatypes: tuple[str, ...] = ()
-    writeback: bool = False
-    control: Control | None = None
-    variant: str = ""
-    unpredictable: str | None = None
-
-    @property
-    def conditional(self) -> bool:
-        return (self.cond not in (None, "al")
-                or (self.control is not None and self.control.kind == "compare_branch"))
-
-
 # --------------------------------------------------------------------------
 # Bit helpers
 # --------------------------------------------------------------------------
-
-
-def _bits(value: int, high: int, low: int) -> int:
-    return (value >> low) & ((1 << (high - low + 1)) - 1)
-
-
-def _bit(value: int, index: int) -> int:
-    return (value >> index) & 1
-
-
-def _sext(value: int, bits: int) -> int:
-    sign = 1 << (bits - 1)
-    return (value & (sign - 1)) - (value & sign)
-
-
-def _ror32(value: int, amount: int) -> int:
-    amount %= 32
-    value &= 0xFFFF_FFFF
-    return ((value >> amount) | (value << (32 - amount))) & 0xFFFF_FFFF
-
-
-def _cond(value: int) -> str | None:
-    if value == 14:
-        return None
-    if value == 15:
-        raise UnsupportedEncoding("condition field 0b1111 outside unconditional space")
-    return CONDITIONS[value]
 
 
 def decode_shift(kind: int, imm5: int) -> tuple[str, int | None]:
@@ -335,30 +151,6 @@ def decode_a32(word: int, address: int = 0) -> Decoded:
     if group == 5:
         return _a32_branch(word, address)
     return _a32_coprocessor(word, address)
-
-
-def _make(
-    word: int,
-    address: int,
-    mnemonic: str,
-    operands: tuple[Operand, ...],
-    *,
-    cond: str | None = None,
-    setflags: bool = False,
-    datatypes: tuple[str, ...] = (),
-    writeback: bool = False,
-    control: Control | None = None,
-    variant: str = "",
-    unpredictable: str | None = None,
-    isa: str = "A32",
-    size: int = 4,
-) -> Decoded:
-    return Decoded(
-        isa=isa, address=address, size=size, raw=word, mnemonic=mnemonic,
-        cond=cond, setflags=setflags, operands=operands, datatypes=datatypes,
-        writeback=writeback, control=control, variant=variant,
-        unpredictable=unpredictable,
-    )
 
 
 def _pc_alu_control(isa: str, operands: tuple[Operand, ...]) -> Control:
@@ -860,12 +652,8 @@ def _a32_unconditional(word: int, address: int) -> Decoded:
                           return_address=(address + 4) & 0xFFFF_FFFF)
         return _make(word, address, "blx", (Target(target, "thumb"),), control=control)
     if _bits(word, 27, 25) == 0b001:
-        from .sr_decode_simd import decode_neon_data_processing
-
         return decode_neon_data_processing(word, address, "A32")
     if _bits(word, 27, 24) == 0b0100 and not _bit(word, 20):
-        from .sr_decode_simd import decode_neon_load_store
-
         return decode_neon_load_store(word, address, "A32")
     if (word & 0xFFFFFFF0) == 0xF57FF050:
         return _make(word, address, "dmb", (SysReg(_barrier_option(word & 0xF)),))
@@ -907,8 +695,6 @@ def _a32_coprocessor(word: int, address: int) -> Decoded:
         return _make(word, address, "svc", (Imm(_bits(word, 23, 0)),), cond=cond,
                      control=None)
     if coproc in (10, 11):
-        from .sr_decode_simd import decode_vfp
-
         return decode_vfp(word, address, cond, "A32")
     if coproc in (8, 9):
         # Reserved for the (post-ARMv7) half-precision extension.
@@ -1205,19 +991,13 @@ def decode_t32(first: int, second: int, address: int = 0,
         raise UnsupportedEncoding("not a 32-bit Thumb encoding")
     # VFP shares the A32 fields in the conditional coprocessor space.
     if (first & 0xFE00 == 0xEC00 or first & 0xFF00 == 0xEE00) and second & 0x0E00 == 0x0A00:
-        from .sr_decode_simd import decode_vfp
-
         return decode_vfp(raw, address, it_cond, "T32")
     if first & 0xEF00 == 0xEF00:
-        from .sr_decode_simd import decode_neon_data_processing
-
         # Thumb puts U at bit 28. The remaining operand fields are shared.
         shared = 0xF2000000 | (_bit(raw, 28) << 24) | (raw & 0x00FFFFFF)
         decoded = decode_neon_data_processing(shared, address, "T32")
         return replace(decoded, raw=raw, cond=it_cond)
     if first & 0xFF10 == 0xF900:
-        from .sr_decode_simd import decode_neon_load_store
-
         shared = 0xF4000000 | (raw & 0x00FFFFFF)
         decoded = decode_neon_load_store(shared, address, "T32")
         return replace(decoded, raw=raw, cond=it_cond)

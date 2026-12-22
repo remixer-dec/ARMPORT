@@ -4,9 +4,11 @@ from collections import Counter
 import re
 
 from .sr_contract import GUEST_INDEX_TO_HOST_W
-from .sr_decode import ElementList, Mem, UnsupportedEncoding, decode
-from .sr_engine_ir import Lowering, _EXTRACT, _INSERT
-from .sr_instruction_optimizer import instruction_code, instruction_liveness, optimize_instruction
+from .sr_decode import Mem, UnsupportedEncoding, decode
+from .sr_decode_types import ElementList
+from .sr_engine_ir import Lowering
+from .sr_a64 import Imm, Mem as HostMem, Reg, instruction_code, is_gpr, lane_extract, lane_insert, make, parse
+from .sr_instruction_optimizer import instruction_liveness, optimize_instruction
 from .sr_instruction_shuffles import coalesce_vector_copies
 from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
 from .sr_range_optimizer import count_instructions
@@ -66,17 +68,29 @@ def local_instruction_cost(pc, body, result):
     return count_instructions(local)
 
 
+def _x12_transfer(inst):
+    """(op, data register, offset) of an LDR/STR at ``[x12, #offset]``, or None."""
+    if inst.op not in {'ldr', 'str'} or len(inst.args) != 2:
+        return None
+    data, memory = inst.args
+    if (type(data) is not Reg or type(memory) is not HostMem or memory.base != Reg('x', 12) or memory.writeback
+            or memory.extend is not None or type(memory.offset) is not Imm or memory.offset.value < 0):
+        return None
+    return inst.op, data, memory.offset.value
+
+
 def _pair_transfers(lines, *, aligned32=False):
     output, index = [], 0
-    pattern = re.compile(r'(ldr|str) q(\d+), \[x12, #(\d+)\]')
+    transfers = [_x12_transfer(parse(line)) for line in lines]
     while index < len(lines):
-        first = pattern.fullmatch(lines[index])
-        second = pattern.fullmatch(lines[index+1]) if index+1 < len(lines) else None
-        if (first is not None and second is not None and first[1] == second[1]
-                and first[2] != second[2] and int(second[3]) == int(first[3])+16
-                and int(first[3]) % 16 == 0 and int(first[3]) <= 1008
-                and (not aligned32 or int(first[3]) % 32 == 0)):
-            output.append(f'{"ldp" if first[1] == "ldr" else "stp"} q{first[2]}, q{second[2]}, [x12, #{first[3]}]')
+        first = transfers[index]
+        second = transfers[index+1] if index+1 < len(lines) else None
+        if (first is not None and second is not None and first[0] == second[0]
+                and first[1].kind == second[1].kind == 'q' and first[1] != second[1]
+                and second[2] == first[2]+16 and first[2] % 16 == 0 and first[2] <= 1008
+                and (not aligned32 or first[2] % 32 == 0)):
+            output.append(make('ldp' if first[0] == 'ldr' else 'stp', first[1], second[1],
+                               f'[x12, #{first[2]}]').text)
             index += 2
         else:
             output.append(lines[index])
@@ -162,19 +176,16 @@ def _widen_memory(pc, result, label, *, body=None):
     while index+1 < len(lines):
         first, second = lines[index:index+2]
         transfer, move = (first, second) if load else (second, first)
-        lane = _INSERT.fullmatch(move) if load else _EXTRACT.fullmatch(move)
-        if lane is None:
+        found = (lane_insert if load else lane_extract)(parse(move))
+        if found is None:
             index += 1
             continue
-        if load:
-            vector, kind, element, scratch = int(lane[1]), lane[2], int(lane[3]), int(lane[4])
-        else:
-            kind, scratch, vector, element = lane[1], int(lane[2]), int(lane[3]), int(lane[4])
-        match = re.fullmatch(r'(ldr|str) '+kind+str(scratch)+r', \[x12, #(\d+)\]', transfer)
-        if match is None or match[1] != ('ldr' if load else 'str'):
+        lane, scalar = found if load else reversed(found)
+        access = _x12_transfer(parse(transfer))
+        if access is None or access[:2] != ('ldr' if load else 'str', scalar):
             index += 1
             continue
-        chunks.append((index, vector, kind, element, int(match[2])))
+        chunks.append((index, lane.number, lane.kind, lane.index, access[2]))
         index += 2
     paired = _pair_aligned_d(pc, lines, chunks, load)
     if paired is not None:
@@ -203,8 +214,8 @@ def _widen_memory(pc, result, label, *, body=None):
         return None
     # A page proof is tied to one host address. An unfamiliar template that
     # rebases x12 later cannot share it, even if its lane transfers match.
-    if any(re.match(r'[a-z][a-z0-9.]* [wx]12(?:,|$)', line)
-           for line in lines[start:]):
+    if any(inst.args and is_gpr(inst.args[0]) and inst.args[0].number == 12
+           for inst in map(parse, lines[start:])):
         return None
     # x12 is already the host address here. Window and host page boundaries
     # coincide; all supported hosts use pages at least 4096 bytes wide.

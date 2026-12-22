@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from armport.io import write_json
-from armport.sr_replay import buffer_record, write_trace
+from armport.sr_replay_trace import buffer_record, write_trace
 from armport.sr_replay_payloads import write_payloads
 from armport.sr_replay_reference import prepare_native_reference
 from armport.sr_trace import BufferRule, TraceError

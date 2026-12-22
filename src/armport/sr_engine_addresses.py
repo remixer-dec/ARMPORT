@@ -6,24 +6,19 @@ otherwise the original region runs with original fault PCs. Exact expression
 reuse retains the wrapping calculation at its first use and every access.
 """
 from collections import Counter
-import re
 
 from .sr_contract import GUEST_INDEX_TO_HOST_W, HOST_W_TO_GUEST as _GUEST
 from .sr_engine_values import materialize_constant
-from .sr_host_ir import numbered_registers
-from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
+from .sr_memory_alignment import word_alignment_check
 from .sr_range_optimizer import count_instructions
-from .sr_instruction_optimizer import (
-    ALL_HOST_REGISTERS, instruction_code, instruction_facts, optimize_instruction,
-)
+from .sr_a64 import (ALL_HOST_REGISTERS, Imm, ListLane, Mem, Reg, Shift, has_immediate, instruction_facts,
+                     is_gpr, make, parse, rename_registers, unused_registers, with_destination)
+from .sr_instruction_optimizer import optimize_instruction
 from .sr_templates_mem import _load_u32, immediate_literal_load_address
 
-_ADDRESS = re.compile(r'(add|sub) w8, (w(?:[0-9]|1[09]|2[0-7])), #(0x[0-9a-f]+|[0-9]+)$')
-_DIRECT = re.compile(r'add x12, x28, (w(?:[0-9]|1[09]|2[0-7])), uxtw$')
-_COPY = re.compile(r'mov w8, (w(?:[0-9]|1[09]|2[0-7]))$')
-_MEMORY = re.compile(r'(ldr|str|ldrb|strb|ldrh|strh|ldrsb|ldrsh|ldrsw) '
-                     r'([sdqwx])(\d+), \[x12(?:, #(-?0x[0-9a-f]+|-?\d+))?\]$')
-_LANE_MEMORY = re.compile(r'(ld1|st1) \{v([0-9]+)\.([sd])\}\[([0-9]+)\], \[x12\]$')
+_X12 = Reg('x', 12)
+_WINDOW_ADDRESS = 'add x12, x28, w8, uxtw'
+_TRANSFERS = frozenset('ldr str ldrb strb ldrh strh ldrsb ldrsh ldrsw'.split())
 
 
 def _fold_accesses(tail, cached, offset):
@@ -31,33 +26,35 @@ def _fold_accesses(tail, cached, offset):
     output = list(tail)
     found = False
     for index, line in enumerate(tail):
-        if not re.search(r'\b[wx]12\b', line):
+        inst = parse(line)
+        if 12 not in inst.registers:
             continue
-        lane = _LANE_MEMORY.fullmatch(line)
-        if lane is not None:
+        if len(inst.args) != 2 or type(inst.args[1]) is not Mem or inst.args[1].base != _X12:
+            return None
+        op, (data, memory) = inst.op, inst.args
+        if op in {'ld1', 'st1'}:
             # Lane transfers have a base-only encoding. Zero-offset cached
             # bases can be used directly; nonzero offsets keep their complete
             # address producer rather than inventing an invalid immediate.
-            if (offset or not 0 <= int(lane[2]) < 32
-                    or not 0 <= int(lane[4]) < (4 if lane[3] == 's' else 2)):
+            if (offset or type(data) is not ListLane or data.kind not in 'sd'
+                    or data.index >= (4 if data.kind == 's' else 2)
+                    or memory.offset is not None or memory.writeback):
                 return None
-            output[index] = line.replace('[x12]', f'[{cached}]')
+            output[index] = make(op, data, f'[{cached}]').text
             found = True
             continue
-        match = _MEMORY.fullmatch(line)
-        if match is None:
-            return None
-        op, kind, number, displacement = match.groups()
-        if kind in 'wx' and number == '12':
+        if (op not in _TRANSFERS or type(data) is not Reg or data.kind not in 'sdqwx'
+                or data.kind in 'wx' and data.number in {12, 31} or memory.writeback or memory.extend
+                or not (memory.offset is None or type(memory.offset) is Imm)):
             return None
         size = (1 if op.endswith('b') else 2 if op.endswith('h')
-                else 4 if op == 'ldrsw' else {'s':4,'w':4,'d':8,'x':8,'q':16}[kind])
-        value = offset+int(displacement or '0', 0)
+                else 4 if op == 'ldrsw' else {'s':4,'w':4,'d':8,'x':8,'q':16}[data.kind])
+        value = offset+(memory.offset.value if memory.offset else 0)
         if value >= 0 and value % size == 0 and value//size <= 4095:
-            output[index] = f'{op} {kind}{number}, [{cached}, #{value}]'
+            output[index] = make(op, data, f'[{cached}, #{value}]').text
         elif -256 <= value <= 255:
             unscaled = ('ldur'+op[3:]) if op.startswith('ldr') else ('stur'+op[3:])
-            output[index] = f'{unscaled} {kind}{number}, [{cached}, #{value}]'
+            output[index] = make(unscaled, data, f'[{cached}, #{value}]').text
         else:
             return None
         found = True
@@ -103,9 +100,7 @@ def cache_literal_addresses(bodies, literals):
     definitions = [_linear_definitions(lines) for lines in bodies.values()]
     if any(writes is None or 28 in writes for writes in definitions):
         return bodies, (), 0
-    used = {reg for lines in bodies.values() for line in lines
-            for kind, reg in numbered_registers(line) if kind in 'wx'}
-    registers = [reg for reg in range(4, 8) if reg not in used]
+    registers = unused_registers(range(4, 8), *bodies.values())
     candidates = []
     for page, group in groups.items():
         if len(group) < 2:
@@ -127,7 +122,7 @@ def cache_literal_addresses(bodies, literals):
             registers, sorted(candidates, key=lambda row: (-row[0], row[1]))):
         setup.extend(materialize_constant(32, base, f'w{reg}'))
         setup.append(f'add x{reg}, x28, w{reg}, uxtw')
-        output.update((index, (lines[0].replace('[x12,', f'[x{reg},'),))
+        output.update((index, (rename_registers(lines[0], {'x12': f'x{reg}'}),))
                       for index, lines in replacements.items())
         saved += delta
     return output, tuple(setup), saved
@@ -135,36 +130,36 @@ def cache_literal_addresses(bodies, literals):
 
 def _word_alignment_guard(lines):
     """Recognize the complete exact check, including its private label."""
-    if len(lines) < 5:
+    if len(lines) < 5 or parse(lines[0]).op != 'and':
         return False
-    check = re.fullmatch(r'and (x(?:16|17)), x12, #3', lines[0])
-    branch = re.fullmatch(r'cbz (x(?:16|17)), (\.Lsr_alignment_ok_[A-Za-z0-9_]+)', lines[1])
-    return bool(check and branch and check[1] == branch[1]
-                and lines[2] == f'brk #{SR_MEMORY_ALIGNMENT_BRK}'
-                and re.fullmatch(r'\.word 0x[0-9a-fA-F]{8}', lines[3])
-                and lines[4] == branch[2]+':'
-                and not any(branch[2] in line for line in lines[5:]))
+    check = word_alignment_check([parse(line) for line in lines[:5]])
+    return (check is not None and check[1].startswith('.Lsr_alignment_ok_')
+            and not any(check[1] in line for line in lines[5:]))
 
 
 def _address_location(lines):
     """One complete wrapping address producer with no later W8 observer."""
     for at, line in enumerate(lines):
-        match, copy, direct = _ADDRESS.fullmatch(line), _COPY.fullmatch(line), _DIRECT.fullmatch(line)
-        if (match and match[2] in _GUEST and at+1 < len(lines)
-                and lines[at+1] == 'add x12, x28, w8, uxtw'):
-            base, consumed = match[2], 2
-            offset = int(match[3], 0) * (-1 if match[1] == 'sub' else 1)
-        elif (copy and copy[1] in _GUEST and at+1 < len(lines)
-                and lines[at+1] == 'add x12, x28, w8, uxtw'):
-            base, consumed, offset = copy[1], 2, 0
-        elif direct and direct[1] in _GUEST:
-            base, consumed, offset = direct[1], 1, 0
+        inst = parse(line)
+        if inst.op not in {'add', 'sub', 'mov'} or len(inst.args) < 2 or not is_gpr(inst.args[0]):
+            continue
+        target, base = inst.args[:2]
+        followed = at+1 < len(lines) and lines[at+1] == _WINDOW_ADDRESS
+        if (target == Reg('w', 8) and followed and type(base) is Reg and base.text in _GUEST
+                and (has_immediate(inst, 2) if inst.op != 'mov' else len(inst.args) == 2)):
+            consumed, offset = 2, 0
+            if inst.op != 'mov':
+                offset = inst.args[2].value * (-1 if inst.op == 'sub' else 1)
+        elif (inst.op == 'add' and target == _X12 and base == Reg('x', 28) and len(inst.args) == 4
+                and type(inst.args[2]) is Reg and inst.args[2].text in _GUEST
+                and inst.args[3] == Shift('uxtw', None, 'uxtw')):
+            base, consumed, offset = inst.args[2], 1, 0
         else:
             continue
-        if consumed == 2 and any(re.search(r'\b[wx]8\b', rest) for rest in lines[at+2:]):
+        if consumed == 2 and any(8 in parse(rest).registers for rest in lines[at+2:]):
             continue
         if -4095 <= offset <= 4095:
-            return at, base, offset, consumed
+            return at, base.text, offset, consumed
     return None
 
 
@@ -177,16 +172,16 @@ def _linear_definitions(lines, *, facts=instruction_facts):
             # remains in place and still sees x12 as its exact fault address.
             at += 5
             continue
-        code = instruction_code(lines[at])
+        inst = parse(lines[at])
+        op = inst.op
         at += 1
-        if not code:
+        if inst.kind == 'empty':
             continue
-        op = code.partition(' ')[0]
-        if (code.endswith(':') or code.startswith('.') or op in
+        if (inst.kind in {'label', 'directive'} or op in
                 {'b', 'bl', 'br', 'blr', 'ret', 'brk', 'cbz', 'cbnz', 'tbz', 'tbnz'}
                 or op.startswith('b.')):
             return None
-        reads, writes, _ = facts(code)
+        reads, writes, _ = facts(inst.text)
         if reads == ALL_HOST_REGISTERS:
             return None
         definitions.update(writes)
@@ -249,8 +244,7 @@ def _reuse_exact_addresses(rewritten, results, pcs, setup):
                 groups.setdefault((base, offset, epochs[base]), []).append((index, at, consumed))
         for base in changed:
             epochs[base] += 1
-    free = [f'x{i}' for i in range(4, 8) if not any(re.search(rf'\b[wx]{i}\b', line)
-            for lines in (*rewritten.values(), setup) for line in lines)]
+    free = [f'x{i}' for i in unused_registers(range(4, 8), *rewritten.values(), setup)]
     if not free:
         return dict(rewritten), 0
     candidate_register = free[0]
@@ -262,7 +256,7 @@ def _reuse_exact_addresses(rewritten, results, pcs, setup):
         for ordinal, (index, at, consumed) in enumerate(members):
             lines = rewritten[index]
             producer = () if ordinal else (*lines[at:at+consumed-1],
-                lines[at+consumed-1].replace('add x12,', f'add {candidate_register},', 1))
+                with_destination(lines[at+consumed-1], candidate_register))
             tail = lines[at+consumed:]
             folded = _fold_accesses(tail, candidate_register, 0)
             access = folded if folded is not None else (f'mov x12, {candidate_register}', *tail)
@@ -280,7 +274,7 @@ def _reuse_exact_addresses(rewritten, results, pcs, setup):
         if cached is None:
             continue
         intervals[cached].append((begin, end))
-        output.update({i: tuple(re.sub(rf'\b{candidate_register}\b', cached, line) for line in body)
+        output.update({i: tuple(rename_registers(line, {candidate_register: cached}) for line in body)
                        for i, body in replacements.items()})
         saved += delta
     return output, saved
@@ -293,18 +287,28 @@ def expose_guest_addresses(lines):
     unused in this fragment so exposing a temporary cannot clobber a value.
     The final local pass can fold it back when regional reuse does not pay.
     """
-    if any(re.search(r'\b[wx]12\b', line) for line in lines):
+    insts = [parse(line) for line in lines]
+    if any(12 in inst.registers for inst in insts):
         return lines
-    indexed = re.compile(r'(ldr|str|ldrb|strb|ldrh|strh|ldrsb|ldrsh|ldrsw) '
-        r'([sdqwx][0-9]+), \[x28, (w[0-9]+), uxtw\]$')
-    matches=[(i,m) for i,line in enumerate(lines) if (m:=indexed.fullmatch(line))]
-    if len(matches)!=1:
+    found = [at for at, inst in enumerate(insts) if _windowed_access(inst)]
+    if len(found) != 1:
         return lines
-    at,match=matches[0]
-    if match[3] not in _GUEST and match[3]!='w8':
+    at, = found
+    data, memory = insts[at].args
+    if memory.offset.text not in _GUEST and memory.offset.text != 'w8':
         return lines
-    return (*lines[:at],f'add x12, x28, {match[3]}, uxtw',
-            f'{match[1]} {match[2]}, [x12]',*lines[at+1:])
+    return (*lines[:at], make('add', _X12, Reg('x', 28), memory.offset, 'uxtw').text,
+            make(insts[at].op, data, '[x12]').text, *lines[at+1:])
+
+
+def _windowed_access(inst):
+    """Whether ``inst`` is a scalar transfer at ``[x28, wN, uxtw]``."""
+    if inst.op not in _TRANSFERS or len(inst.args) != 2:
+        return False
+    data, memory = inst.args
+    return (type(data) is Reg and data.kind in 'sdqwx' and not data.zero and type(memory) is Mem
+            and not memory.writeback and memory.base == Reg('x', 28) and is_gpr(memory.offset)
+            and memory.offset.kind == 'w' and memory.extend == Shift('uxtw', None, 'uxtw'))
 
 
 def cache_loop_addresses(bodies, results, pcs, *, branches, predicates, reentrant=False):
@@ -313,10 +317,8 @@ def cache_loop_addresses(bodies, results, pcs, *, branches, predicates, reentran
     Only address arithmetic moves. Keep predicates, memory accesses, their
     order, and the exact x12 value at any alignment trap in the original PC.
     """
-    used = {reg for body in bodies.values() for line in body
-            for kind, reg in numbered_registers(line) if kind in 'wx'}
     scratch = (4, 5, 6, 7, 13, 14) if reentrant else (4, 5, 6, 7)
-    free = [f'x{reg}' for reg in scratch if reg not in used]
+    free = [f'x{reg}' for reg in unused_registers(scratch, *bodies.values())]
     if not free:
         return bodies, (), 0
     groups, writes = {}, set()
@@ -422,8 +424,7 @@ def cache_region_addresses(rewritten, results, pcs, cold_label, *, labels=None):
             uses[base] += 1
     writes = set().union(*(results[pcs[index].rva].writes for index in rewritten))
     cache_registers = (4, 5, 6, 7, 13, 14) if reentrant else (4, 5, 6, 7)
-    free = [f'x{i}' for i in cache_registers if not any(
-        re.search(rf'\b[wx]{i}\b', line) for lines in rewritten.values() for line in lines)]
+    free = [f'x{i}' for i in unused_registers(cache_registers, *rewritten.values())]
     output, setup, saved = dict(rewritten), [], 0
     for base in sorted(uses, key=lambda key: (-uses[key], key)):
         if not free or _GUEST[base] in writes:

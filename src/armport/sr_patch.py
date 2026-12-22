@@ -24,11 +24,14 @@ from .errors import InputError
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .sr_contract import SR_CONTRACT_ID
 from .sr_decode import UnsupportedEncoding, decode
-from .sr_function import EmitLibrary, load_library_functions, product_registry, template_identity_hash
+from .sr_emitter import template_identity_hash
+from .sr_function import product_registry
+from .sr_program import EmitLibrary, load_library_functions
 from .sr_ledger import (
-    emitted_bundle_identity, exact_key, load_a9_publication, require_identity, validate_census_source,
+    emitted_bundle_identity, exact_key, load_a9_publication, validate_census_source,
     validate_emission_summary,
 )
+from .io import require_identity
 from .sr_patch_data import LiteralBinding, LiteralImage
 from .sr_range_optimizer import RangeOptimizerTemplateRegistry
 from .json_stream import selected_json

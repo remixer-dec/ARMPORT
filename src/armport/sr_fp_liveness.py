@@ -8,7 +8,8 @@ their original handling.
 from collections import Counter
 import re
 
-from .sr_decode import SysReg, UnsupportedEncoding, VReg
+from .sr_decode import SysReg, UnsupportedEncoding
+from .sr_decode_types import VReg
 from .sr_decode_status import excludes_fp_status_access
 from .sr_template_core import TemplateInstance
 from .sr_templates_ctl import ControlUnsupported, decode_instance

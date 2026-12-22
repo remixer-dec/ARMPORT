@@ -6,11 +6,8 @@ The replacement must reproduce every lane, including lanes left untouched by
 the input. No arithmetic, memory access or source-PC boundary is crossed.
 """
 from itertools import product
-import re
 
-
-_LANE = re.compile(r'(?:mov|ins) v(\d+)\.([bhsd])\[(\d+)\], v(\d+)\.\2\[(\d+)\]$')
-_BYTES = {'b': 1, 'h': 2, 's': 4, 'd': 8}
+from .sr_a64 import LANE_BYTES, Lane, lane_copy, make, parse
 
 
 def _replacement(destination, kind, mapping):
@@ -47,40 +44,39 @@ def _replacement(destination, kind, mapping):
         for offset in range(1, lanes):
             if mapping == joined[offset:offset+lanes]:
                 return (f'ext v{destination}.16b, v{left}.16b, v{right}.16b, '
-                        f'#{offset*_BYTES[kind]}'), 'vector-extract'
+                        f'#{offset*LANE_BYTES[kind]}'), 'vector-extract'
     return None
 
 
-def combine_lane_copies(lines, start):
+def combine_lane_copies(insts, start):
     """Return (consumed, replacement, rule), or None outside a lane-copy run.
 
     Consider the complete contiguous run once. An unproved run is returned
     intact with rule=None, so the caller skips it without rescanning suffixes.
     """
-    first = _LANE.fullmatch(lines[start].partition('//')[0].strip())
+    first = lane_copy(insts[start])
     if first is None:
         return None
-    destination, kind = int(first[1]), first[2]
-    if not 0 <= destination < 32:
-        return None
-    lanes = 16//_BYTES[kind]
+    destination, kind = first[0].number, first[0].kind
+    lanes = 16//LANE_BYTES[kind]
     mapping = [(destination, lane) for lane in range(lanes)]
     end = start
-    while end < len(lines):
-        move = _LANE.fullmatch(lines[end].partition('//')[0].strip())
-        if move is None or (int(move[1]), move[2]) != (destination, kind):
+    while end < len(insts):
+        copy = lane_copy(insts[end])
+        if copy is None or (copy[0].number, copy[0].kind) != (destination, kind):
             break
-        out_lane, source, in_lane = int(move[3]), int(move[4]), int(move[5])
-        if not (0 <= source < 32 and 0 <= out_lane < lanes and 0 <= in_lane < lanes):
+        target, source = copy
+        if not (target.valid and source.valid):
             break
-        mapping[out_lane] = mapping[in_lane] if source == destination else (source, in_lane)
+        mapping[target.index] = (mapping[source.index] if source.number == destination
+                                 else (source.number, source.index))
         end += 1
     if end-start > 1:
         replacement = _replacement(destination, kind, tuple(mapping))
         if replacement is not None:
             instruction, rule = replacement
-            return end-start, (instruction,), rule
-        return end-start, lines[start:end], None
+            return end-start, (parse(instruction),), rule
+        return end-start, insts[start:end], None
     return None
 
 
@@ -92,20 +88,16 @@ def coalesce_vector_copies(lines):
     across another operation. Unaligned D lists and partial lane lists retain
     their exact copies.
     """
-    pattern = re.compile(r'mov v(\d+)\.([sd])\[(\d+)\], v(\d+)\.\2\[(\d+)\]$')
+    copies = [lane_copy(parse(line)) if line.startswith('mov ') else None for line in lines]
     output, index, groups = [], 0, 0
     while index < len(lines):
-        first = pattern.fullmatch(lines[index])
-        width = (4 if first[2] == 's' else 2) if first else 0
-        group = [pattern.fullmatch(line) for line in lines[index:index+width]] if width else []
-        if (first is not None and len(group) == width
-                and 0 <= int(first[1]) < 32 and 0 <= int(first[4]) < 32
-                and all(item is not None and item[1] == first[1]
-                        and item[2] == first[2] and item[4] == first[4]
-                        and int(item[3]) == lane and int(item[5]) == lane
-                        for lane, item in enumerate(group))):
-            if first[1] != first[4]:
-                output.append(f'mov v{first[1]}.16b, v{first[4]}.16b')
+        first = copies[index]
+        width = 16//LANE_BYTES[first[0].kind] if first and first[0].kind in 'sd' else 0
+        if width and copies[index:index+width] == [
+                (Lane(first[0].number, first[0].kind, lane), Lane(first[1].number, first[0].kind, lane))
+                for lane in range(width)]:
+            if first[0].number != first[1].number:
+                output.append(make('mov', f'v{first[0].number}.16b', f'v{first[1].number}.16b').text)
             index += width
             groups += 1
         else:

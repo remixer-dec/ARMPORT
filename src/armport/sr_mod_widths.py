@@ -3,7 +3,7 @@
 Boundary adapters preserve forwarding, but cannot restore 32-bit arithmetic,
 storage, or sizeof in an unchanged native body. These need separate source views.
 """
-from .sr_mod_object import ModObjectError, canonical_type, nodes
+from .sr_mod_ast import ModObjectError, canonical_type, nodes
 
 
 def validate_width_call(contract, native, cast, parents):

@@ -42,8 +42,9 @@ from .io import (
 )
 from .sr_contract import get_sr_contract
 from .sr_decode import UnsupportedEncoding
-from .sr_function import EmitLibrary, load_library_functions, product_registry
-from .sr_function import template_identity_hash
+from .sr_function import product_registry
+from .sr_program import EmitLibrary, load_library_functions
+from .sr_emitter import template_identity_hash
 from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
 from .sr_templates_ctl import SR_GUEST_UNDEFINED_BRK
 from .sr_range_optimizer import legacy_optimizer_keywords

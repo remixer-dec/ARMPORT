@@ -13,14 +13,26 @@ from pathlib import Path
 
 from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.errors import InputError
-from armport.extract import _a32_immediate_control_target
+from armport.extract_instructions import _a32_immediate_control_target
 from armport.io import (read_json, read_jsonl, sha256_files, stable_digest,
                         write_json, write_jsonl)
 from armport.progress_reporting import ProgressReporter
 from armport.sr_contract import get_sr_contract
-from armport.sr_function import (EmitLibrary, _Resolver, _FunctionEmitter, _assemble_all,
-    _attach_host_ranges, _strip_map_objects, _write_jsonl_gz,
-    _census_instance, load_library_functions, load_census_templates, product_registry)
+from armport.sr_assembly import (
+    _assemble_all,
+    _attach_host_ranges,
+    _strip_map_objects,
+    _write_jsonl_gz,
+)
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import (
+    EmitLibrary,
+    _Resolver,
+    _census_instance,
+    load_library_functions,
+    load_census_templates,
+)
 from armport.sr_template_core import TemplateContext
 from armport.sr_templates_ctl import control_template
 
@@ -55,7 +67,7 @@ def canonical_call(emitter, pc, census):
                                TemplateContext(guest, emitter.contract, guest_pc=guest))
     if template is None or not template.links:
         raise InputError('SR_DISPATCH_EMIT: missing canonical call template')
-    lines, kind = emitter.static_transfer(pc, guest, template)
+    lines, kind = emitter.transfers.static_transfer(pc, guest, template)
     if kind != 'call':
         raise InputError('SR_DISPATCH_EMIT: recovered entry is not a callable owner')
     return lines
@@ -206,8 +218,8 @@ def main():
     # Discovery owns scratch trailers; normal emission creates fresh emitters
     # for pass two. Reusing a discovery emitter duplicates return-fault labels.
     for function in selected:
-        _FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract()).discover()
-    emitters = [_FunctionEmitter(resolver, f, census, product_registry(), get_sr_contract(),
+        FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract()).discover()
+    emitters = [FunctionEmitter(resolver, f, census, product_registry(), get_sr_contract(),
                                 range_optimizer_version=read_range_optimizer_report(summary, {}).get('version'),
                                 vfp_alignment=summary.get('vfp_alignment', {}).get('policy', 'strict'))
                 for f in selected]

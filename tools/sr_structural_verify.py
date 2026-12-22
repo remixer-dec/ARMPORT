@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from armport.progress_reporting import ProgressReporter
-from armport.sr_function import EmitLibrary
+from armport.sr_program import EmitLibrary
 from armport.sr_verify_struct import STRUCTURAL_CACHE_SPAN, verify_structural_library
 from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases
 from armport.sr_static_stage_cache import StaticStageCache, STRUCTURAL_FILES, structural_inputs

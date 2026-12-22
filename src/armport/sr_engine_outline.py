@@ -5,8 +5,8 @@ import re
 
 from .errors import InputError
 from .sr_engine_labels import line_size
-from .sr_instruction_optimizer import compact_cold_instruction, instruction_code
-from .sr_templates_ctl import _INVERSE
+from .sr_a64 import INVERSE, local_labels, parse
+from .sr_instruction_optimizer import compact_cold_instruction
 
 _COLD_ROUTE = re.compile(r'b (\.Lsr_[A-Za-z0-9_]*cold_[0-9a-f]{8})')
 
@@ -20,15 +20,16 @@ def _relax_guarded_branches(hot, targets, references=None):
     """
     output, at, removed = [], 0, 0
     if references is None:
-        references = Counter(token for line in hot for token in re.findall(r'\.L[A-Za-z0-9_.$]+', line))
+        references = Counter(label for line in hot for label in local_labels(line))
     while at < len(hot):
-        first = re.fullmatch(r'b\.([a-z]+) (\.L[A-Za-z0-9_.$]+)', hot[at])
-        if first and first[1] in _INVERSE and at+2 < len(hot):
-            skip = first[2]
+        first = parse(hot[at])
+        if (first.op.startswith('b.') and first.op[2:] in INVERSE and len(first.args) == 1
+                and first.args[0].text.startswith('.L') and at+2 < len(hot)):
+            skip = first.args[0].text
             target = hot[at+1].removeprefix('b ')
             if (hot[at+1] == 'b '+target and target in targets and hot[at+2] == skip+':'
                     and references[skip] == 2):
-                output.append(f'b.{_INVERSE[first[1]]} {target}')
+                output.append(f'b.{INVERSE[first.op[2:]]} {target}')
                 at += 3
                 removed += 1
                 continue
@@ -84,10 +85,10 @@ def compact_cold_bodies(pcs, lowering, originals, results, compacted):
 def cold_falls_through(body):
     """True when an outlined cold body can continue into the next emitted bytes."""
     for line in reversed(body):
-        code = instruction_code(line)
-        if not code or code.endswith(':') or code.startswith('.'):
+        inst = parse(line)
+        if inst.kind in {'empty', 'label', 'directive'}:
             continue
-        return code.partition(' ')[0] not in {'b', 'br', 'ret', 'brk'}
+        return inst.op not in {'b', 'br', 'ret', 'brk'}
     return True
 
 
@@ -106,8 +107,7 @@ def _remove_cold_routes(pcs, regions, bodies):
             continue
         # A patch replaces the first word of the cold body. There must still
         # be an instruction to replace, and the next entry must be distinct.
-        if not any(code and not code.startswith('.') and not code.endswith(':')
-                   for line in body[1:-2] if (code := instruction_code(line))):
+        if all(parse(line).kind in {'empty', 'label', 'directive'} for line in body[1:-2]):
             continue
         bodies[i] = (*body[:-2], body[-1])
         removed += 1
@@ -127,8 +127,8 @@ def outline_cold_fragments(pcs, lowering):
         return replace(lowering,counts={**lowering.counts,'outline_distance_rejections':1})
     bodies, cold_bodies, regions = list(lowering.bodies), {}, {}
     removed, placeholders, relaxed = 0, 0, 0
-    references = Counter(token for body in lowering.bodies for line in body
-                         for token in re.findall(r'\.L[A-Za-z0-9_.$]+', line))
+    references = Counter(label for body in lowering.bodies for line in body
+                         for label in local_labels(line))
     targets = {}
     for i, metadata in lowering.regions.items():
         key = metadata['entry_rva'], metadata['last_rva']

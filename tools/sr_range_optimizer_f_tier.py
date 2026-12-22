@@ -21,7 +21,8 @@ from armport.sr_f_tier import (
     _EncodingCache, _ExactPcEvidence, _ExactPcWork, _render_exact_pc_batch, _merge_pc_metadata,
     _qualified_encoding, _product_emission, _validate_ledger_identity,
 )
-from armport.sr_function import product_registry, template_identity_hash
+from armport.sr_emitter import template_identity_hash
+from armport.sr_function import product_registry
 from armport.sr_template_core import TemplateInstance, TemplateContext
 from armport.sr_templates_ctl import control_template, ControlUnsupported
 from armport.sr_decode import UnsupportedEncoding

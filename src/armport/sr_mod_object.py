@@ -8,17 +8,18 @@ Unsupported game layouts/calls are construction failures, never raw fallbacks.
 """
 import json
 import re
-from pathlib import Path
-
-
-class ModObjectError(ValueError):
-    pass
-
-
-def nodes(node):
-    yield node
-    for child in node.get('inner', ()):
-        yield from nodes(child)
+from .sr_mod_ast import (
+    ModObjectError, canonical_type, constant_integer, nodes, one_reference, span, strip_casts,
+    supported_type,
+)
+from .sr_mod_hook_tables import original_slot_reference, resolve_hook_arguments
+from .sr_mod_pointer_views import plan_pointer_views
+from .sr_mod_provenance import NATIVE, native_address_origins
+from .sr_mod_records import RecordIndex, measured_record_layouts
+from .sr_mod_templates import (
+    code_value_resolver_edits, executable_nodes, resolver_helper_call, resolver_helper_members,
+    static_game_offsets,
+)
 
 
 def compiler_roots(output):
@@ -51,41 +52,9 @@ def source_root(roots, source, *, namespace_parent="builtin", namespace=None):
     return dict(candidates[0], armport_namespace_parent=namespace_parent)
 
 
-def span(node, source):
-    location = node.get('range', {})
-    begin, end = location.get('begin', {}), location.get('end', {})
-    if any('offset' not in item or 'spellingLoc' in item or 'expansionLoc' in item
-           or item.get('file', source) != source for item in (begin, end)):
-        raise ModObjectError('SOURCE_RANGE_NOT_OWNED')
-    return begin['offset'], end['offset'] + end['tokLen']
-
-
-def canonical_type(node):
-    value = node.get('type', {})
-    return value.get('desugaredQualType', value.get('qualType', '')).replace('(anonymous namespace)::', '')
-
-
-SCALARS = {'void', 'bool', 'char', 'signed char', 'unsigned char', 'short',
-           'short int', 'unsigned short', 'unsigned short int', 'int',
-           'unsigned int', 'float', 'double', 'long long', 'unsigned long long'}
-DATA_SCALARS = SCALARS | {'double', 'long long', 'unsigned long long',
-    'std::uint8_t', 'std::int8_t', 'std::uint16_t', 'std::int16_t',
-    'std::uint32_t', 'std::int32_t', 'std::uint64_t', 'std::int64_t',
-    'uint8_t', 'int8_t', 'uint16_t', 'int16_t', 'uint32_t', 'int32_t',
-    'uint64_t', 'int64_t', 'GLuint', 'GLint', 'GLenum', 'GLsizei', 'GLboolean'}
-
-
-
 GUEST_WIDTH_INTEGERS = {'int', 'unsigned int', 'std::uint32_t', 'std::int32_t', 'uint32_t', 'int32_t'}
 NATIVE_WIDTH_INTEGERS = {'unsigned long', 'long', 'std::uintptr_t', 'std::intptr_t', 'uintptr_t', 'intptr_t',
                          'std::size_t', 'size_t', 'unsigned long long', 'long long'}
-
-
-def strip_casts(node):
-    """The operand as written: implicit conversions and parentheses removed."""
-    while node.get('kind') in ('ImplicitCastExpr', 'ParenExpr') and len(node.get('inner', ())) == 1:
-        node = node['inner'][0]
-    return node
 
 
 def integer_pointer_operand(node):
@@ -127,16 +96,6 @@ def integer_pointer_native_width(node):
     return False
 
 
-def supported_type(value, *, result=False):
-    value = ' '.join(value.split())
-    if '*' in value:
-        if value.count('*') != 1 or '(' in value:
-            return False
-        value = value.replace('*', '').replace('const', '').replace('volatile', '').strip()
-        return value in DATA_SCALARS
-    return value in SCALARS and (result or value != 'void')
-
-
 def overlap_error(source_bytes, source, edit, applied):
     """Name the rejected edit and the already applied one it overlaps.
 
@@ -149,15 +108,6 @@ def overlap_error(source_bytes, source, edit, applied):
         return f'{source}:{line} [{text}] -> [{replacement}]'
     detail = label(*edit)+(' overlaps '+label(*applied) if applied else ' (empty or outside the source)')
     return ModObjectError('SOURCE_EDITS_OVERLAP '+detail)
-
-
-def one_reference(node, kind):
-    refs = [row['referencedDecl'] for row in nodes(node)
-            if row.get('kind') == 'DeclRefExpr' and row.get('referencedDecl', {}).get('kind') in
-            (('FunctionDecl', 'CXXMethodDecl') if kind == 'FunctionDecl' else (kind,))]
-    if len(refs) != 1:
-        raise ModObjectError('DIRECT_'+kind.upper()+'_REFERENCE_REQUIRED')
-    return refs[0]
 
 
 HOOK_REGISTRATION_PAIRS = {'hook_built_in_function': (4, 6), 'hook_built_in_filter': (6, 8)}
@@ -177,7 +127,6 @@ def hook_arguments(call, functions, all_nodes):
     if pair is None or len(children) != pair[1]:
         raise ModObjectError('BUILTIN_HOOK_ARGUMENT_CONTRACT')
     replacement, original = children[pair[0]:pair[1]]
-    from .sr_mod_hook_tables import resolve_hook_arguments
     if any(row.get('referencedDecl', {}).get('kind') in ('FunctionDecl', 'CXXMethodDecl')
            for row in nodes(replacement)):
         return resolve_hook_arguments([(replacement, original, call)], all_nodes[0])
@@ -306,27 +255,8 @@ def native_entry_pointer(node):
         canonical_type(references[0]) == '__eglMustCastToProperFunctionPointerType (const char *)'
 
 
-def constant_integer(node, declarations, seen=None):
-    seen=set() if seen is None else seen
-    if node.get('kind') in ('IntegerLiteral','ConstantExpr') and 'value' in node:
-        return int(node['value'],0)
-    if node.get('kind')=='DeclRefExpr':
-        identifier=node.get('referencedDecl',{}).get('id')
-        declaration=declarations.get(identifier,{})
-        if identifier in seen or not declaration.get('constexpr') and 'const' not in canonical_type(declaration):
-            raise ModObjectError('STATIC_GAME_CALL_OFFSET_REQUIRED')
-        return constant_integer(declaration.get('inner',[{}])[-1],declarations,seen|{identifier})
-    children=node.get('inner',())
-    if node.get('kind') == 'SubstNonTypeTemplateParmExpr' and len(children) == 2 and children[0].get('kind') == 'NonTypeTemplateParmDecl':
-        return constant_integer(children[1], declarations, seen)
-    if len(children)==1 and node.get('kind') in ('ImplicitCastExpr','ParenExpr','CStyleCastExpr','CXXStaticCastExpr'):
-        return constant_integer(children[0],declarations,seen)
-    raise ModObjectError('STATIC_GAME_CALL_OFFSET_REQUIRED')
-
-
 def record_layouts(output, namespace, *, names=None, namespace_parent="builtin"):
     """Select compiler-measured complete records; never infer host layout."""
-    from .sr_mod_records import measured_record_layouts
     return measured_record_layouts(output, namespace, names=names, namespace_parent=namespace_parent)
 
 
@@ -335,9 +265,7 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
     namespace = root.get('name', '')
     if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', namespace):
         raise ModObjectError('BUILTIN_NAMESPACE_REQUIRED')
-    from .sr_mod_templates import executable_nodes, static_game_offsets
     all_nodes = list(executable_nodes(root))
-    from .sr_mod_templates import code_value_resolver_edits
     code_value_edits, code_value_nodes = code_value_resolver_edits(all_nodes, source_bytes, source)
     all_nodes = [row for row in all_nodes if id(row) not in code_value_nodes]
     abi_types = abi_types or {}
@@ -348,7 +276,6 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
     pointer_wraps = []
     pointer_guards = pointer_fields = pointer_casts = 0
     native_pointer_casts = 0
-    from .sr_mod_records import RecordIndex
     record_index = RecordIndex(root)
     declarations={row['id']:row for row in all_nodes if row.get('kind')=='VarDecl' and row.get('inner')}
     game_calls,call_casts,call_records=[],set(),set()
@@ -364,7 +291,6 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
         if row.get('kind') not in ('CXXReinterpretCastExpr','CStyleCastExpr'): continue
         calls=[item for item in nodes(row) if item.get('kind')=='CXXMemberCallExpr'
                and item.get('inner',[{}])[0].get('name')=='resolve_built_in_game_function']
-        from .sr_mod_templates import resolver_helper_call
         helper_call = None if calls or '(*' not in canonical_type(row).replace(' ', '') else \
             resolver_helper_call(row, all_nodes, declarations)
         if helper_call: calls = [helper_call[0]]
@@ -419,9 +345,7 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
         call_casts.add(row['id'])
     # A game function address kept as an untyped value (compared with vtable
     # slots, stored as an identity) is the game code location in the window.
-    from .sr_mod_templates import resolver_helper_call
     cast_nodes = {id(item) for cast in all_nodes if cast.get('id') in call_casts for item in nodes(cast)}
-    from .sr_mod_templates import resolver_helper_members
     helper_members = resolver_helper_members(all_nodes)
     code_values = set()
     for row in all_nodes:
@@ -482,7 +406,6 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
             patches += 1
             continue
         if method=='resolve_built_in_game_function':
-            from .sr_mod_templates import resolver_helper_members
             if id(row) in helper_members or id(row) in code_values:
                 continue  # a pure resolver (typed casts admitted above) or a code value
             if not any(row is item for cast in all_nodes if cast.get('id') in call_casts for item in nodes(cast)):
@@ -502,7 +425,6 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
             parameters = [child for child in function.get('inner', ()) if child.get('kind') == 'ParmVarDecl']
             guest_values.update(child['id'] for child, kind in zip(parameters, hook.get('argument_handles', [None]*len(parameters)))
                                 if not kind and '*' in canonical_type(child))
-    from .sr_mod_hook_tables import original_slot_reference
     chain_hooks = {(hook['original'], hook.get('original_index')): hook for hook in hooks if hook.get('source_width_policy')}
     for hook in chain_hooks.values():
         hook['source_chain_abi_validated'] = True
@@ -565,9 +487,7 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
             if identifier and identifier not in guest_values and value and is_guest(value):
                 guest_values.add(identifier); changed = True
     guest_records = {name:(record_index.records[tuple(name.split('::'))]['node'],layouts[name]) for name in call_records}
-    from .sr_mod_provenance import native_address_origins, NATIVE
     address_origins = native_address_origins(root, guest_seeds, source_bytes=source_bytes, source=source)
-    from .sr_mod_pointer_views import plan_pointer_views
     view_edits, view_casts, view_contract = plan_pointer_views(source_bytes, root, source, guest_seeds, abi_types)
     edits.extend(view_edits)
     # No blind binary inference: these casts expose the game memory/call shape.

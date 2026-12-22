@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from armport.sr_mod_headers import plan_header_slots
-from armport.sr_mod_object import ModObjectError
+from armport.sr_mod_ast import ModObjectError
 
 REPO = Path(__file__).resolve().parents[1]
 

@@ -7,7 +7,9 @@ from pathlib import Path
 from armport.errors import InputError
 from armport.io import write_json, write_jsonl
 from armport.sr_contract import get_sr_contract
-from armport.sr_function import EmitLibrary, _Resolver, _Function, _Pc, _FunctionEmitter, product_registry
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import EmitLibrary, _Resolver, _Function, _Pc
 from armport.sr_template_core import TemplateInstance
 from armport.sr_verify_struct import _instruction_map_contract
 from tools.sr_dispatch_emit_repair import (replace_unowned_transfer, replace_unowned_call,
@@ -90,7 +92,7 @@ class DispatchEmitRepairTests(unittest.TestCase):
                 lib = EmitLibrary('fixture.so',Path('source'),Path('packets'),Path('census'),0x10000000)
                 resolver = _Resolver(lib,[caller,callee],{},{}); resolver.build()
                 census = {('A32',pc.encoding.hex(),None):TemplateInstance('A32',pc.encoding,None,{})}
-                emitter = _FunctionEmitter(resolver,caller,census,product_registry(),get_sr_contract())
+                emitter = FunctionEmitter(resolver,caller,census,product_registry(),get_sr_contract())
                 lines = canonical_call(emitter,pc,census)
                 body = '\n'.join((f'.Lg_{rva:08x}:','mov w10, #123',
                     'b.eq .Lskip' if condition != 14 else '// unconditional',

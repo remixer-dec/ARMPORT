@@ -5,7 +5,8 @@ from pathlib import Path
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP
 
-from armport.extract import _decode_reachable, _load_dependencies
+from armport.extract_decode import _decode_reachable
+from armport.extract_elf import _load_dependencies
 from armport.extract_control_facts import a32_control_facts
 from armport.extract_models import _RelocationEvidence, _Symbol
 from armport.extract_frames import CompactCoreFrame, a32_stack_frame_matches

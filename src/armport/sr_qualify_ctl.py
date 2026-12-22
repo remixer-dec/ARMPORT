@@ -38,7 +38,8 @@ from typing import Any, Final
 
 from .errors import InputError
 from .io import read_jsonl, write_json, write_jsonl
-from .sr_decode import Mem, Reg, RegList, Shifted, UnsupportedEncoding, VRegList
+from .sr_decode import Mem, Reg, RegList, Shifted, UnsupportedEncoding
+from .sr_decode_types import VRegList
 from .sr_device_oracle import (
     SR_LANDING_ISA_DUAL,
     SR_ORACLE_PAGE_EXECUTE,

@@ -28,11 +28,13 @@ from __future__ import annotations
 
 import contextvars
 from collections import deque
-import re
 
 from .errors import InputError
-from .sr_host_ir import numbered_registers, parse_line
-from .sr_instruction_optimizer import ALL_HOST_REGISTERS, instruction_facts, instruction_liveness
+from .sr_a64 import (ALL_HOST_REGISTERS, LANE_BYTES, Lane, ListLane, Mem, Reg, Vec, VecList,
+                     has_immediate, host_registers, instruction_facts, is_core, is_wide, is_word,
+                     lane_copy, lane_extract, lane_insert, local_labels, make, parse,
+                     with_destination)
+from .sr_instruction_optimizer import instruction_liveness
 
 PACKED = 'packed'
 SCALAR_LANES = 'scalar-lanes-v1'
@@ -132,14 +134,6 @@ def comparable_view(view, layout):
 
 # ---- operand classification ------------------------------------------------
 
-_BYTES = {'b': 1, 'h': 2, 's': 4, 'd': 8, 'q': 16}
-_ELEMENT = re.compile(r'v(\d+)\.([bhsd])\[(\d+)\]')
-_ARRANGEMENT = re.compile(r'v(\d+)\.(\d+)([bhsd])')
-_SCALAR = re.compile(r'([bhsdq])(\d+)')
-_ITEM = re.compile(r'v(\d+)\.(\d*)([bhsdq])')
-_LANE_LIST = re.compile(r'\{([^{}]*)\}\[(\d+)\]')
-_LIST = re.compile(r'\{([^{}]*)\}')
-_VECTOR_TOKEN = frozenset('vbhsdq')
 # Destination-free forms: their first operand is read.
 _NO_DESTINATION = frozenset(
     'str stur stp stnp st1 st2 st3 st4 fcmp fcmpe fccmp fccmpe cmp cmn tst prfm'.split())
@@ -156,132 +150,107 @@ _CONTROL = frozenset('b bl blr br ret cbz cbnz tbz tbnz brk svc hvc smc eret'.sp
 
 class _Ref:
     """One vector register named by an operand, as the packed lanes it covers."""
-    __slots__ = ('vector', 'lanes', 'element', 'form')
+    __slots__ = ('vector', 'lanes', 'element')
 
-    def __init__(self, vector, lanes, element, form):
-        self.vector, self.lanes, self.element, self.form = vector, frozenset(lanes), element, form
+    def __init__(self, vector, lanes, element=False):
+        self.vector, self.lanes, self.element = vector, frozenset(lanes), element
+
+
+_SCALAR_LANES = {'b': 1, 'h': 1, 's': 1, 'd': 2, 'q': 4}
 
 
 def _element_lanes(kind, index):
-    size = _BYTES[kind]
+    size = LANE_BYTES[kind]
     first = index * size
     if first + size > 16:
         return None
     return range(first // 4, (first + size - 1) // 4 + 1)
 
 
-def _width_lanes(bits):
-    return range(2) if bits <= 64 else range(4)
+def _arrangement_lanes(arrangement):
+    size = LANE_BYTES.get(arrangement[-1])
+    return size and {8: range(2), 16: range(4)}.get(int(arrangement[:-1]) * size)
 
 
-def _list_items(text):
-    """(vectors, (count, kind)) of a register list, or None."""
-    expanded, arrangements = [], set()
-    for item in (item.strip() for item in text.split(',')):
-        first, dash, last = item.partition('-')
-        low = _ITEM.fullmatch(first.strip())
-        high = _ITEM.fullmatch(last.strip()) if dash else low
-        if low is None or high is None:
-            return None
-        arrangements.update({low.group(2, 3), high.group(2, 3)})
-        count = (int(high[1]) - int(low[1])) % 32 + 1
-        expanded += [(int(low[1]) + step) % 32 for step in range(count)]
-    if len(arrangements) != 1:
+def _operand_refs(arg):
+    """Vector refs of one operand; None when a vector operand is unclassified."""
+    kind = type(arg)
+    if kind is Reg and arg.kind in _SCALAR_LANES:
+        return [_Ref(arg.number, range(_SCALAR_LANES[arg.kind]))]
+    if kind in {Lane, ListLane}:
+        vectors, element = (arg.number,), True
+        lanes = _element_lanes(arg.kind, arg.index)
+    elif kind is Vec:
+        vectors, element, lanes = (arg.number,), False, _arrangement_lanes(arg.arrangement)
+    elif kind is VecList and arg.index is None:
+        vectors, element, lanes = arg.numbers, False, _arrangement_lanes(arg.arrangement)
+    elif kind is VecList:
+        vectors, element = arg.numbers, True
+        lanes = arg.arrangement in LANE_BYTES and _element_lanes(arg.arrangement, arg.index)
+    else:
+        return None if _vectors(host_registers(arg.text)) else []
+    return [_Ref(vector, lanes, element) for vector in vectors] if lanes else None
+
+
+def _vectors(registers):
+    return {register - 32 for register in registers if register >= 32}
+
+
+def _is_control(op):
+    return op in _CONTROL or op.startswith('b.')
+
+
+def _analysis(inst):
+    """(op, refs per operand, destination operand indexes) or a refusal."""
+    if inst.kind == 'opaque':
+        if _vectors(inst.registers) & (_SPLIT | _HIGH):
+            raise VfpLayoutRefused('unparsed line', inst.code)
         return None
-    return expanded, arrangements.pop()
-
-
-def _operand_refs(operand):
-    """Vector refs of one operand; None when a vector token is unclassified."""
-    text = operand.strip()
-    tokens = [(kind, number) for kind, number in numbered_registers(text) if kind in _VECTOR_TOKEN]
-    if not tokens:
-        return []
-    if match := _ELEMENT.fullmatch(text):
-        lanes = _element_lanes(match[2], int(match[3]))
-        return None if lanes is None else [_Ref(int(match[1]), lanes, True, text)]
-    if match := _ARRANGEMENT.fullmatch(text):
-        bits = int(match[2]) * 8 * _BYTES[match[3]]
-        if bits not in {64, 128}:
-            return None
-        return [_Ref(int(match[1]), _width_lanes(bits), False, text)]
-    if match := _SCALAR.fullmatch(text):
-        lanes = range(4) if match[1] == 'q' else range(2) if match[1] == 'd' else range(1)
-        return [_Ref(int(match[2]), lanes, False, text)]
-    if match := _LANE_LIST.fullmatch(text):
-        parsed = _list_items(match[1])
-        if parsed is None or parsed[1][0]:
-            return None
-        lanes = _element_lanes(parsed[1][1], int(match[2]))
-        return None if lanes is None else [_Ref(vector, lanes, True, text) for vector in parsed[0]]
-    if match := _LIST.fullmatch(text):
-        parsed = _list_items(match[1])
-        if parsed is None or not parsed[1][0]:
-            return None
-        bits = int(parsed[1][0]) * 8 * _BYTES[parsed[1][1]]
-        if bits not in {64, 128}:
-            return None
-        return [_Ref(vector, _width_lanes(bits), False, text) for vector in parsed[0]]
-    return None
-
-
-def _analysis(code):
-    """(op, operands, refs per operand, destination operand indexes) or a refusal."""
-    try:
-        parsed = parse_line(code)
-    except ValueError:
-        named = {number for kind, number in numbered_registers(code) if kind in _VECTOR_TOKEN}
-        if named & (_SPLIT | _HIGH):
-            raise VfpLayoutRefused('unparsed line', code) from None
-        return None
-    if parsed.kind == 'directive':
+    if inst.kind == 'directive' and inst.op == '.inst':
         # Raw encodings may name any register.
-        if parsed.op == '.inst':
-            raise VfpLayoutRefused('raw instruction word', code)
+        raise VfpLayoutRefused('raw instruction word', inst.code)
+    if inst.kind != 'instruction':
         return None
-    if parsed.kind != 'instruction':
-        return None
-    refs = [_operand_refs(operand) for operand in parsed.operands]
-    if any(item is None for item in refs):
-        named = {number for operand in parsed.operands
-                 for kind, number in numbered_registers(operand) if kind in _VECTOR_TOKEN}
-        if named & (_SPLIT | _HIGH):
-            raise VfpLayoutRefused('unclassified vector operand', code)
+    refs = [_operand_refs(arg) for arg in inst.args]
+    if None in refs:
+        if _vectors(inst.registers) & (_SPLIT | _HIGH):
+            raise VfpLayoutRefused('unclassified vector operand', inst.code)
         return None
     if any(ref.vector in _HIGH for group in refs for ref in group):
-        raise VfpLayoutRefused('guest d16-d31', code)
+        raise VfpLayoutRefused('guest d16-d31', inst.code)
     if not any(ref.vector in _SPLIT for group in refs for ref in group):
         return None
-    op = parsed.op
-    if op in _CONTROL or op.startswith('b.'):
-        raise VfpLayoutRefused('control instruction names a guest vector', code)
-    first_vector = bool(refs) and bool(refs[0])
-    if op in _NO_DESTINATION or not first_vector:
+    op = inst.op
+    if _is_control(op):
+        raise VfpLayoutRefused('control instruction names a guest vector', inst.code)
+    if op in _NO_DESTINATION or not refs[0]:
         destinations = ()
     elif op in _PAIR_DESTINATION:
         destinations = (0, 1)
     else:
         destinations = (0,)
-    return op, parsed.operands, refs, destinations
+    return op, refs, destinations
 
 
 # ---- one-line rewrite --------------------------------------------------------
-
-_LANE_MOVE = re.compile(r'mov (?:s(\d+)|v(\d+)\.s\[([0-3])\]), v(\d+)\.s\[([0-3])\]')
-_LANE_ACCESS = re.compile(r'(ld1|st1) \{v(\d+)\.s\}\[([0-3])\], (\[x(?:\d+)\])')
-_TO_GPR = re.compile(r'(mov|umov) (w(?:\d+)), v(\d+)\.s\[([0-3])\]')
-_FROM_GPR = re.compile(r'(mov|ins) v(\d+)\.s\[([0-3])\], (w(?:\d+)|wzr)')
-_HALF_TO_SCRATCH = re.compile(r'mov d(\d+), v([23])\.d\[([01])\]')
-_SCRATCH_TO_HALF = re.compile(r'mov v([23])\.d\[([01])\], v(\d+)\.d\[0\]')
-_HALF_ACCESS = re.compile(r'(ld1|st1) \{v([23])\.d\}\[([01])\], (\[x(?:\d+)\])')
-
 
 def _half_homes(vector, half):
     """The two single-lane homes of a split D view, as (vector, lane) pairs."""
     return _position(vector, 2 * half), _position(vector, 2 * half + 1)
 
 
-def _native_half(code):
+def _lane_access(inst, kind):
+    """The lane that ``ld1|st1 {vN.kind}[i], [xM]`` moves, or None."""
+    if (inst.op in {'ld1', 'st1'} and len(inst.args) == 2 and type(inst.args[0]) is ListLane
+            and type(inst.args[1]) is Mem and inst.args[1].text == f'[{inst.args[1].base.text}]'
+            and is_wide(inst.args[1].base)):
+        lane = Lane(inst.args[0].number, inst.args[0].kind, inst.args[0].index)
+        if lane.kind == kind and lane.valid:
+            return lane
+    return None
+
+
+def _native_half(inst):
     """Lines that move a split D view between its two homes and scratch, or None.
 
     The low homes of v2 and v3 sit in lane 0 and lanes 1-3 of v2/v3 hold no
@@ -289,59 +258,65 @@ def _native_half(code):
     zip both homes into one D; each 32-bit half stays single-copy atomic in
     memory, as in the guest's VLDR/VSTR doubleword.
     """
-    if match := _HALF_TO_SCRATCH.fullmatch(code):
-        scratch = int(match[1])
-        if scratch not in _SCRATCH:
+    if (extract := lane_extract(inst)) and extract[1].kind == 'd' and extract[1].number in _SPLIT:
+        scalar, half = extract
+        if scalar.number not in _SCRATCH or not half.valid:
             return None
-        (low, _), (high, _) = _half_homes(int(match[2]), int(match[3]))
-        return (f'zip1 v{scratch}.2s, v{low}.2s, v{high}.2s',)
-    if match := _SCRATCH_TO_HALF.fullmatch(code):
-        scratch = int(match[3])
-        if scratch not in _SCRATCH:
+        (low, _), (high, _) = _half_homes(half.number, half.index)
+        return (f'zip1 v{scalar.number}.2s, v{low}.2s, v{high}.2s',)
+    if (insert := lane_insert(inst)) and insert[0].kind == 'd' and insert[0].number in _SPLIT:
+        half, scalar = insert
+        if scalar.number not in _SCRATCH or not half.valid:
             return None
-        (low, low_lane), (high, high_lane) = _half_homes(int(match[1]), int(match[2]))
-        return (f'mov v{low}.s[{low_lane}], v{scratch}.s[0]',
-                f'mov v{high}.s[{high_lane}], v{scratch}.s[1]')
-    if match := _HALF_ACCESS.fullmatch(code):
-        (low, _), (high, _) = _half_homes(int(match[2]), int(match[3]))
-        return (f"{'ldp' if match[1] == 'ld1' else 'stp'} s{low}, s{high}, {match[4]}",)
+        homes = _half_homes(half.number, half.index)
+        return tuple(f'mov v{home}.s[{lane}], v{scalar.number}.s[{word}]'
+                     for word, (home, lane) in enumerate(homes))
+    if (half := _lane_access(inst, 'd')) and half.number in _SPLIT:
+        (low, _), (high, _) = _half_homes(half.number, half.index)
+        return (f"{'ldp' if inst.op == 'ld1' else 'stp'} s{low}, s{high}, {inst.args[1].text}",)
     return None
 
 
-def _native(code):
+def _native(inst):
     """The scalar-lanes lines of a recognised lane instruction, or None."""
-    if (half := _native_half(code)) is not None:
+    if (half := _native_half(inst)) is not None:
         return half
-    single = _native_lane(code)
+    single = _native_lane(inst)
     return None if single is None else (single,)
 
 
-def _native_lane(code):
+def _is_word_lane(arg):
+    return type(arg) is Lane and arg.kind == 's' and arg.valid
+
+
+def _home(lane):
+    """The scalar-lanes home of a packed 32-bit lane."""
+    vector, at = _position(lane.number, lane.index)
+    return Lane(vector, 's', at)
+
+
+def _native_lane(inst):
     """The one-line scalar-lanes form of a recognised lane instruction, or None."""
-    if match := _LANE_MOVE.fullmatch(code):
-        scalar, vector, lane, source, source_lane = match.groups()
-        if scalar is not None and int(scalar) in _SPLIT:
-            return None
-        to, at = _position(int(source), int(source_lane))
-        if scalar is not None:
-            return f'mov s{scalar}, v{to}.s[{at}]'
-        into, into_lane = _position(int(vector), int(lane))
-        return f'mov v{into}.s[{into_lane}], v{to}.s[{at}]'
-    if match := _LANE_ACCESS.fullmatch(code):
-        vector, lane = _position(int(match[2]), int(match[3]))
-        return f'{match[1]} {{v{vector}.s}}[{lane}], {match[4]}'
-    if match := _TO_GPR.fullmatch(code):
-        vector, lane = _position(int(match[3]), int(match[4]))
-        return f'{match[1]} {match[2]}, v{vector}.s[{lane}]'
-    if match := _FROM_GPR.fullmatch(code):
-        vector, lane = _position(int(match[2]), int(match[3]))
-        return f'{match[1]} v{vector}.s[{lane}], {match[4]}'
+    if lane := _lane_access(inst, 's'):
+        home = _home(lane)
+        return make(inst.op, ListLane(home.number, 's', home.index), inst.args[1]).text
+    if inst.op not in {'mov', 'umov', 'ins'} or len(inst.args) != 2:
+        return None
+    into, source = inst.args
+    if _is_word_lane(source):
+        if inst.op == 'mov' and _is_word_lane(into):
+            return make('mov', _home(into), _home(source)).text
+        scalar = inst.op == 'mov' and type(into) is Reg and into.kind == 's' and into.number not in _SPLIT
+        if scalar or inst.op != 'ins' and is_word(into):
+            return make(inst.op, into, _home(source)).text
+    elif inst.op != 'umov' and _is_word_lane(into) and is_core(source) and source.kind == 'w':
+        return make(inst.op, _home(into), source).text
     return None
 
 
 def _unchanged(analysis):
     """Every split-vector ref is lane 0 only and no write reaches lanes 1-3."""
-    _op, _operands, refs, destinations = analysis
+    _op, refs, destinations = analysis
     for index, group in enumerate(refs):
         for ref in group:
             if ref.vector not in _SPLIT:
@@ -356,7 +331,7 @@ def _unchanged(analysis):
 
 def _wrapped(code, analysis):
     """Run ``code`` on the packed lanes: copy moved homes in, written lanes out."""
-    op, _operands, refs, destinations = analysis
+    op, refs, destinations = analysis
     reads, writes = {}, {}
     for index, group in enumerate(refs):
         for ref in group:
@@ -379,16 +354,21 @@ def _wrapped(code, analysis):
     return (*before, code, *after)
 
 
+def _changed_analysis(inst):
+    """The analysis of an instruction the layout changes, else None."""
+    if inst.kind in {'empty', 'label'}:
+        return None
+    analysis = _analysis(inst)
+    return None if analysis is None or _unchanged(analysis) else analysis
+
+
 def classify(line):
     """'unchanged', 'native' (one line), 'expanded' (several native lines)
     or 'wrapped'; raises VfpLayoutRefused."""
-    code = line.partition('//')[0].strip()
-    if not code or code.endswith(':'):
+    inst = parse(line)
+    if _changed_analysis(inst) is None:
         return 'unchanged'
-    analysis = _analysis(code)
-    if analysis is None or _unchanged(analysis):
-        return 'unchanged'
-    native = _native(code)
+    native = _native(inst)
     if native is None:
         return 'wrapped'
     return 'native' if len(native) == 1 else 'expanded'
@@ -396,16 +376,12 @@ def classify(line):
 
 def map_line(line):
     """The scalar-lanes lines of one packed line."""
-    code = line.partition('//')[0].strip()
-    if not code or code.endswith(':'):
+    inst = parse(line)
+    analysis = _changed_analysis(inst)
+    if analysis is None:
         return (line,)
-    analysis = _analysis(code)
-    if analysis is None or _unchanged(analysis):
-        return (line,)
-    native = _native(code)
-    if native is not None:
-        return native
-    return _wrapped(code, analysis)
+    native = _native(inst)
+    return native if native is not None else _wrapped(inst.code, analysis)
 
 
 def map_lines(lines):
@@ -420,79 +396,49 @@ def map_lines(lines):
 
 # ---- folds on the standalone homes -----------------------------------------
 
-_EXTRACT = re.compile(r'mov s(\d+), v(\d+)\.s\[0\]')
-_INSERT = re.compile(r'mov v(\d+)\.s\[0\], v(\d+)\.s\[0\]')
-
-
-def _code(line):
-    return line.partition('//')[0].strip()
-
-
-def _source_substitution(code, scratch, home):
-    """``code`` reading home lane 0 instead of scratch lane 0, or None.
+def _source_substitution(inst, scratch, home):
+    """The instruction reading home lane 0 instead of scratch lane 0, or None.
 
     Only exact 32-bit lane-0 reads in source operands are replaced.
     """
-    try:
-        parsed = parse_line(code)
-    except ValueError:
+    if inst.kind != 'instruction' or _is_control(inst.op):
         return None
-    if parsed.kind != 'instruction' or parsed.op in _CONTROL or parsed.op.startswith('b.'):
+    homes = {Reg('s', scratch): Reg('s', home), Lane(scratch, 's', 0): Lane(home, 's', 0)}
+    args = [arg if index == 0 and inst.op not in _NO_DESTINATION else homes.get(arg, arg)
+            for index, arg in enumerate(inst.args)]
+    if tuple(args) == inst.args or any(32 + scratch in host_registers(arg.text) for arg in args):
         return None
-    operands = list(parsed.operands)
-    destination = 0 if parsed.op not in _NO_DESTINATION and operands else None
-    replaced = False
-    for index, operand in enumerate(operands):
-        text = operand.strip()
-        names = [number for kind, number in numbered_registers(text) if kind in _VECTOR_TOKEN]
-        if scratch not in names:
-            continue
-        if index == destination:
-            return None
-        if text == f's{scratch}':
-            operands[index] = operand.replace(text, f's{home}')
-        elif text == f'v{scratch}.s[0]':
-            operands[index] = operand.replace(text, f'v{home}.s[0]')
-        else:
-            return None
-        replaced = True
-    if not replaced:
-        return None
-    return parsed.op + parsed.separator + ','.join(operands)
+    return make(inst.op, *args)
 
 
 def _forward_extract(lines, live, facts):
     """Drop one ``mov sT, vH.s[0]`` whose uses can read the home itself."""
     for at, line in enumerate(lines):
-        match = _EXTRACT.fullmatch(_code(line))
-        if match is None:
+        extract = lane_extract(parse(line))
+        if extract is None or extract[1].kind != 's' or extract[1].index:
             continue
-        scratch, home = int(match[1]), int(match[2])
+        scratch, home = extract[0].number, extract[1].number
         if scratch not in _SCRATCH or home >= 16:
             continue
         uses, rewritten, redefined = [], {}, False
         for index in range(at + 1, len(lines)):
-            code = _code(lines[index])
-            if not code or code.endswith(':') or code.startswith('.'):
-                break
-            op = code.partition(' ')[0]
-            if op in _CONTROL or op.startswith('b.'):
+            inst = parse(lines[index])
+            if inst.kind != 'instruction' or _is_control(inst.op):
                 break
             reads, definitions, _ = facts[index]
             if reads == set(ALL_HOST_REGISTERS) and not definitions:
                 break
             if 32 + scratch in reads:
-                substituted = _source_substitution(code, scratch, home)
+                substituted = _source_substitution(inst, scratch, home)
                 if substituted is None:
                     # Liveness below keeps the extract.
                     uses.append(index)
                     break
                 uses.append(index)
-                rewritten[index] = substituted
+                rewritten[index] = substituted.text
             if 32 + scratch in definitions:
                 # Only a scalar write replaces all of the old value.
-                parsed = parse_line(code)
-                redefined = bool(parsed.operands) and parsed.operands[0].strip() == f's{scratch}'
+                redefined = inst.args[0] == Reg('s', scratch)
                 break
             if 32 + home in definitions:
                 break
@@ -512,48 +458,45 @@ def _forward_extract(lines, live, facts):
 def _direct_write(lines, live):
     """Write a scalar result straight into a whole-vector home."""
     for at in range(1, len(lines)):
-        match = _INSERT.fullmatch(_code(lines[at]))
-        if match is None:
+        insert = lane_insert(parse(lines[at]))
+        if insert is None or insert[0].kind != 's' or insert[0].index:
             continue
-        home, scratch = int(match[1]), int(match[2])
+        home, scratch = insert[0].number, insert[1].number
         if home not in WHOLE or scratch not in _SCRATCH or 32 + scratch in live[at]:
             continue
-        code = _code(lines[at - 1])
-        if code == f'movi d{scratch}, #0':
-            # Lanes 1-3 of a whole home hold no guest value.
-            output = list(lines)
-            output[at - 1] = f'movi d{home}, #0'
-            del output[at]
-            return tuple(output)
-        try:
-            parsed = parse_line(code)
-        except ValueError:
+        inst = parse(lines[at - 1])
+        # Lanes 1-3 of a whole home hold no guest value.
+        if inst.op == 'movi' and has_immediate(inst, 1, 0) and inst.args[0] == Reg('d', scratch):
+            target = Reg('d', home)
+        elif (inst.kind == 'instruction' and inst.args and inst.args[0] == Reg('s', scratch)
+              and inst.op not in _NO_DESTINATION | _PAIR_DESTINATION | _CONTROL
+              and not inst.op.startswith(('b.', 'ld1', 'ld2', 'ld3', 'ld4', 'st'))):
+            target = Reg('s', home)
+        else:
             continue
-        if (parsed.kind != 'instruction' or not parsed.operands
-                or parsed.op in _NO_DESTINATION | _PAIR_DESTINATION | _CONTROL
-                or parsed.op.startswith(('b.', 'ld1', 'ld2', 'ld3', 'ld4', 'st'))
-                or parsed.operands[0].strip() != f's{scratch}'):
-            continue
-        rest = ','.join(parsed.operands[1:])
         output = list(lines)
-        output[at - 1] = f'{parsed.op}{parsed.separator}s{home},{rest}'
+        output[at - 1] = with_destination(lines[at - 1], target)
         del output[at]
         return tuple(output)
     return None
 
 
-_SCRATCH_COPY = re.compile(r'mov s(\d+), v\d+\.s\[[0-3]\]|fmov s(\d+), s\d+'
-                           r'|mov v(\d+)\.s\[[0-3]\], v\d+\.s\[[0-3]\]')
+def _word_copy(inst):
+    """(destination, source) of a 32-bit copy between scalars and lanes, or None."""
+    if inst.op == 'fmov' and len(inst.args) == 2 and all(
+            type(arg) is Reg and arg.kind == 's' for arg in inst.args):
+        return inst.args
+    copy = lane_extract(inst) or inst.op == 'mov' and lane_copy(inst)
+    if copy and copy[1].kind == 's' and all(type(arg) is Reg or arg.valid for arg in copy):
+        return copy
+    return None
 
 
 def _dead_copy(lines, live):
     """Drop one lane copy into a scratch register nothing reads afterwards."""
     for at, line in enumerate(lines):
-        match = _SCRATCH_COPY.fullmatch(_code(line))
-        if match is None:
-            continue
-        target = int(match[1] or match[2] or match[3])
-        if target in _SCRATCH and 32 + target not in live[at]:
+        copy = _word_copy(parse(line))
+        if copy is not None and copy[0].number in _SCRATCH and 32 + copy[0].number not in live[at]:
             return (*lines[:at], *lines[at + 1:])
     return None
 
@@ -591,7 +534,6 @@ def scalar_lanes(lines, *, optimize=True, independent=True):
 
 # ---- copies between scratch and whole homes across a function's hot text ---
 
-_LOCAL_LABEL = re.compile(r'(?<![\w.$])(\.L\w+)')
 _DIRECT_BRANCH = frozenset({'b', 'cbz', 'cbnz', 'tbz', 'tbnz'})
 FATAL_ALIGNMENT_TRAPS = frozenset({'brk #32800', 'brk #32802'})
 SCRATCH_VECTOR_REGISTERS = frozenset(32 + register for register in _SCRATCH)
@@ -609,19 +551,17 @@ def vector_precise_facts(line, facts):
     uses, definitions, removable = facts
     if uses != set(ALL_HOST_REGISTERS) or definitions:
         return facts
-    code = _code(line)
-    op = code.partition(' ')[0]
-    if code == PRIVATE_TRAP or op == 'ret':
+    inst = parse(line)
+    if inst.code == PRIVATE_TRAP or inst.op == 'ret':
         return set(ALL_HOST_REGISTERS - SCRATCH_VECTOR_REGISTERS), set(), False
-    if not code or code.endswith(':') or code.startswith('.') or op in _VECTOR_OPAQUE or '{' in code:
+    if (inst.kind not in {'instruction', 'opaque'} or inst.op in _VECTOR_OPAQUE
+            or '{' in inst.code):
         return facts
-    named = {32 + number for kind, number in numbered_registers(code) if kind in _VECTOR_TOKEN}
-    return set(ALL_HOST_REGISTERS - _VECTOR_REGISTERS) | named, set(), False
+    return ALL_HOST_REGISTERS - _VECTOR_REGISTERS | inst.registers, set(), False
+
+
 _NO_FALLTHROUGH = frozenset({'b', 'br', 'ret', 'brk', 'udf', 'hlt', 'eret'})
 _OPAQUE = frozenset({'bl', 'blr', 'svc', 'hvc', 'smc'})
-_LANE_TO_SCALAR = re.compile(r'mov s(\d+), v(\d+)\.s\[0\]')
-_LANE_TO_LANE = re.compile(r'mov v(\d+)\.s\[0\], v(\d+)\.s\[0\]')
-_SCALAR_COPY = re.compile(r'fmov s(\d+), s(\d+)')
 
 
 def _is_branch(op):
@@ -635,28 +575,30 @@ def closed_labels(text, outside, entries):
     branch, listed in ``entries``, or not file-local, may be entered with
     unknown register contents.
     """
-    defined = {_code(line)[:-1] for line in text if _code(line).endswith(':')}
+    insts = list(map(parse, text))
+    defined = {inst.label for inst in insts if inst.kind == 'label'}
     closed = {name for name in defined if name.startswith('.L') and name not in entries}
     for line in outside:
-        closed.difference_update(_LOCAL_LABEL.findall(_code(line)))
-    for line in text:
-        code = _code(line)
-        if code.endswith(':'):
+        closed.difference_update(local_labels(line))
+    for line, inst in zip(text, insts):
+        if inst.kind == 'label':
             continue
-        names = _LOCAL_LABEL.findall(code)
-        if names and not (_is_branch(code.partition(' ')[0])
-                          and names == [code.rsplit(' ', 1)[-1]]):
+        names = local_labels(line)
+        if names and not (_is_branch(inst.op) and names == (_branch_target(inst),)):
             closed.difference_update(names)
     return frozenset(closed)
 
 
-def _home_copy(code):
-    """(scratch, home, into_home) when ``code`` makes their lane-0 values equal."""
-    match = (_LANE_TO_SCALAR.fullmatch(code) or _LANE_TO_LANE.fullmatch(code)
-             or _SCALAR_COPY.fullmatch(code))
-    if match is None:
+def _branch_target(inst):
+    return inst.args[-1].text if inst.args else ''
+
+
+def _home_copy(inst):
+    """(scratch, home, into_home) when ``inst`` makes their lane-0 values equal."""
+    copy = _word_copy(inst)
+    if copy is None or any(type(arg) is Lane and arg.index for arg in copy):
         return None
-    destination, source = int(match[1]), int(match[2])
+    destination, source = copy[0].number, copy[1].number
     if destination in _SCRATCH and source in WHOLE:
         return (destination, source, False)
     if destination in WHOLE and source in _SCRATCH:
@@ -664,15 +606,15 @@ def _home_copy(code):
     return None
 
 
-def _copy_transfer(code, state):
-    if not code or code.endswith(':'):
+def _copy_transfer(inst, state):
+    if inst.kind in {'empty', 'label'}:
         return state
-    uses, definitions, _ = instruction_facts(code, ordered=True)
-    if code.partition(' ')[0] in _OPAQUE or (uses == set(ALL_HOST_REGISTERS) and not definitions):
+    uses, definitions, _ = instruction_facts(inst.code, ordered=True)
+    if inst.op in _OPAQUE or (uses == set(ALL_HOST_REGISTERS) and not definitions):
         return frozenset()
     killed = {register - 32 for register in definitions if register >= 32}
     output = {pair for pair in state if pair[0] not in killed and pair[1] not in killed}
-    copy = _home_copy(code)
+    copy = _home_copy(inst)
     if copy is not None:
         output.add(copy[:2])
     return frozenset(output)
@@ -683,39 +625,38 @@ def available_home_copies(text, closed):
 
     None marks an unreachable line. Unclosed labels start empty.
     """
-    codes = [_code(line) for line in text]
-    defined = {code[:-1]: at for at, code in enumerate(codes) if code.endswith(':')}
+    insts = list(map(parse, text))
+    defined = {inst.label: at for at, inst in enumerate(insts) if inst.kind == 'label'}
     successors = []
-    for at, code in enumerate(codes):
-        following = [at + 1] if at + 1 < len(codes) else []
-        op = code.partition(' ')[0]
-        if not code or code.endswith(':'):
+    for at, inst in enumerate(insts):
+        following = [at + 1] if at + 1 < len(insts) else []
+        if inst.kind in {'empty', 'label'}:
             successors.append(following)
-        elif code.startswith('.'):
+        elif inst.kind == 'directive':
             successors.append([])
-        elif _is_branch(op):
-            target = defined.get(code.rsplit(' ', 1)[-1])
-            edges = [] if op == 'b' else following
+        elif _is_branch(inst.op):
+            target = defined.get(_branch_target(inst))
+            edges = [] if inst.op == 'b' else following
             successors.append([*edges, *([target] if target is not None else [])])
         else:
-            successors.append([] if op in _NO_FALLTHROUGH else following)
-    predecessors = [[] for _ in codes]
+            successors.append([] if inst.op in _NO_FALLTHROUGH else following)
+    predecessors = [[] for _ in insts]
     for at, edges in enumerate(successors):
         for edge in edges:
             predecessors[edge].append(at)
-    entry, output = [None] * len(codes), [None] * len(codes)
-    work, queued = deque(range(len(codes))), set(range(len(codes)))
+    entry, output = [None] * len(insts), [None] * len(insts)
+    work, queued = deque(range(len(insts))), set(range(len(insts)))
     while work:
         at = work.popleft()
         queued.discard(at)
-        code = codes[at]
-        if at == 0 or (code.endswith(':') and code[:-1] not in closed):
+        inst = insts[at]
+        if at == 0 or (inst.kind == 'label' and inst.label not in closed):
             state = frozenset()
         else:
             known = [output[p] for p in predecessors[at] if output[p] is not None]
             state = frozenset.intersection(*known) if known else None
         entry[at] = state
-        result = None if state is None else _copy_transfer(code, state)
+        result = None if state is None else _copy_transfer(inst, state)
         if result != output[at]:
             output[at] = result
             for edge in successors[at]:
@@ -737,16 +678,16 @@ def propagate_home_copies(text, editable, closed):
         pairs = state[at]
         if not pairs:
             continue
-        code = _code(text[at])
-        copy = _home_copy(code)
+        inst = parse(text[at])
+        copy = _home_copy(inst)
         if copy is not None and copy[2] and copy[:2] in pairs:
             output[at] = None
             continue
         for scratch, home in sorted(pairs):
-            if 32 + scratch in instruction_facts(code, ordered=True)[0]:
-                code = _source_substitution(code, scratch, home) or code
-        if code != _code(text[at]):
-            output[at] = code
+            if 32 + scratch in instruction_facts(inst.code, ordered=True)[0]:
+                inst = _source_substitution(inst, scratch, home) or inst
+        if inst.code != parse(text[at]).code:
+            output[at] = inst.code
     return output
 
 
@@ -755,7 +696,18 @@ def propagate_home_copies(text, editable, closed):
 # those reads, so their members keep the mapped form.
 _DESCRIPTOR_RULES = frozenset({'atomic-simd-dag', 'native-simd-expression',
                                'reentrant-low-lanes'})
-_DESCRIPTOR_WRITE = re.compile(r'(?:movz|movn|movk) x1[47], |ldr x1[47], \[x16, :lo12:')
+_DESCRIPTORS = frozenset({Reg('x', 14), Reg('x', 17)})
+
+
+def _writes_descriptor(inst):
+    """A constant or image literal put in x14/x17, where lane descriptors live."""
+    if not inst.args or inst.args[0] not in _DESCRIPTORS:
+        return False
+    if inst.op in {'movz', 'movn', 'movk'}:
+        return True
+    memory = inst.args[1] if inst.op == 'ldr' and len(inst.args) == 2 else None
+    return (type(memory) is Mem and memory.base == Reg('x', 16) and memory.offset is not None
+            and memory.offset.text.startswith(':lo12:'))
 
 
 def descriptor_free(record, lines):
@@ -769,7 +721,7 @@ def descriptor_free(record, lines):
         return False
     if region and 'source-ordered-low-lanes' in rules and 'write-through-fp-registers' not in rules:
         return False
-    return not any(_DESCRIPTOR_WRITE.match(_code(line)) for line in lines)
+    return not any(_writes_descriptor(parse(line)) for line in lines)
 
 
 def region_member_foldable(record, lines):
@@ -830,26 +782,26 @@ def fold_region_members(bodies, records, pcs, *, entries, outside):
     # guest homes and the fault address (instruction_facts).
     traps = frozenset([*(at for index in range(len(final)) if free[index]
                          for at in range(*spans[index])
-                         if _code(text[at]) in FATAL_ALIGNMENT_TRAPS),
+                         if parse(text[at]).code in FATAL_ALIGNMENT_TRAPS),
                        *(at for at, line in enumerate(text) if line == PRIVATE_TRAP)])
     # Scratch values are private to this hot text: cold copies, trap stubs,
     # callers and callees never read them. Lane descriptors are the
     # exception, so only branches from descriptor-free bodies count.
     private = ALL_HOST_REGISTERS - SCRATCH_VECTOR_REGISTERS
-    defined = {_code(line)[:-1] for line in text if _code(line).endswith(':')}
+    defined = {inst.label for inst in map(parse, text) if inst.kind == 'label'}
     targets = {}
     for index, body in enumerate(final):
         for line in body:
-            code = _code(line)
-            target = code.rsplit(' ', 1)[-1]
-            if _is_branch(code.partition(' ')[0]) and target not in defined:
+            inst = parse(line)
+            target = _branch_target(inst)
+            if _is_branch(inst.op) and target not in defined:
                 targets[target] = targets.get(target, True) and free[index]
     exits = {target: private for target, only_free in targets.items() if only_free}
     live, _ = instruction_liveness(text, live_out=ALL_HOST_REGISTERS, ordered=True,
                                    terminal=traps, label_live=exits, return_live=private,
                                    refine=vector_precise_facts)
-    labels = {code[:-1]: live[at] for at, line in enumerate(text)
-              if (code := _code(line)).endswith(':')}
+    labels = {inst.label: live[at] for at, inst in enumerate(map(parse, text))
+              if inst.kind == 'label'}
     for index in members:
         final[index] = list(fold_homes(final[index], live_out=live[spans[index][1]],
                                        label_live=labels)[0])

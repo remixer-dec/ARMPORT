@@ -17,7 +17,7 @@ from elftools.elf.elffile import ELFFile
 
 from armport.errors import InputError
 from armport.io import read_json, write_gzip_jsonl, write_json
-from armport.sr_function import EmitLibrary, load_library_functions
+from armport.sr_program import EmitLibrary, load_library_functions
 
 
 def _library(value: str) -> EmitLibrary:

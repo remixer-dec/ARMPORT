@@ -2,123 +2,51 @@
 
 from __future__ import annotations
 
-import copy
-import hashlib
 import heapq
-from collections import Counter, defaultdict
-from contextlib import ExitStack
 import time
-from dataclasses import replace
+from collections import Counter, defaultdict
+from contextlib import closing
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
-from .errors import DependencyError, InputError
-from . import extract_decode as _extract_decode
-from .extract_decode import (
-    _ARM_V8_ARCH_VALUES,
-    _GOT_ADDRESS_RELOCATIONS,
-    _KNOWN_NORETURN_CALLS,
-    _a32_mov_lr_pc_call_predecessor,
-    _arm_condition_name,
-    _base_symbol_name,
-    _balanced_tail_epilogue_proof,
-    _bounded_a32_add_jump_table,
-    _bounded_thumb_jump_table,
-    _candidate_entry_evidence,
-    _candidate_ownership_contract,
-    _capstone_arm_mode,
-    _control_target_mode,
-    _data_entries_from_roles,
-    _decode_preflight_error,
-    _decode_reachable,
-    _decode_reachable_known_mode,
-    _direct_control_target,
-    _evidence_regions,
-    _hidden_name,
-    _instruction_is_conditional,
-    _instruction_register_access,
-    _is_conditional_branch,
-    _is_it_instruction,
-    _is_return_instruction,
-    _is_unconditional_branch,
-    _mapping_spans,
-    _memory_width,
-    _multi_stack_registers,
-    _padding_evidence,
-    _pc_literal_address,
-    _prove_direct_tail_entries,
-    _prove_indexed_pc_got_references,
-    _relocation_for_instruction,
-    _seed_confidence,
-    _single_architecture_attribute,
-    _stack_adjustment,
-    _stack_return_details,
-    _unowned_ranges,
-    _writes_pc_indirectly,
-)
-from .extract_isa import (
-    _decoder_contract,
-    _entry_mode_proof,
-    _mode_evidence_sources,
-    _validate_external_isa_state_evidence,
-)
-from .extract_render import (
-    _data_label,
-    _deduplicate_rejections,
-    _instruction_details,
-    _local_label,
-    _rejection,
-    _render_canonical,
-    _replace_structured_target,
-    _stable_arm_operand,
-)
+from .errors import InputError
+from .extract_control_facts import a32_control_facts
+from .extract_decode import _decode_reachable
 from .extract_elf import (
-    collect_plt_symbols,
-    _collect_exidx_seeds,
-    _collect_relocations,
-    _collect_symbols,
-    _mapping_kind_at,
-    _section_containing,
-    _signed_prel31,
-    _unwind_evidence,
+    _allocated_nonexecutable_ranges, _arm_architecture_contract, _collect_address_relocations,
+    _collect_exidx_seeds, _collect_relocated_code_pointer_seeds, _collect_relocations,
+    _collect_symbols, _executable_sections, _hidden_name, _load_dependencies, _mapping_kind_at,
+    _section_containing, _signed_prel31, collect_plt_symbols, sized_interior_entry_index,
 )
+from .extract_execution import DecodeExecutor, compact_decode
+from .extract_frames import a32_stack_frame_matches, compact_core_frame
+from .extract_function import (
+    _admit_aligned_a32_residual_lookup, _admit_reachable_with_deferred_unreachable,
+    _attach_landing_pads, _extract_function,
+)
+from .extract_instructions import (
+    _a32_immediate_control_target, _instruction_is_conditional, _is_return_instruction,
+    _thumb_immediate_control_target,
+)
+from .extract_isa import _candidate_entry_evidence, _validate_external_isa_state_evidence
 from .extract_models import (
-    _DecodeRejected,
-    _DecodedFunction,
-    _DiscoveredTarget,
-    _Entry,
-    _EntryPoint,
-    _IsaStateProof,
-    _Mapping,
-    _RelocationEvidence,
-    _Seed,
-    _Symbol,
+    _DecodeRejected, _DecodedFunction, _DiscoveredTarget, _EntryPoint, _IsaStateProof, _Mapping,
+    _RelocationEvidence, _Seed, _Symbol,
+)
+from .extract_recovery import DirectCallRecoveryIndex
+from .extract_render import _deduplicate_rejections, _rejection
+from .extract_runtime import validate_runtime_matches
+from .extract_unwind_frames import (
+    a32_unwind_layout_matches, compact_unwind_layout, linked_compact_unwind_programs,
 )
 from .io import sha256_file
-from .models import FunctionPacket
 
 
-_ARM_RELOCATION_NAMES = {
-    2: "R_ARM_ABS32",
-    21: "R_ARM_GLOB_DAT",
-    22: "R_ARM_JUMP_SLOT",
-    23: "R_ARM_RELATIVE",
-    38: "R_ARM_TARGET1",
-}
-
-_ARM_ATTRIBUTE_TAGS = {
-    "TAG_CPU_NAME",
-    "TAG_CPU_ARCH",
-    "TAG_CPU_ARCH_PROFILE",
-    "TAG_ARM_ISA_USE",
-    "TAG_THUMB_ISA_USE",
-    "TAG_FP_ARCH",
-    "TAG_ADVANCED_SIMD_ARCH",
-    "TAG_DIV_USE",
-    "TAG_MP_EXTENSION_USE",
-    "TAG_VIRTUALIZATION_USE",
-}
-_ARM_PROFILE_NAMES = {65: "application", 77: "microcontroller", 82: "realtime"}
+_DISCOVERY_ROUNDS = 32
+# Below this many decodes a round costs less in-process than in the worker pool.
+_PARALLEL_WORKLIST = 128
+_BOUNDARY_FALLTHROUGH = "reachable control flow falls through the function boundary"
 
 
 def scan_elf(
@@ -132,334 +60,410 @@ def scan_elf(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Extract every strictly bounded function from an ELF32 ARM file."""
 
-    def report_scan(detail: dict[str, Any]) -> None:
-        if progress is None:
-            return
-        try:
-            progress("scan", detail)
-        except Exception:
-            # Progress transport is explicitly best-effort and must not alter
-            # extraction results or turn a healthy local scan into a failure.
-            pass
-
     if workers < 1:
         raise ValueError("decode workers must be positive")
     capstone, arm_const, elf_types = _load_dependencies()
-    ELFFile, SymbolTableSection, RelocationSection = elf_types
 
     if not path.is_file():
         raise InputError(f"input ELF does not exist: {path}")
 
     module_hash = sha256_file(path)
-    module_id = f"{path.name}:{module_hash[:12]}"
-    functions: list[dict[str, Any]] = []
-    rejected: list[dict[str, Any]] = []
-
-    with path.open("rb") as handle, ExitStack() as resources:
-        elf = ELFFile(handle)
+    with path.open("rb") as handle:
+        elf = elf_types[0](handle)
         if elf.elfclass != 32 or elf.header["e_machine"] != "EM_ARM":
             raise InputError(f"{path} is not a 32-bit ARM ELF")
         if not elf.little_endian:
             raise InputError("big-endian ARM ELF files are not supported in the MVP")
+        scan = _ModuleScan(
+            path=path,
+            elf=elf,
+            elf_types=elf_types,
+            capstone=capstone,
+            arm_const=arm_const,
+            module_hash=module_hash,
+            isa_state_evidence=isa_state_evidence,
+            packet_sink=packet_sink,
+            progress=progress,
+            workers=workers,
+        )
+        scan.collect_candidates(runtime_reference)
+        scan.discover()
+        scan.render()
+    return scan.functions, _deduplicate_rejections(scan.rejected)
 
-        architecture = _arm_architecture_contract(elf)
-        external_isa_states = _validate_external_isa_state_evidence(
+
+@dataclass
+class _RoundWork:
+    """What one discovery round has to decode, and how far it has got."""
+
+    number: int
+    ranged: list[_Symbol]
+    worklist: list[_Symbol]
+    parallel: bool
+    started: float
+    total_bytes: int
+    decoded_bytes: int = 0
+
+    def progress_at(self, fraction: float) -> float:
+        """Each round is expected to cover a tenth of what the last one left."""
+
+        return 50.0 * (1.0 - 0.1 ** (self.number - 1 + fraction))
+
+    def eta(self) -> float | None:
+        if not self.decoded_bytes:
+            return None
+        return ((time.monotonic() - self.started) *
+                (self.total_bytes - self.decoded_bytes) / self.decoded_bytes)
+
+
+class _ModuleScan:
+    """The evidence and running results of one module's extraction.
+
+    The three steps run in order: ``collect_candidates`` names the entries the
+    file itself proves, ``discover`` decodes to a fixed point of entries, states
+    and no-return facts, and ``render`` turns the settled ranges into packets.
+    """
+
+    def __init__(
+        self,
+        *,
+        path: Path,
+        elf: Any,
+        elf_types: tuple[Any, Any, Any],
+        capstone: Any,
+        arm_const: Any,
+        module_hash: str,
+        isa_state_evidence: dict[str, Any] | None,
+        packet_sink: Callable[[dict[str, Any]], None] | None,
+        progress: Callable[[str, dict[str, Any]], None] | None,
+        workers: int,
+    ) -> None:
+        _, SymbolTableSection, RelocationSection = elf_types
+        self.path = path
+        self.elf = elf
+        self.capstone = capstone
+        self.arm_const = arm_const
+        self.packet_sink = packet_sink
+        self.progress = progress
+        self.workers = workers
+        self.module_id = f"{path.name}:{module_hash[:12]}"
+        self.functions: list[dict[str, Any]] = []
+        self.rejected: list[dict[str, Any]] = []
+
+        self.architecture = _arm_architecture_contract(elf)
+        self.external_isa_states = _validate_external_isa_state_evidence(
             elf=elf,
             module_hash=module_hash,
             evidence=isa_state_evidence,
         )
-
-        symbols, zero_sized, mappings, address_names = _collect_symbols(
+        self.runtime_states: dict[tuple[int, int], Any] = {}
+        self.symbols, self.zero_sized, self.mappings, self.address_names = _collect_symbols(
             elf, SymbolTableSection
         )
-        relocations = _collect_relocations(
+        self.relocations = _collect_relocations(
             elf, RelocationSection, SymbolTableSection
         )
-        address_relocations = _collect_address_relocations(
+        self.address_relocations = _collect_address_relocations(
             elf, RelocationSection, SymbolTableSection
         )
-        known_control_names = dict(address_names)
-        known_control_names.update(
+        self.known_control_names = dict(self.address_names)
+        self.known_control_names.update(
             collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
         )
-        exidx_seeds, exidx_issues = _collect_exidx_seeds(
-            elf, RelocationSection, SymbolTableSection, mappings
+        self.exidx_seeds, exidx_issues = _collect_exidx_seeds(
+            elf, RelocationSection, SymbolTableSection, self.mappings
         )
-        pointer_seeds = _collect_relocated_code_pointer_seeds(
-            elf, address_relocations
+        self.pointer_seeds = _collect_relocated_code_pointer_seeds(
+            elf, self.address_relocations
         )
         for issue in exidx_issues:
-            rejected.append(
-                _rejection(module_id, None, "unsupported_decode", issue)
-            )
+            self._reject(None, issue)
 
-        candidates, candidate_issues = _initial_candidates(
-            elf=elf,
-            symbols=symbols,
-            zero_sized=zero_sized,
-            entry_seeds=[*exidx_seeds, *pointer_seeds],
-            mappings=mappings,
+        self.candidates: dict[tuple[int, int], _Symbol] = {}
+        self.known_noreturn_addresses: set[int] = set()
+        self.cache = _DecodeDependencyCache()
+
+    def _report(self, detail: dict[str, Any]) -> None:
+        if self.progress is None:
+            return
+        try:
+            self.progress("scan", detail)
+        except Exception:
+            # Progress transport is explicitly best-effort and must not alter
+            # extraction results or turn a healthy local scan into a failure.
+            pass
+
+    def _reject(
+        self, symbol: str | None, reason: str, entry_evidence: dict[str, Any] | None = None
+    ) -> None:
+        self.rejected.append(
+            _rejection(
+                self.module_id,
+                symbol,
+                "unsupported_decode",
+                reason,
+                entry_evidence=entry_evidence,
+            )
         )
-        _apply_external_isa_state_evidence(candidates, external_isa_states)
-        _attach_landing_pads(path, candidates, exidx_seeds, rejected, module_id)
-        runtime_states = {}
-        if runtime_reference is not None:
-            from .extract_runtime import validate_runtime_matches
-            runtime_states, _runtime_rejections = validate_runtime_matches(elf, *runtime_reference)
-            _apply_runtime_layout_evidence(candidates, runtime_states)
-            # Preserve established packet identities; transfer only missing
-            # entry state, after complete relocation replay at this boundary.
-            runtime_states = {
-                key: proof for key, proof in runtime_states.items()
-                if (candidate := candidates.get((key[0], int(elf.get_section(key[0])["sh_addr"])+key[1]))) is not None
-                and candidate.thumb is None
-            }
-            _apply_external_isa_state_evidence(candidates, runtime_states)
-        for symbol, reason, entry_evidence in candidate_issues:
-            rejected.append(
-                _rejection(
-                    module_id,
-                    symbol,
-                    "unsupported_decode",
-                    reason,
-                    entry_evidence=entry_evidence,
-                )
-            )
 
-        report_scan(
+    def _emit(self, packet_document: dict[str, Any]) -> None:
+        if self.packet_sink is None:
+            self.functions.append(packet_document)
+        else:
+            self.packet_sink(packet_document)
+
+    def _decode(self, symbol: _Symbol, symbol_by_address: dict[int, str]) -> _DecodedFunction:
+        return _decode_reachable(
+            elf=self.elf,
+            symbol=symbol,
+            mappings=self.mappings.get(symbol.section_index, []),
+            relocations=self.relocations.get(symbol.section_index, {}),
+            address_relocations=self.address_relocations,
+            address_names=self.address_names,
+            capstone=self.capstone,
+            arm_const=self.arm_const,
+            executable_sections=self.executable_sections,
+            symbol_by_address=symbol_by_address,
+            architecture=self.architecture,
+            known_noreturn_addresses=self.known_noreturn_addresses,
+        )
+
+    # Step 1: entries the file proves without decoding.
+
+    def collect_candidates(self, runtime_reference: tuple[Path, Path] | None) -> None:
+        self.candidates, candidate_issues = _initial_candidates(
+            elf=self.elf,
+            symbols=self.symbols,
+            zero_sized=self.zero_sized,
+            entry_seeds=[*self.exidx_seeds, *self.pointer_seeds],
+            mappings=self.mappings,
+        )
+        _apply_external_isa_state_evidence(self.candidates, self.external_isa_states)
+        _attach_landing_pads(
+            self.path, self.candidates, self.exidx_seeds, self.rejected, self.module_id
+        )
+        if runtime_reference is not None:
+            self._apply_runtime_reference(runtime_reference)
+        for symbol, reason, entry_evidence in candidate_issues:
+            self._reject(symbol, reason, entry_evidence)
+
+        self._report(
             {
                 "phase": "candidate_discovery",
                 "items_completed": 0,
-                "items_total": 32,
+                "items_total": _DISCOVERY_ROUNDS,
                 "progress": 0.0,
             }
         )
 
-        capstone_sections = _executable_sections(elf)
-        compact_unwind_words = _linked_compact_unwind_words(
-            elf, capstone_sections
+        self.executable_sections = _executable_sections(self.elf)
+        self.compact_unwind_words = _linked_compact_unwind_words(
+            self.elf, self.executable_sections
         )
-        from .extract_unwind_frames import linked_compact_unwind_programs
-        compact_unwind_programs = linked_compact_unwind_programs(elf, capstone_sections)
-        allocated_data_ranges = _allocated_nonexecutable_ranges(elf)
-        known_noreturn_addresses: set[int] = set()
-        from .extract_execution import DecodeExecutor, compact_decode
-        discovery_cache = _DecodeDependencyCache()
-        executor = DecodeExecutor(path, dict(
-            mappings=mappings, relocations=relocations,
-            address_relocations=address_relocations, address_names=address_names,
-            executable_sections=capstone_sections, symbol_by_address=known_control_names,
-            architecture=architecture), workers)
-        resources.callback(executor.close)
-        for _round in range(32):
-            ranged = _assign_candidate_ranges(elf, candidates)
-            discovery_cache.prune(
-                {_decode_cache_key(symbol) for symbol in ranged}
-            )
-            _recover_a32_branch_stub_states(
-                elf=elf,
-                candidates=candidates,
-                ranged=ranged,
-            )
-            _recover_pc_relative_control_consensus_states(
-                elf=elf,
-                candidates=candidates,
-                ranged=ranged,
-                mappings=mappings,
-                executable_sections=capstone_sections,
-                known_control_names=known_control_names,
-            )
-            _recover_ehabi_thumb_frame_states(
-                elf=elf,
-                candidates=candidates,
-                ranged=ranged,
-                compact_unwind_words=compact_unwind_words,
-            )
-            _recover_ehabi_a32_frame_states(
-                elf=elf,
-                candidates=candidates,
-                ranged=ranged,
-                compact_unwind_words=compact_unwind_words,
-            )
-            _recover_ehabi_a32_stack_frame_states(
-                elf=elf,
-                candidates=candidates,
-                ranged=ranged,
-                compact_unwind_words=compact_unwind_words,
-                compact_unwind_programs=compact_unwind_programs,
-                address_relocations=address_relocations,
-                known_control_names=known_control_names,
-            )
-            _recover_a32_pc_relative_literal_tail_states(
-                elf=elf,
-                candidates=candidates,
-                ranged=ranged,
-                mappings=mappings,
-                executable_sections=capstone_sections,
-                known_control_names=known_control_names,
-                allocated_data_ranges=allocated_data_ranges,
-            )
-            discovered: set[_DiscoveredTarget] = set()
-            structurally_noreturn: set[int] = set()
-            known_control_states = _known_control_states(
-                candidates=candidates,
-                mappings=mappings,
-                executable_sections=capstone_sections,
-                known_control_names=known_control_names,
-            )
-            # Only changed exact ranges and dependency-invalidated callers decode.
-            # Cached compact facts survive round barriers and final rendering.
-            worklist = [symbol for symbol in ranged
-                        if discovery_cache.peek(_decode_cache_key(symbol)) is None]
-            parallel = workers > 1 and len(worklist) >= 128
-            prepared = iter(executor.decode(worklist, known_noreturn_addresses)) if parallel else None
-            work_bytes = sum(max(1, symbol.size) for symbol in worklist)
-            decoded_bytes = 0
-            round_started = time.monotonic()
-            discovery_step = max(1, len(ranged) // 100)
-            for discovery_index, symbol in enumerate(ranged, 1):
-                cache_key = _decode_cache_key(symbol)
-                decoded = discovery_cache.get(cache_key)
-                if decoded is None:
-                    if prepared is not None:
-                        decoded_symbol, decoded = next(prepared)
-                        if _decode_cache_key(decoded_symbol) != cache_key:
-                            raise RuntimeError("source decode worker order differs")
-                    else:
-                        decoded = _extract_decode._decode_reachable(
-                            elf=elf,
-                            symbol=symbol,
-                            mappings=mappings.get(symbol.section_index, []),
-                            relocations=relocations.get(symbol.section_index, {}),
-                            address_relocations=address_relocations,
-                            address_names=address_names,
-                            capstone=capstone,
-                            arm_const=arm_const,
-                            executable_sections=capstone_sections,
-                            symbol_by_address=known_control_names,
-                            architecture=architecture,
-                            known_noreturn_addresses=known_noreturn_addresses,
-                        )
-                    decoded = compact_decode(decoded)
-                    decoded_bytes += max(1, symbol.size)
-                    discovery_cache.put(cache_key, decoded)
-                discovered.update(decoded.targets)
-                tail_target = _recover_unexplained_tail_entry(
-                    elf=elf,
-                    symbol=symbol,
-                    decoded=decoded,
-                    known_states=known_control_states,
-                    capstone=capstone,
-                    arm_const=arm_const,
-                    compact_unwind_words=compact_unwind_words,
-                )
-                if tail_target is not None:
-                    discovered.add(tail_target)
-                if decoded.evidence.get("control_exit_summary", {}).get(
-                    "proved_noreturn", False
-                ):
-                    structurally_noreturn.add(symbol.address)
-                structurally_noreturn.update(
-                    symbol.address + int(offset)
-                    for offset in decoded.evidence.get(
-                        "control_exit_summary", {}
-                    ).get("local_noreturn_entry_offsets", [])
-                )
-                if (
-                    discovery_index % discovery_step == 0
-                    or discovery_index == len(ranged)
-                ):
-                    round_fraction = discovery_index / len(ranged)
-                    report_scan(
-                        {
-                            "phase": "candidate_discovery_decode",
-                            "round": _round + 1,
-                            "items_completed": discovery_index,
-                            "items_total": len(ranged),
-                            "progress": 50.0 * (
-                                1.0
-                                - 0.1 ** (_round + round_fraction)
-                            ),
-                            "candidates": len(ranged),
-                            "decode_worklist": len(worklist),
-                            "cpus_active": min(workers, len(worklist)) if parallel else 1,
-                            "cpus_total": workers,
-                            "eta_scope": "phase",
-                            "eta": ((time.monotonic() - round_started) *
-                                    (work_bytes - decoded_bytes) / decoded_bytes) if decoded_bytes else None,
-                            "cache_hits": discovery_cache.round_hits,
-                            "cache_misses": discovery_cache.round_misses,
-                        }
-                    )
-            report_scan(
-                {
-                    "phase": "candidate_discovery",
-                    "eta_scope": "phase",
-                    "eta": None,
-                    "round": _round + 1,
-                    "items_completed": _round + 1,
-                    "items_total": 32,
-                    "progress": 50.0 * (1.0 - 0.1 ** (_round + 1)),
-                    "candidates": len(ranged),
-                    "cache_hits": discovery_cache.round_hits,
-                    "cache_misses": discovery_cache.round_misses,
-                    "seconds": round(time.monotonic() - round_started, 3),
-                    "decode_worklist": len(worklist),
-                    "workers": workers if parallel else 1,
-                }
-            )
-            added, issues = _merge_discovered_targets(
-                elf=elf,
-                candidates=candidates,
-                targets=discovered,
-            )
-            _apply_external_isa_state_evidence(candidates, external_isa_states)
-            _apply_external_isa_state_evidence(candidates, runtime_states)
-            new_noreturn = structurally_noreturn - known_noreturn_addresses
-            if new_noreturn:
-                known_noreturn_addresses.update(new_noreturn)
-                discovery_cache.invalidate_targets(new_noreturn)
-            if added:
-                # Acquiring an exact name can only change this one otherwise
-                # complete boundary proof; all other call labels are rebound
-                # while the final packet is rendered.
-                discovery_cache.invalidate_errors(
-                    {"reachable control flow falls through the function boundary"}
-                )
-            for symbol, reason in issues:
-                rejected.append(
-                    _rejection(
-                        module_id,
-                        symbol,
-                        "unsupported_decode",
-                        reason,
-                    )
-                )
-            if not added and not new_noreturn:
-                break
-        else:
-            rejected.append(
-                _rejection(
-                    module_id,
-                    None,
-                    "unsupported_decode",
-                    "direct-call discovery did not converge",
-                )
-            )
+        self.compact_unwind_programs = linked_compact_unwind_programs(
+            self.elf, self.executable_sections
+        )
+        self.allocated_data_ranges = _allocated_nonexecutable_ranges(self.elf)
 
-        ranged = _assign_candidate_ranges(elf, candidates)
+    def _apply_runtime_reference(self, runtime_reference: tuple[Path, Path]) -> None:
+        proofs, _runtime_rejections = validate_runtime_matches(self.elf, *runtime_reference)
+        _apply_runtime_layout_evidence(self.candidates, proofs)
+        # Preserve established packet identities; transfer only missing
+        # entry state, after complete relocation replay at this boundary.
+        for (section_index, offset), proof in proofs.items():
+            address = int(self.elf.get_section(section_index)["sh_addr"]) + offset
+            candidate = self.candidates.get((section_index, address))
+            if candidate is not None and candidate.thumb is None:
+                self.runtime_states[section_index, offset] = proof
+        _apply_external_isa_state_evidence(self.candidates, self.runtime_states)
+
+    # Step 2: decode until no round finds an entry or a no-return fact.
+
+    def discover(self) -> None:
+        executor = DecodeExecutor(self.path, dict(
+            mappings=self.mappings, relocations=self.relocations,
+            address_relocations=self.address_relocations, address_names=self.address_names,
+            executable_sections=self.executable_sections, symbol_by_address=self.known_control_names,
+            architecture=self.architecture), self.workers)
+        with closing(executor):
+            for number in range(1, _DISCOVERY_ROUNDS + 1):
+                if not self._discovery_round(number, executor):
+                    return
+        self._reject(None, "direct-call discovery did not converge")
+
+    def _discovery_round(self, number: int, executor: DecodeExecutor) -> bool:
+        """Decode what changed since the last round; say whether anything new was learned."""
+
+        ranged = _assign_candidate_ranges(self.elf, self.candidates)
+        self.cache.prune({_decode_cache_key(symbol) for symbol in ranged})
+        self._recover_entry_states(ranged)
+        known_states = _known_control_states(
+            candidates=self.candidates,
+            mappings=self.mappings,
+            executable_sections=self.executable_sections,
+            known_control_names=self.known_control_names,
+        )
+        # Only changed exact ranges and dependency-invalidated callers decode.
+        # Cached compact facts survive round barriers and final rendering.
+        worklist = [symbol for symbol in ranged
+                    if self.cache.peek(_decode_cache_key(symbol)) is None]
+        work = _RoundWork(
+            number=number,
+            ranged=ranged,
+            worklist=worklist,
+            parallel=self.workers > 1 and len(worklist) >= _PARALLEL_WORKLIST,
+            started=time.monotonic(),
+            total_bytes=sum(max(1, symbol.size) for symbol in worklist),
+        )
+        discovered: set[_DiscoveredTarget] = set()
+        noreturn: set[int] = set()
+        step = max(1, len(ranged) // 100)
+        for index, (symbol, decoded) in enumerate(self._round_decodes(work, executor), 1):
+            discovered.update(decoded.targets)
+            tail_target = _recover_unexplained_tail_entry(
+                elf=self.elf,
+                symbol=symbol,
+                decoded=decoded,
+                known_states=known_states,
+                capstone=self.capstone,
+                arm_const=self.arm_const,
+                compact_unwind_words=self.compact_unwind_words,
+            )
+            if tail_target is not None:
+                discovered.add(tail_target)
+            exits = decoded.evidence.get("control_exit_summary", {})
+            if exits.get("proved_noreturn", False):
+                noreturn.add(symbol.address)
+            noreturn.update(
+                symbol.address + int(offset)
+                for offset in exits.get("local_noreturn_entry_offsets", [])
+            )
+            if index % step == 0 or index == len(ranged):
+                self._report_round_decode(work, index)
+        self._report_round_done(work)
+        return self._merge_round(discovered, noreturn)
+
+    def _recover_entry_states(self, ranged: list[_Symbol]) -> None:
+        """Establish missing ISA states from evidence other than decode success.
+
+        The order matters: a state one pass proves is input to the next.
+        """
+
+        module = dict(elf=self.elf, candidates=self.candidates, ranged=ranged)
+        code = dict(
+            mappings=self.mappings,
+            executable_sections=self.executable_sections,
+            known_control_names=self.known_control_names,
+        )
+        _recover_a32_branch_stub_states(**module)
+        _recover_pc_relative_control_consensus_states(**module, **code)
+        _recover_ehabi_thumb_frame_states(
+            **module, compact_unwind_words=self.compact_unwind_words
+        )
+        _recover_ehabi_a32_frame_states(
+            **module, compact_unwind_words=self.compact_unwind_words
+        )
+        _recover_ehabi_a32_stack_frame_states(
+            **module,
+            compact_unwind_words=self.compact_unwind_words,
+            compact_unwind_programs=self.compact_unwind_programs,
+            address_relocations=self.address_relocations,
+            known_control_names=self.known_control_names,
+        )
+        _recover_a32_pc_relative_literal_tail_states(
+            **module, **code, allocated_data_ranges=self.allocated_data_ranges
+        )
+
+    def _round_decodes(
+        self, work: _RoundWork, executor: DecodeExecutor
+    ) -> Iterator[tuple[_Symbol, _DecodedFunction]]:
+        """Yield every range with its decode, in address order."""
+
+        prepared = (iter(executor.decode(work.worklist, self.known_noreturn_addresses))
+                    if work.parallel else None)
+        for symbol in work.ranged:
+            cache_key = _decode_cache_key(symbol)
+            decoded = self.cache.get(cache_key)
+            if decoded is None:
+                if prepared is not None:
+                    decoded_symbol, decoded = next(prepared)
+                    if _decode_cache_key(decoded_symbol) != cache_key:
+                        raise RuntimeError("source decode worker order differs")
+                else:
+                    decoded = self._decode(symbol, self.known_control_names)
+                decoded = compact_decode(decoded)
+                work.decoded_bytes += max(1, symbol.size)
+                self.cache.put(cache_key, decoded)
+            yield symbol, decoded
+
+    def _report_round_decode(self, work: _RoundWork, index: int) -> None:
+        self._report(
+            {
+                "phase": "candidate_discovery_decode",
+                "round": work.number,
+                "items_completed": index,
+                "items_total": len(work.ranged),
+                "progress": work.progress_at(index / len(work.ranged)),
+                "candidates": len(work.ranged),
+                "decode_worklist": len(work.worklist),
+                "cpus_active": min(self.workers, len(work.worklist)) if work.parallel else 1,
+                "cpus_total": self.workers,
+                "eta_scope": "phase",
+                "eta": work.eta(),
+                "cache_hits": self.cache.round_hits,
+                "cache_misses": self.cache.round_misses,
+            }
+        )
+
+    def _report_round_done(self, work: _RoundWork) -> None:
+        self._report(
+            {
+                "phase": "candidate_discovery",
+                "eta_scope": "phase",
+                "eta": None,
+                "round": work.number,
+                "items_completed": work.number,
+                "items_total": _DISCOVERY_ROUNDS,
+                "progress": work.progress_at(1),
+                "candidates": len(work.ranged),
+                "cache_hits": self.cache.round_hits,
+                "cache_misses": self.cache.round_misses,
+                "seconds": round(time.monotonic() - work.started, 3),
+                "decode_worklist": len(work.worklist),
+                "workers": self.workers if work.parallel else 1,
+            }
+        )
+
+    def _merge_round(self, discovered: set[_DiscoveredTarget], noreturn: set[int]) -> bool:
+        added, issues = _merge_discovered_targets(
+            elf=self.elf,
+            candidates=self.candidates,
+            targets=discovered,
+        )
+        _apply_external_isa_state_evidence(self.candidates, self.external_isa_states)
+        _apply_external_isa_state_evidence(self.candidates, self.runtime_states)
+        new_noreturn = noreturn - self.known_noreturn_addresses
+        if new_noreturn:
+            self.known_noreturn_addresses.update(new_noreturn)
+            self.cache.invalidate_targets(new_noreturn)
+        if added:
+            # Acquiring an exact name can only change this one otherwise
+            # complete boundary proof; all other call labels are rebound
+            # while the final packet is rendered.
+            self.cache.invalidate_errors({_BOUNDARY_FALLTHROUGH})
+        for symbol, reason in issues:
+            self._reject(symbol, reason)
+        return bool(added or new_noreturn)
+
+    # Step 3: packets, then the recoveries that need every packet.
+
+    def render(self) -> None:
+        ranged = _assign_candidate_ranges(self.elf, self.candidates)
         if not ranged:
-            rejected.append(
-                _rejection(
-                    module_id,
-                    None,
-                    "unsupported_decode",
-                    "no exact function entry points were found",
-                )
-            )
-            return functions, _deduplicate_rejections(rejected)
+            self._reject(None, "no exact function entry points were found")
+            return
 
-        report_scan(
+        self._report(
             {
                 "phase": "function_decode",
                 "items_completed": 0,
@@ -467,11 +471,48 @@ def scan_elf(
                 "progress": 50.0,
             }
         )
+        # Imported here because both need capstone at import, and a missing
+        # capstone must reach the user as the error _load_dependencies raises.
+        from .sr_callback_recovery import CallbackRecoveryIndex
+        from .sr_dispatch_recovery import DispatchRecoveryIndex
+        callbacks = CallbackRecoveryIndex(self.elf, self.module_id)
+        dispatches = DispatchRecoveryIndex(self.elf, self.module_id)
+        direct_calls = DirectCallRecoveryIndex(self.elf, self.module_id)
 
-        symbol_by_address = dict(known_control_names)
-        symbol_by_address.update(
-            {item.address: item.name for item in ranged}
+        redecodes = self._render_functions(ranged, (callbacks, dispatches, direct_calls))
+
+        self._report({'phase': 'callback_branch_recovery', 'progress': 99.0})
+        for packet_document in callbacks.recover():
+            dispatches.add_packet(packet_document)
+            direct_calls.add_packet(packet_document)
+            self._emit(packet_document)
+
+        self._report({'phase': 'direct_dispatch_recovery', 'progress': 99.5})
+        for packet_document in dispatches.recover(self.rejected):
+            direct_calls.add_packet(packet_document)
+            self._emit(packet_document)
+
+        self._report({'phase': 'private_direct_call_recovery', 'progress': 99.8})
+        for packet_document in direct_calls.recover(self.rejected):
+            self._emit(packet_document)
+
+        self._report(
+            {
+                "phase": "complete",
+                "final_redecodes": redecodes,
+                "items_completed": len(ranged),
+                "items_total": len(ranged),
+                "progress": 100.0,
+                "functions": len(self.functions),
+                "rejected_decode": len(self.rejected),
+            }
         )
+
+    def _render_functions(self, ranged: list[_Symbol], indexes: tuple[Any, ...]) -> int:
+        """Emit a packet or a rejection per range; return how many had to be decoded again."""
+
+        symbol_by_address = dict(self.known_control_names)
+        symbol_by_address.update({item.address: item.name for item in ranged})
         symbol_by_address.update(
             {
                 entry.address: entry.name
@@ -484,154 +525,81 @@ def scan_elf(
             for name, count in Counter(item.name for item in ranged).items()
             if count > 1
         }
-
-        final_redecodes = 0
-        decode_started = time.monotonic()
-        decode_step = max(1, len(ranged) // 100)
-        from .sr_callback_recovery import CallbackRecoveryIndex
-        from .sr_dispatch_recovery import DispatchRecoveryIndex
-        from .extract_recovery import DirectCallRecoveryIndex
-        callback_index = CallbackRecoveryIndex(elf, module_id)
-        dispatch_index = DispatchRecoveryIndex(elf, module_id)
-        direct_call_index = DirectCallRecoveryIndex(elf, module_id)
-        for decode_index, symbol in enumerate(ranged, 1):
-            # Discovery decodes intentionally use only names known at that
-            # round. Re-decode once against the complete fixed-point symbol
-            # and no-return indexes so packet evidence cannot inherit stale
-            # entry proofs or an earlier caller-reachability model.
-            final_decode = discovery_cache.peek(_decode_cache_key(symbol))
-            # Candidate names are rebound while rendering the packet.  The
-            # only decode decision that can change merely because a newly
-            # discovered entry acquired a name is the exact shared-tail
-            # fallthrough proof, so keep that narrow retry and reuse every
-            # other fixed-point decode.
-            if (
-                final_decode is not None
-                and final_decode.error
-                == "reachable control flow falls through the function boundary"
-            ):
-                final_decode = None
-            if final_decode is None:
-                final_redecodes += 1
-                final_decode = _extract_decode._decode_reachable(
-                    elf=elf,
-                    symbol=symbol,
-                    mappings=mappings.get(symbol.section_index, []),
-                    relocations=relocations.get(symbol.section_index, {}),
-                    address_relocations=address_relocations,
-                    address_names=address_names,
-                    capstone=capstone,
-                    arm_const=arm_const,
-                    executable_sections=capstone_sections,
-                    symbol_by_address=symbol_by_address,
-                    architecture=architecture,
-                    known_noreturn_addresses=known_noreturn_addresses,
-                )
-            final_decode = _admit_reachable_with_deferred_unreachable(
+        redecodes = 0
+        started = time.monotonic()
+        step = max(1, len(ranged) // 100)
+        for index, symbol in enumerate(ranged, 1):
+            mappings = self.mappings.get(symbol.section_index, [])
+            decoded = self._settled_decode(symbol)
+            if decoded is None:
+                redecodes += 1
+                decoded = self._decode(symbol, symbol_by_address)
+            decoded = _admit_reachable_with_deferred_unreachable(
                 symbol=symbol,
-                decoded=final_decode,
-                mappings=mappings.get(symbol.section_index, []),
+                decoded=decoded,
+                mappings=mappings,
             )
-            final_decode = _admit_aligned_a32_residual_lookup(
-                elf=elf,
+            decoded = _admit_aligned_a32_residual_lookup(
+                elf=self.elf,
                 symbol=symbol,
-                decoded=final_decode,
-                mappings=mappings.get(symbol.section_index, []),
-                capstone=capstone,
-                architecture=architecture,
+                decoded=decoded,
+                mappings=mappings,
+                capstone=self.capstone,
+                architecture=self.architecture,
             )
             try:
                 packet = _extract_function(
-                    elf=elf,
-                    module_id=module_id,
+                    elf=self.elf,
+                    module_id=self.module_id,
                     symbol=symbol,
-                    mappings=mappings.get(symbol.section_index, []),
-                    relocations=relocations.get(symbol.section_index, {}),
-                    address_relocations=address_relocations,
-                    address_names=address_names,
+                    mappings=mappings,
+                    relocations=self.relocations.get(symbol.section_index, {}),
+                    address_relocations=self.address_relocations,
+                    address_names=self.address_names,
                     symbol_by_address=symbol_by_address,
-                    capstone=capstone,
-                    arm_const=arm_const,
+                    capstone=self.capstone,
+                    arm_const=self.arm_const,
                     duplicate_symbol_names=duplicate_symbol_names,
-                    decoded=final_decode,
-                    architecture=architecture,
-                    known_noreturn_addresses=known_noreturn_addresses,
+                    decoded=decoded,
+                    architecture=self.architecture,
+                    known_noreturn_addresses=self.known_noreturn_addresses,
                 )
             except _DecodeRejected as error:
-                rejected.append(
-                    _rejection(
-                        module_id,
-                        symbol.name,
-                        "unsupported_decode",
-                        str(error),
-                        entry_evidence=final_decode.evidence,
-                    )
-                )
+                self._reject(symbol.name, str(error), decoded.evidence)
                 continue
             packet_document = packet.to_dict()
-            callback_index.add_packet(packet_document)
-            dispatch_index.add_packet(packet_document)
-            direct_call_index.add_packet(packet_document)
-            if packet_sink is None:
-                functions.append(packet_document)
-            else:
-                packet_sink(packet_document)
-            if decode_index % decode_step == 0 or decode_index == len(ranged):
-                report_scan(
+            for recovery in indexes:
+                recovery.add_packet(packet_document)
+            self._emit(packet_document)
+            if index % step == 0 or index == len(ranged):
+                self._report(
                     {
                         "phase": "function_decode",
-                        "items_completed": decode_index,
+                        "items_completed": index,
                         "items_total": len(ranged),
-                        "progress": 50.0 + (
-                            decode_index * 49.0 / len(ranged)
-                        ),
+                        "progress": 50.0 + (index * 49.0 / len(ranged)),
                         "eta_scope": "phase",
-                        "eta": ((time.monotonic() - decode_started) *
-                                (len(ranged) - decode_index) / decode_index),
+                        "eta": (time.monotonic() - started) * (len(ranged) - index) / index,
                         "cpus_active": 1,
-                        "cpus_total": workers,
-                        "functions": len(functions),
-                        "rejected_decode": len(rejected),
+                        "cpus_total": self.workers,
+                        "functions": len(self.functions),
+                        "rejected_decode": len(self.rejected),
                     }
                 )
+        return redecodes
 
-        report_scan({'phase': 'callback_branch_recovery', 'progress': 99.0})
-        for packet_document in callback_index.recover():
-            dispatch_index.add_packet(packet_document)
-            direct_call_index.add_packet(packet_document)
-            if packet_sink is None:
-                functions.append(packet_document)
-            else:
-                packet_sink(packet_document)
+    def _settled_decode(self, symbol: _Symbol) -> _DecodedFunction | None:
+        """The discovery decode, unless the complete symbol index could change it.
 
-        report_scan({'phase': 'direct_dispatch_recovery', 'progress': 99.5})
-        for packet_document in dispatch_index.recover(rejected):
-            direct_call_index.add_packet(packet_document)
-            if packet_sink is None:
-                functions.append(packet_document)
-            else:
-                packet_sink(packet_document)
+        Candidate names are rebound while rendering the packet. The only decode
+        decision that can change merely because a newly discovered entry acquired
+        a name is the exact shared-tail fallthrough proof, so only that is retried.
+        """
 
-        report_scan({'phase': 'private_direct_call_recovery', 'progress': 99.8})
-        for packet_document in direct_call_index.recover(rejected):
-            if packet_sink is None:
-                functions.append(packet_document)
-            else:
-                packet_sink(packet_document)
-
-        report_scan(
-            {
-                "phase": "complete",
-                "final_redecodes": final_redecodes,
-                "items_completed": len(ranged),
-                "items_total": len(ranged),
-                "progress": 100.0,
-                "functions": len(functions),
-                "rejected_decode": len(rejected),
-            }
-        )
-
-    return functions, _deduplicate_rejections(rejected)
+        decoded = self.cache.peek(_decode_cache_key(symbol))
+        if decoded is not None and decoded.error == _BOUNDARY_FALLTHROUGH:
+            return None
+        return decoded
 
 
 def _decode_cache_key(
@@ -765,82 +733,6 @@ class _DecodeDependencyCache:
             dependents.discard(key)
             if not dependents:
                 self._dependents.pop(address, None)
-
-
-def _load_dependencies() -> tuple[Any, Any, tuple[Any, Any, Any]]:
-    try:
-        import capstone
-        from capstone import arm_const
-        from .elf_index import IndexedELFFile as ELFFile
-        from elftools.elf.relocation import RelocationSection
-        from elftools.elf.sections import SymbolTableSection
-    except ImportError as error:
-        raise DependencyError(
-            "scan requires capstone and pyelftools; install the armport package"
-        ) from error
-    return capstone, arm_const, (ELFFile, SymbolTableSection, RelocationSection)
-
-
-def _arm_architecture_contract(elf: Any) -> dict[str, Any]:
-    """Capture the ELF assumptions that constrain ARM instruction decoding."""
-
-    collected: dict[str, set[int | str]] = {}
-    attribute_sections = 0
-    parse_errors: list[str] = []
-    for section in elf.iter_sections():
-        if section.name != ".ARM.attributes" or not hasattr(
-            section, "iter_subsections"
-        ):
-            continue
-        attribute_sections += 1
-        try:
-            for subsection in section.iter_subsections():
-                header = getattr(subsection, "header", {})
-                vendor = (
-                    header.get("vendor_name") if hasattr(header, "get") else None
-                )
-                if vendor not in {"aeabi", None}:
-                    continue
-                for scope in subsection.iter_subsubsections():
-                    for attribute in scope.iter_attributes():
-                        tag = str(attribute.tag)
-                        if tag in _ARM_ATTRIBUTE_TAGS:
-                            collected.setdefault(tag, set()).add(attribute.value)
-        except Exception as error:  # pyelftools exposes several parser errors
-            parse_errors.append(type(error).__name__)
-
-    attributes: dict[str, int | str | list[int | str]] = {}
-    conflicts: list[str] = []
-    for tag, raw_values in sorted(collected.items()):
-        values = sorted(raw_values, key=lambda item: (str(type(item)), str(item)))
-        attributes[tag] = values[0] if len(values) == 1 else values
-        if len(values) > 1:
-            conflicts.append(tag)
-    profile = attributes.get("TAG_CPU_ARCH_PROFILE")
-    profile_name = (
-        _ARM_PROFILE_NAMES.get(profile, f"unknown:{profile}")
-        if isinstance(profile, int) and profile
-        else "unspecified"
-    )
-    return {
-        "schema_version": 1,
-        "machine": "EM_ARM",
-        "elf_class": 32,
-        "endianness": "little",
-        "e_flags": int(elf.header["e_flags"]),
-        "attribute_source": (
-            "aeabi_file_attributes" if attributes else "elf_header_only"
-        ),
-        "attribute_section_count": attribute_sections,
-        "attributes": attributes,
-        "attribute_conflicts": conflicts,
-        "attribute_parse_errors": sorted(set(parse_errors)),
-        "profile": profile_name,
-    }
-
-
-
-
 
 
 def _apply_external_isa_state_evidence(
@@ -1093,7 +985,6 @@ def _initial_candidates(
             else:
                 mapped_entries.append(replace(entry, thumb=entry_thumb))
         candidate.alternate_entries = tuple(mapped_entries)
-    from .extract_elf import sized_interior_entry_index
     interior_index = sized_interior_entry_index(symbols, candidates.values())
     for key, points in interior_index.items():
         candidates[key].interior_entries = points
@@ -1369,57 +1260,6 @@ def _recover_a32_branch_stub_states(
     return recovered
 
 
-def _sign_extend(value: int, bits: int) -> int:
-    sign = 1 << (bits-1)
-    return value-(1 << bits) if value & sign else value
-
-
-def _a32_immediate_control_target(
-    raw: bytes, address: int
-) -> tuple[int, bool] | None:
-    if len(raw) != 4:
-        return None
-    word = int.from_bytes(raw, "little")
-    condition = word >> 28
-    if condition != 0xF and (word >> 25) & 7 == 5:
-        displacement = _sign_extend((word & 0xFFFFFF) << 2, 26)
-        return address+8+displacement, False
-    if word & 0xFE000000 == 0xFA000000:
-        displacement = _sign_extend(
-            ((word & 0xFFFFFF) << 2) | ((word >> 23) & 2),
-            26,
-        )
-        return address+8+displacement, True
-    return None
-
-
-def _thumb_immediate_control_target(
-    raw: bytes, address: int
-) -> tuple[int, bool] | None:
-    if len(raw) != 4:
-        return None
-    first = int.from_bytes(raw[:2], "little")
-    second = int.from_bytes(raw[2:], "little")
-    if first & 0xF800 != 0xF000:
-        return None
-    sign = (first >> 10) & 1
-    j1, j2 = (second >> 13) & 1, (second >> 11) & 1
-    i1, i2 = 1 ^ (j1 ^ sign), 1 ^ (j2 ^ sign)
-    high = (
-        (sign << 24)
-        | (i1 << 23)
-        | (i2 << 22)
-        | ((first & 0x3FF) << 12)
-    )
-    if second & 0xD000 == 0xD000:
-        displacement = _sign_extend(high | ((second & 0x7FF) << 1), 25)
-        return address+4+displacement, True
-    if second & 0xD001 == 0xC000:
-        displacement = _sign_extend(high | ((second & 0x7FE) << 1), 25)
-        return (address+4 & ~3)+displacement, False
-    return None
-
-
 def _known_control_states(
     *,
     candidates: dict[tuple[int, int], _Symbol],
@@ -1637,11 +1477,11 @@ def _recover_unexplained_tail_entry(
         for item in exit_summary.get("noreturn_instruction_offsets", [])
     }
     terminal = bool(
-        _extract_decode._is_return_instruction(instruction, arm_const)
+        _is_return_instruction(instruction, arm_const)
         or (
             instruction.group(capstone.CS_GRP_JUMP)
             and not instruction.group(capstone.CS_GRP_CALL)
-            and not _extract_decode._instruction_is_conditional(
+            and not _instruction_is_conditional(
                 instruction, arm_const
             )
         )
@@ -1993,8 +1833,6 @@ def _recover_ehabi_a32_stack_frame_states(
     known_control_names: dict[int, str] | None = None,
 ) -> int:
     """Recover exact EHABI entries with allocated or masked core frames."""
-    from .extract_frames import compact_core_frame, a32_stack_frame_matches
-    from .extract_unwind_frames import compact_unwind_layout, a32_unwind_layout_matches
 
     known_states = {
         candidate.address: candidate.thumb
@@ -2021,7 +1859,6 @@ def _recover_ehabi_a32_stack_frame_states(
         body = section.data()[offset:offset + item.size]
         matcher, description = (a32_stack_frame_matches, frame) if frame is not None else (a32_unwind_layout_matches, layout)
         if not matcher(body, item.address, description, known_states):
-            from .extract_control_facts import a32_control_facts
             facts = a32_control_facts(body, item.address, address_relocations or {},
                 names=known_control_names, roots=[*(e.address for e in item.alternate_entries),
                     *(item.unwind or {}).get('landing_pads', ())])
@@ -2148,19 +1985,6 @@ def _a32_empty_frame_matches_ehabi(
         if not _a32_linear_frame_prefix(word):
             return False
     return False
-
-
-def _allocated_nonexecutable_ranges(elf: Any) -> list[tuple[int, int]]:
-    return sorted(
-        (
-            int(section["sh_addr"]),
-            int(section["sh_addr"])+int(section["sh_size"]),
-        )
-        for section in elf.iter_sections()
-        if int(section["sh_flags"]) & 0x2
-        and not int(section["sh_flags"]) & 0x4
-        and int(section["sh_size"])
-    )
 
 
 def _a32_literal_load(
@@ -2300,17 +2124,6 @@ def _recover_a32_pc_relative_literal_tail_states(
     return recovered
 
 
-def _executable_sections(elf: Any) -> list[tuple[int, int, int, str]]:
-    result: list[tuple[int, int, int, str]] = []
-    for index, section in enumerate(elf.iter_sections()):
-        flags = int(section["sh_flags"])
-        if not flags & 0x4 or not int(section["sh_size"]):
-            continue
-        start = int(section["sh_addr"])
-        result.append((index, start, start + int(section["sh_size"]), section.name))
-    return result
-
-
 def _merge_discovered_targets(
     *,
     elf: Any,
@@ -2442,913 +2255,3 @@ def _merge_discovered_targets(
         )
         added = True
     return added, issues
-
-
-
-
-def _function_identity(
-    symbol: str,
-    section_index: int,
-    section_offset: int,
-    duplicate_symbol_names: set[str],
-) -> str:
-    if symbol not in duplicate_symbol_names:
-        return symbol
-    return f"{symbol}#section_{section_index}_{section_offset:x}"
-
-
-
-
-def _collect_address_relocations(
-    elf: Any, relocation_type: Any, symbol_table_type: Any
-) -> dict[int, _RelocationEvidence]:
-    """Collect address-space relocations without discarding symbol-less RELATIVE.
-
-    The older instruction map intentionally contains only named relocations in
-    one target section.  PIC/GOT proof also needs dynamic relocations whose
-    ``sh_info`` is zero and R_ARM_RELATIVE entries whose target is carried by
-    the in-place addend, so retain those facts in a separate exact catalog.
-    """
-
-    sections = list(elf.iter_sections())
-    allocated = [
-        (
-            index,
-            int(section["sh_addr"]),
-            int(section["sh_addr"]) + int(section["sh_size"]),
-            section,
-        )
-        for index, section in enumerate(sections)
-        if int(section["sh_flags"]) & 0x2 and int(section["sh_size"])
-    ]
-    result: dict[int, _RelocationEvidence] = {}
-    for relocation_section in sections:
-        if not isinstance(relocation_section, relocation_type):
-            continue
-        linked_symbols = elf.get_section(int(relocation_section["sh_link"]))
-        target_index = int(relocation_section["sh_info"])
-        fixed_target = (
-            elf.get_section(target_index)
-            if 0 < target_index < len(sections)
-            else None
-        )
-        for relocation in relocation_section.iter_relocations():
-            raw_offset = int(relocation["r_offset"])
-            if elf.header["e_type"] == "ET_REL":
-                if fixed_target is None:
-                    continue
-                address = int(fixed_target["sh_addr"]) + raw_offset
-                target = (
-                    target_index,
-                    int(fixed_target["sh_addr"]),
-                    fixed_target,
-                )
-            else:
-                address = raw_offset
-                containing = next(
-                    (item for item in allocated if item[1] <= address < item[2]),
-                    None,
-                )
-                if containing is None:
-                    continue
-                target = (containing[0], containing[1], containing[3])
-
-            symbol: str | None = None
-            symbol_value: int | None = None
-            symbol_type: str | None = None
-            symbol_index = int(relocation["r_info_sym"])
-            if symbol_index and isinstance(linked_symbols, symbol_table_type):
-                linked_symbol = linked_symbols.get_symbol(symbol_index)
-                candidate = linked_symbol.name
-                symbol = candidate or None
-                raw_value = int(linked_symbol["st_value"])
-                symbol_section = linked_symbol["st_shndx"]
-                symbol_value = raw_value
-                if elf.header["e_type"] == "ET_REL" and isinstance(
-                    symbol_section, int
-                ):
-                    symbol_value += int(
-                        elf.get_section(symbol_section)["sh_addr"]
-                    )
-                symbol_type = str(linked_symbol["st_info"]["type"])
-
-            addend: int | None
-            if relocation.is_RELA():
-                addend = int(relocation["r_addend"])
-            else:
-                section_offset = address - target[1]
-                target_data = target[2].data()
-                addend = (
-                    int.from_bytes(
-                        target_data[section_offset : section_offset + 4],
-                        "little",
-                        signed=False,
-                    )
-                    if 0 <= section_offset <= len(target_data) - 4
-                    else None
-                )
-
-            type_number = int(relocation["r_info_type"])
-            result[address] = _RelocationEvidence(
-                address=address,
-                type_number=type_number,
-                type_name=_ARM_RELOCATION_NAMES.get(
-                    type_number, f"R_ARM_{type_number}"
-                ),
-                symbol=symbol,
-                symbol_value=symbol_value,
-                symbol_type=symbol_type,
-                addend=addend,
-                target_section_index=target[0],
-                target_section=target[2].name,
-                target_section_offset=address - target[1],
-            )
-    return result
-
-
-def _collect_relocated_code_pointer_seeds(
-    elf: Any,
-    relocations: dict[int, _RelocationEvidence],
-) -> list[_Seed]:
-    """Recover exact internal code entries named by relocated pointer slots."""
-
-    executable = _executable_sections(elf)
-    seeds: set[tuple[int, int, bool, str]] = set()
-    for relocation in relocations.values():
-        if relocation.target_section.startswith(".rel"):
-            continue
-        raw_target: int | None = None
-        if relocation.type_name == "R_ARM_RELATIVE":
-            raw_target = relocation.addend
-        elif relocation.type_name in {"R_ARM_ABS32", "R_ARM_TARGET1"}:
-            if relocation.symbol_value is not None and relocation.symbol_type in {
-                "STT_FUNC",
-                "STT_NOTYPE",
-            }:
-                raw_target = relocation.symbol_value + (relocation.addend or 0)
-        elif relocation.type_name in {"R_ARM_GLOB_DAT", "R_ARM_JUMP_SLOT"}:
-            if relocation.symbol_value and relocation.symbol_type == "STT_FUNC":
-                raw_target = relocation.symbol_value
-        if raw_target is None or raw_target == 0:
-            continue
-        address = raw_target & ~1
-        containing = _section_containing(executable, address)
-        if containing is None or "plt" in containing[3].lower():
-            continue
-        if relocation.target_section in {
-            ".preinit_array",
-            ".init_array",
-            ".fini_array",
-        }:
-            source = f"initializer_relocation:{relocation.target_section}"
-        else:
-            source = f"relocated_code_pointer:{relocation.target_section}"
-        seeds.add((containing[0], address, bool(raw_target & 1), source))
-    return [
-        _Seed(
-            section_index=section_index,
-            address=address,
-            thumb=thumb,
-            source=source,
-        )
-        for section_index, address, thumb, source in sorted(seeds)
-    ]
-
-
-
-
-def _inferred_zero_sized_symbol_extent(symbol: _Symbol) -> bool:
-    return (
-        symbol.identity_source == "symbol"
-        and symbol.boundary_source == "next_entry_point"
-        and "zero_sized_symbol" in symbol.seed_sources
-    )
-
-
-def _admit_reachable_with_deferred_unreachable(
-    *,
-    symbol: _Symbol,
-    decoded: _DecodedFunction,
-    mappings: list[_Mapping],
-) -> _DecodedFunction:
-    """Emit exact reachable code while quarantining entry-less cold bytes.
-
-    Recursive descent has already proved which instructions are reachable from
-    every admitted entry.  An otherwise successful decode may therefore keep
-    a packet when its only failure is one or more unclaimed byte ranges, but
-    only when no mapping symbol or independently proved alternate entry names
-    any byte in those ranges.  The ranges remain explicit ownership blockers;
-    this is partial-translation admission, not whole-module closure.
-    """
-
-    if decoded.error is None or "unexplained range" not in decoded.error:
-        return decoded
-    inferred_symbol = _inferred_zero_sized_symbol_extent(symbol)
-    scoped_candidate = bool(
-        (
-            symbol.identity_source == "hidden"
-            and (
-                symbol.boundary_source == "next_entry_point"
-                or (
-                    symbol.boundary_source == "rejected_direct_call_extent"
-                    and "direct_call" in symbol.seed_sources
-                )
-                or (
-                    symbol.boundary_source == "native_activity_callback_deferred_extent"
-                    and "native_activity_callback_pointer" in symbol.seed_sources
-                )
-            )
-        )
-        or inferred_symbol
-        or "hash_bound_mproj_guest_pc" in symbol.seed_sources
-        or any(
-            proof.method == "hash_bound_mproj_guest_pc_v1"
-            for proof in symbol.isa_state_proofs
-        )
-    )
-    if not scoped_candidate:
-        return decoded
-    evidence = decoded.evidence
-    failures = evidence.get("decode_failures")
-    if (
-        not isinstance(failures, list)
-        or not failures
-        or any("unexplained range" not in str(item) for item in failures)
-    ):
-        return decoded
-    regions = evidence.get("regions")
-    if not isinstance(regions, list):
-        return decoded
-    gaps = [
-        item
-        for item in regions
-        if isinstance(item, dict) and item.get("kind") == "unexplained"
-    ]
-    if not gaps or not any(
-        isinstance(item, dict) and item.get("kind") == "code"
-        for item in regions
-    ):
-        return decoded
-
-    # st_size=0 supplies an entry, not ownership through the next symbol.
-    # Admit only a complete reachable prefix with an unclaimed trailing range;
-    # interior holes in a named function still require independent evidence.
-    if inferred_symbol and (
-        len(gaps) != 1
-        or regions[-1] != gaps[0]
-        or int(gaps[0].get("offset", -1)) + int(gaps[0].get("size", 0)) != symbol.size
-    ):
-        return decoded
-
-    alternate_addresses = {
-        entry.address for entry in (*symbol.alternate_entries, *symbol.interior_entries)
-    }
-    mapping_addresses = {
-        marker.address for marker in mappings if marker.kind in {"a", "t"}
-    }
-    for gap in gaps:
-        relative = int(gap.get("offset", -1))
-        size = int(gap.get("size", 0))
-        start = symbol.address + relative
-        end = start + size
-        if (
-            relative <= 0
-            or size <= 0
-            or relative + size > symbol.size
-            or any(start <= address < end for address in alternate_addresses)
-            or any(start <= address < end for address in mapping_addresses)
-        ):
-            return decoded
-
-    admitted_evidence = copy.deepcopy(evidence)
-    admitted_evidence["regions"] = [
-        {
-            **item,
-            "kind": "deferred_unreachable",
-            "evidence": "recursive_descent_unreachable_without_entry_evidence",
-        }
-        if isinstance(item, dict) and item.get("kind") == "unexplained"
-        else item
-        for item in regions
-    ]
-    admitted_evidence["deferred_diagnostics"] = list(failures)
-    admitted_evidence.pop("decode_failures", None)
-    contract = admitted_evidence.get("decoder_contract")
-    if isinstance(contract, dict):
-        contract["admitted"] = True
-        contract["admission_scope"] = "reachable_code_only"
-    coverage = admitted_evidence.get("coverage")
-    if isinstance(coverage, dict):
-        coverage["complete"] = False
-        coverage["reachable_complete"] = True
-        coverage["deferred_unreachable_size"] = sum(
-            int(item["size"]) for item in gaps
-        )
-        coverage["deferred_unreachable_ranges"] = len(gaps)
-    return _DecodedFunction(
-        entries=decoded.entries,
-        targets=decoded.targets,
-        evidence=admitted_evidence,
-        error=None,
-    )
-
-
-def _admit_aligned_a32_residual_lookup(
-    *,
-    elf: Any,
-    symbol: _Symbol,
-    decoded: _DecodedFunction,
-    mappings: list[_Mapping],
-    capstone: Any,
-    architecture: dict[str, Any] | None,
-) -> _DecodedFunction:
-    """Materialize aligned A32 residual words behind an exact lookup gate.
-
-    This is the bounded fallback for a proved ARM-mode function extent.  It
-    never discovers an entry or sweeps Thumb: every complete four-byte word in
-    one deferred range must decode as exactly one A32 instruction, and no ELF
-    mapping entry may land inside the range.  Translation admission remains a
-    separate per-instruction decision; the function-local lookup traps misses.
-    """
-
-    if decoded.error is not None or symbol.thumb is not False:
-        return decoded
-    # An unsized ELF entry does not establish ownership or ISA for later,
-    # unreachable bytes. Keep that tail excluded from residual materialization.
-    if _inferred_zero_sized_symbol_extent(symbol):
-        return decoded
-    regions = decoded.evidence.get("regions")
-    if not isinstance(regions, list):
-        return decoded
-    deferred = [
-        item
-        for item in regions
-        if isinstance(item, dict) and item.get("kind") == "deferred_unreachable"
-    ]
-    if not deferred:
-        return decoded
-    mapping_addresses = {
-        marker.address for marker in mappings if marker.kind in {"a", "t", "d"}
-    }
-    section = elf.get_section(symbol.section_index)
-    if section is None:
-        return decoded
-    section_start = int(section["sh_addr"])
-    section_offset = symbol.address - section_start
-    body = section.data()[section_offset : section_offset + symbol.size]
-    decoder_mode, selected_features = _capstone_arm_mode(
-        capstone,
-        path_mode="arm",
-        architecture=architecture,
-    )
-    decoder = capstone.Cs(capstone.CS_ARCH_ARM, decoder_mode)
-    decoder.detail = True
-    decoder.skipdata = False
-
-    additions: list[_Entry] = []
-    admitted_ranges: set[tuple[int, int]] = set()
-    for gap in deferred:
-        relative = int(gap.get("offset", -1))
-        size = int(gap.get("size", 0))
-        start = symbol.address + relative
-        end = start + size
-        if (
-            relative <= 0
-            or size <= 0
-            or relative + size > symbol.size
-            or start % 4
-            or size % 4
-            or any(start <= address < end for address in mapping_addresses)
-        ):
-            continue
-        decoded_run: list[_Entry] = []
-        run_start: int | None = None
-        for offset in range(relative, relative + size, 4):
-            address = symbol.address + offset
-            instructions = list(
-                decoder.disasm(body[offset : offset + 4], address, count=1)
-            )
-            if (
-                len(instructions) != 1
-                or int(instructions[0].address) != address
-                or int(instructions[0].size) != 4
-            ):
-                if decoded_run and run_start is not None:
-                    additions.extend(decoded_run)
-                    admitted_ranges.add((run_start, offset - run_start))
-                decoded_run = []
-                run_start = None
-                continue
-            if run_start is None:
-                run_start = offset
-            decoded_run.append(
-                _Entry(
-                    address=address,
-                    size=4,
-                    kind="instruction",
-                    mode="arm",
-                    instruction=instructions[0],
-                    evidence="aligned_a32_residual_lookup",
-                )
-            )
-        if decoded_run and run_start is not None:
-            additions.extend(decoded_run)
-            admitted_ranges.add((run_start, relative + size - run_start))
-    if not additions:
-        return decoded
-
-    evidence = copy.deepcopy(decoded.evidence)
-    expanded_regions: list[dict[str, Any]] = []
-    for item in regions:
-        if not isinstance(item, dict) or item.get("kind") != "deferred_unreachable":
-            expanded_regions.append(item)
-            continue
-        item_start = int(item.get("offset", -1))
-        item_end = item_start + int(item.get("size", 0))
-        runs = sorted(
-            (start, start + size)
-            for start, size in admitted_ranges
-            if item_start <= start < start + size <= item_end
-        )
-        cursor = item_start
-        for run_start, run_end in runs:
-            if cursor < run_start:
-                expanded_regions.append(
-                    {**item, "offset": cursor, "size": run_start - cursor}
-                )
-            expanded_regions.append(
-                {
-                    **item,
-                    "offset": run_start,
-                    "size": run_end - run_start,
-                    "kind": "code",
-                    "evidence": "aligned_a32_residual_lookup",
-                }
-            )
-            cursor = run_end
-        if cursor < item_end:
-            expanded_regions.append(
-                {**item, "offset": cursor, "size": item_end - cursor}
-            )
-    evidence["regions"] = expanded_regions
-    evidence["aligned_a32_residual_lookup"] = {
-        "mode": "arm",
-        "word_size": 4,
-        "dispatch_scope": "exact_pc_within_function",
-        "miss_action": "SR_UNOWNED",
-        "lowering_admission": "per_instruction_fail_closed",
-        "ranges": [
-            {"offset": offset, "size": size}
-            for offset, size in sorted(admitted_ranges)
-        ],
-    }
-    contract = evidence.get("decoder_contract")
-    if isinstance(contract, dict):
-        contract["admission_scope"] = "reachable_plus_aligned_a32_residual_lookup"
-        contract["capstone_mode_features"] = sorted(
-            {
-                *contract.get("capstone_mode_features", []),
-                *selected_features,
-            }
-        )
-    coverage = evidence.get("coverage")
-    admitted_size = sum(size for _, size in admitted_ranges)
-    if isinstance(coverage, dict):
-        coverage["explained_size"] = int(coverage.get("explained_size", 0)) + admitted_size
-        coverage["aligned_a32_residual_size"] = admitted_size
-        coverage["aligned_a32_residual_ranges"] = len(admitted_ranges)
-        remaining = sum(
-            int(item.get("size", 0))
-            for item in evidence["regions"]
-            if isinstance(item, dict) and item.get("kind") == "deferred_unreachable"
-        )
-        coverage["deferred_unreachable_size"] = remaining
-        coverage["deferred_unreachable_ranges"] = sum(
-            1
-            for item in evidence["regions"]
-            if isinstance(item, dict) and item.get("kind") == "deferred_unreachable"
-        )
-        coverage["complete"] = remaining == 0
-    entries = sorted([*decoded.entries, *additions], key=lambda item: (item.address, item.kind))
-    # Residual admission runs after reachable CFG analysis. Refresh semantic
-    # facts for its new code instead of serializing byte ownership alone.
-    from capstone import arm as arm_const
-    tables = evidence.setdefault('jump_tables', [])
-    tables.extend(_extract_decode.recover_owned_a32_branch_veneer_tables(
-        entries=entries, body=body, function_start=symbol.address,
-        function_end=symbol.address+symbol.size, capstone=capstone, arm_const=arm_const,
-        entry_addresses=[symbol.address, *(e.address for e in symbol.alternate_entries)],
-        existing=tables))
-    tables.sort(key=lambda t: t['instruction_offset'])
-    return _DecodedFunction(
-        entries=entries,
-        targets=decoded.targets,
-        evidence=evidence,
-        error=None,
-    )
-
-
-def _attach_landing_pads(
-    path: Path,
-    candidates: dict[tuple[int, int], _Symbol],
-    exidx_seeds: list[_Seed],
-    rejected: list[dict[str, Any]],
-    module_id: str,
-) -> None:
-    """Record each generic-model function's LSDA landing pads on its unwind evidence.
-
-    The pads are control-flow roots for recursive descent (the personality
-    resumes there); without them, pad code after a normal return is an
-    unexplained range.  An LSDA that cannot be proved adds no roots, so the
-    affected bytes stay unexplained and fail closed.
-    """
-
-    from .sr_eh import analyze_exception_tables
-
-    try:
-        analysis = analyze_exception_tables(path)
-    except InputError as failure:
-        rejected.append(_rejection(
-            module_id, None, "unsupported_decode", f"landing-pad analysis failed: {failure}",
-        ))
-        return
-    seeded = {(seed.section_index, seed.address): seed for seed in exidx_seeds}
-    for key, candidate in candidates.items():
-        item = analysis.functions.get(candidate.address)
-        if item is None or key not in seeded or candidate.unwind is None:
-            continue
-        if candidate.unwind.get("kind") != "extab":
-            continue
-        candidate.unwind = {**candidate.unwind, "landing_pads": list(item.pads)}
-
-
-def _extract_function(
-    *,
-    elf: Any,
-    module_id: str,
-    symbol: _Symbol,
-    mappings: list[_Mapping],
-    relocations: dict[int, str],
-    address_relocations: dict[int, _RelocationEvidence],
-    address_names: dict[int, str],
-    symbol_by_address: dict[int, str],
-    capstone: Any,
-    arm_const: Any,
-    duplicate_symbol_names: set[str],
-    decoded: _DecodedFunction | None = None,
-    architecture: dict[str, Any] | None = None,
-    known_noreturn_addresses: set[int] | frozenset[int] | None = None,
-) -> FunctionPacket:
-    section = elf.get_section(symbol.section_index)
-    section_start = int(section["sh_addr"])
-    executable_sections = _executable_sections(elf)
-    start_offset = symbol.address - section_start
-    if start_offset < 0 or start_offset + symbol.size > int(section["sh_size"]):
-        raise _DecodeRejected("symbol range is outside its section")
-    body = section.data()[start_offset : start_offset + symbol.size]
-    if not body:
-        raise _DecodeRejected("empty function body")
-
-    if decoded is None:
-        decoded = _extract_decode._decode_reachable(
-            elf=elf,
-            symbol=symbol,
-            mappings=mappings,
-            relocations=relocations,
-            address_relocations=address_relocations,
-            address_names=address_names,
-            capstone=capstone,
-            arm_const=arm_const,
-            executable_sections=_executable_sections(elf),
-            symbol_by_address=symbol_by_address,
-            architecture=architecture,
-            known_noreturn_addresses=known_noreturn_addresses,
-        )
-    if decoded.error:
-        raise _DecodeRejected(decoded.error)
-    entries = decoded.entries
-
-    instruction_addresses = {
-        entry.address for entry in entries if entry.kind == "instruction"
-    }
-    data_addresses = _covered_data_addresses(entries)
-    local_labels: set[int] = {
-        entry.address for entry in symbol.alternate_entries
-    }
-    calls: set[str] = set()
-    globals_seen: set[str] = set()
-    for entry in entries:
-        globals_seen.update((entry.data_relocations or {}).values())
-    instruction_records: list[dict[str, Any]] = []
-    memory_accesses: list[dict[str, Any]] = []
-    branch_fallthroughs: set[int] = set()
-    has_switch = False
-    has_indirect = False
-    has_simd = False
-    pic_references = decoded.evidence.get("pic_global_references", [])
-    bounded_dispatch_offsets = {
-        int(item["instruction_offset"])
-        for item in decoded.evidence.get("jump_tables", [])
-        if isinstance(item, dict) and "instruction_offset" in item
-    }
-    tail_target_symbols = {
-        (
-            int(item["target_section_index"]),
-            int(item["target_section_offset"]),
-        ): str(item["target_symbol"])
-        for item in decoded.evidence.get("direct_tail_edges", [])
-        if isinstance(item, dict)
-        and isinstance(item.get("target_section_index"), int)
-        and isinstance(item.get("target_section_offset"), int)
-        and isinstance(item.get("target_symbol"), str)
-    }
-    pic_by_consumer = {
-        int(item["consumer_instruction_offset"]): item
-        for item in pic_references
-        if isinstance(item, dict)
-    }
-    pic_literal_offsets = {
-        int(item["literal_offset"])
-        for item in pic_references
-        if isinstance(item, dict)
-    }
-    globals_seen.update(
-        str(item["symbol"])
-        for item in pic_references
-        if isinstance(item, dict) and item.get("symbol")
-    )
-
-    for entry in entries:
-        if entry.kind != "instruction":
-            continue
-        instruction = entry.instruction
-        relocation = _relocation_for_instruction(
-            relocations, entry.address, entry.size
-        )
-        if relocation:
-            entry.relocation = relocation
-
-        direct_target = _direct_control_target(instruction, capstone, arm_const)
-        is_call = instruction.group(capstone.CS_GRP_CALL)
-        is_jump = instruction.group(capstone.CS_GRP_JUMP)
-        if is_call or is_jump:
-            if relocation:
-                entry.target_label = relocation
-                if is_call or _is_unconditional_branch(instruction.mnemonic):
-                    calls.add(relocation)
-            elif direct_target is None:
-                if not _is_return_instruction(instruction, arm_const):
-                    has_indirect = True
-            else:
-                direct_target &= ~1
-                if direct_target in data_addresses:
-                    raise _DecodeRejected("direct control flow targets embedded data")
-                if symbol.address <= direct_target < symbol.address + symbol.size:
-                    if direct_target not in instruction_addresses:
-                        raise _DecodeRejected(
-                            "direct branch target is not an instruction boundary"
-                        )
-                    local_labels.add(direct_target)
-                    entry.target_label = _local_label(direct_target - symbol.address)
-                else:
-                    target_name = relocation or symbol_by_address.get(direct_target)
-                    if not target_name:
-                        containing = _section_containing(
-                            executable_sections, direct_target
-                        )
-                        target_name = (
-                            tail_target_symbols.get(
-                                (
-                                    int(containing[0]),
-                                    direct_target - int(containing[1]),
-                                )
-                            )
-                            if containing is not None
-                            else None
-                        ) or _anonymous_target(
-                            (
-                                str(containing[3])
-                                if containing is not None
-                                else section.name
-                            ),
-                            (
-                                direct_target - int(containing[1])
-                                if containing is not None
-                                else direct_target - section_start
-                            ),
-                        )
-                    entry.target_label = target_name
-                    if is_call or _is_unconditional_branch(instruction.mnemonic):
-                        calls.add(target_name)
-            if is_jump and _is_conditional_branch(instruction.mnemonic):
-                branch_fallthroughs.add(entry.address + entry.size)
-
-        mnemonic = instruction.mnemonic.lower()
-        instruction_offset = entry.address - symbol.address
-        if instruction_offset in bounded_dispatch_offsets:
-            has_switch = True
-        elif mnemonic in {"tbb", "tbh"}:
-            has_switch = True
-            has_indirect = True
-        if (
-            _writes_pc_indirectly(instruction, arm_const)
-            and instruction_offset not in bounded_dispatch_offsets
-        ):
-            has_indirect = True
-
-        record, accesses, simd = _instruction_details(
-            instruction=instruction,
-            function_start=symbol.address,
-            relocation=relocation,
-            direct_label=entry.target_label,
-            arm_const=arm_const,
-        )
-        instruction_records.append(record)
-        pic_reference = pic_by_consumer.get(int(record["offset"]))
-        if pic_reference is not None:
-            record["symbolic_reference"] = str(pic_reference["symbol"])
-            record["symbolic_reference_kind"] = str(pic_reference["kind"])
-        memory_accesses.extend(accesses)
-        has_simd = has_simd or simd
-
-        if relocation and not (is_call or is_jump):
-            globals_seen.add(relocation)
-        literal_address = _pc_literal_address(instruction, entry.mode, arm_const)
-        if literal_address is not None:
-            literal_address &= ~3
-            if literal_address in data_addresses:
-                entry.literal_label = _data_label(literal_address - symbol.address)
-                if literal_address - symbol.address not in pic_literal_offsets:
-                    globals_seen.add(entry.literal_label)
-
-    blocks = 1 + len(local_labels | branch_fallthroughs)
-    source_isa = _source_isa(entries)
-    canonical = _render_canonical(
-        symbol=symbol,
-        entries=entries,
-        local_labels=local_labels,
-        function_start=symbol.address,
-    )
-    embedded_data = [
-        {
-            "offset": entry.address - symbol.address,
-            "size": entry.size,
-            "bytes": (entry.data or b"").hex(),
-            "relocations": {
-                str(address - symbol.address): name
-                for address, name in sorted((entry.data_relocations or {}).items())
-            },
-        }
-        for entry in entries
-        if entry.kind == "data"
-    ]
-
-    identity = _function_identity(
-        symbol.name,
-        symbol.section_index,
-        start_offset,
-        duplicate_symbol_names,
-    )
-    function_id = f"{module_id}:{identity}"
-    return FunctionPacket(
-        function_id=function_id,
-        module_id=module_id,
-        source_isa=source_isa,
-        symbol=symbol.name,
-        exported=symbol.exported,
-        assembly=canonical,
-        calls=sorted(calls),
-        global_references=sorted(globals_seen),
-        basic_blocks=max(blocks, 1),
-        has_simd=has_simd,
-        has_switch=has_switch,
-        has_indirect_control_flow=has_indirect,
-        has_variadic_call=False,
-        decode_confidence=1.0,
-        section=section.name,
-        code_size=symbol.size,
-        instructions=instruction_records,
-        memory_accesses=memory_accesses,
-        embedded_data=embedded_data,
-        extraction_evidence=decoded.evidence,
-    )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def _require_complete_decode(decoded: list[Any], start: int, end: int) -> None:
-    cursor = start
-    for instruction in decoded:
-        if int(instruction.address) != cursor or int(instruction.size) <= 0:
-            raise _DecodeRejected("disassembly is not contiguous")
-        cursor += int(instruction.size)
-    if cursor != end:
-        raise _DecodeRejected(
-            f"decoder consumed {cursor - start} of {end - start} code bytes"
-        )
-
-
-def _covered_data_addresses(entries: list[_Entry]) -> set[int]:
-    result: set[int] = set()
-    for entry in entries:
-        if entry.kind == "data":
-            result.update(range(entry.address, entry.address + entry.size))
-    return result
-
-
-
-
-
-
-
-
-
-
-
-
-def _source_isa(entries: list[_Entry]) -> str:
-    thumb_entries = [
-        item for item in entries if item.kind == "instruction" and item.mode == "thumb"
-    ]
-    arm_entries = [
-        item for item in entries if item.kind == "instruction" and item.mode == "arm"
-    ]
-    if thumb_entries and arm_entries:
-        raise _DecodeRejected("mixed ARM/Thumb function bodies are not supported")
-    if arm_entries:
-        return "arm"
-    return "thumb2" if any(item.size == 4 for item in thumb_entries) else "thumb1"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def _anonymous_target(section: str, relative: int) -> str:
-    if relative >= 0:
-        cleaned = section.strip(".").replace(".", "_") or "section"
-        return f"sub_{cleaned}_{relative:x}"
-    digest = hashlib.sha256(f"{section}:{relative}".encode()).hexdigest()[:10]
-    return f"external_{digest}"

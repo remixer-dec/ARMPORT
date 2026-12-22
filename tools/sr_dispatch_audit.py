@@ -17,10 +17,9 @@ from armport.errors import InputError
 from armport.io import read_json, read_jsonl, write_json, write_jsonl
 from armport.progress_reporting import ProgressReporter
 from armport.sr_contract import get_sr_contract
-from armport.sr_function import (
-    EmitLibrary, _FunctionEmitter, _Resolver, load_library_functions,
-    product_registry, template_identity_hash,
-)
+from armport.sr_emitter import FunctionEmitter, template_identity_hash
+from armport.sr_function import product_registry
+from armport.sr_program import EmitLibrary, _Resolver, load_library_functions
 from armport.sr_jump_tables import LINEAR_JUMP_TABLE_MAX_TARGETS
 from armport.sr_template_core import TemplateContext, TemplateInstance
 from armport.sr_templates_ctl import control_template, harness_binding
@@ -75,14 +74,14 @@ def audit(config_path: Path, baseline: Path, output: Path) -> dict:
             identity = template_identity_hash(harness_binding(template, guest)[0], guest)
             if identity != old['template_hash']:
                 raise InputError('SR_DISPATCH_AUDIT: instruction value template changed')
-            emitter = _FunctionEmitter(resolver, function, {}, registry, contract)
-            lines = emitter.jump_table(pc, guest, targets)
-            other = _FunctionEmitter(resolver, function, {}, registry, contract)
-            if lines != other.jump_table(pc, guest, tuple(reversed(targets))):
+            emitter = FunctionEmitter(resolver, function, {}, registry, contract)
+            lines = emitter.transfers.jump_table(pc, guest, targets)
+            other = FunctionEmitter(resolver, function, {}, registry, contract)
+            if lines != other.transfers.jump_table(pc, guest, tuple(reversed(targets))):
                 raise InputError('SR_DISPATCH_AUDIT: target order changes dispatch')
             # Each binding is assembled separately: function-local destination
             # labels may be shared by several dispatch PCs in the same owner.
-            text = '\n'.join(('.arch armv8-a', '.text', *lines, *emitter.trailer,
+            text = '\n'.join(('.arch armv8-a', '.text', *lines, *emitter.transfers.trailer,
                               *(f'.Lg_{target:08x}:\nnop' for target in targets)))+'\n'
             stem = f'{ordinal:04d}-{rva:08x}'
             source, obj = directory/(stem+'.s'), directory/(stem+'.o')

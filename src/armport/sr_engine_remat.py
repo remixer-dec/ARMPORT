@@ -12,8 +12,9 @@ from collections import deque
 from collections.abc import Mapping
 
 from .sr_contract import HOST_W_TO_GUEST
-from .sr_engine_ir import _EXTRACT
-from .sr_instruction_optimizer import ALL_HOST_REGISTERS, instruction_code, instruction_facts
+from .sr_a64 import (ALL_HOST_REGISTERS, Imm, Lane, Name, Reg, Shift, Vec, has_immediate, instruction_code,
+                     instruction_facts, host_registers, is_gpr, lane_extract, lane_insert, parse,
+                     register_bits)
 
 _GUEST_GPR = frozenset(int(name[1:]) for name in HOST_W_TO_GUEST)
 # Window base, thread context, zero register and frame registers are never
@@ -21,50 +22,53 @@ _GUEST_GPR = frozenset(int(name[1:]) for name in HOST_W_TO_GUEST)
 _FIXED = frozenset({15, 18, 28, 29, 30, 31})
 _GUEST_VECTOR = frozenset(range(32, 48))
 _SCRATCH = ALL_HOST_REGISTERS - _GUEST_GPR - _FIXED - _GUEST_VECTOR
-_IMM = r'#(0x[0-9a-f]+|[0-9]+)'
-_ADDRESS = re.compile(r'add x(\d+), x28, w(\d+), uxtw')
-_OFFSET = re.compile(rf'(add|sub) ([wx])(\d+), ([wx])(\d+), {_IMM}')
-_MOVE = re.compile(rf'(movz|movk|movn) ([wx])(\d+), {_IMM}(?:, lsl #(\d+))?')
-_LANE_COPY = re.compile(r'mov v(\d+)\.([sd])\[(\d+)\], v(\d+)\.\2\[0\]')
-_LABEL = re.compile(r'(\.L[A-Za-z0-9_.$]+):')
-_TARGET = re.compile(r'\b(?:b(?:\.[a-z]+)?|cbn?z|tbn?z)\b.*?(\.L[A-Za-z0-9_.$]+)$')
-_GUEST_BRANCH = re.compile(r'b(?:\.[a-z]+)? (\.Lg_[0-9a-f]{8})')
-_VIEW = re.compile(r'\b(?:([sdqhb])(\d+)\b|v(\d+)\.(?:([sd])\[0\]|[0-9a-z]+(?:\[\d+\])?))')
+_LOCAL_BRANCHES = frozenset({'b', 'cbz', 'cbnz', 'tbz', 'tbnz'})
+_GUEST_LABEL = re.compile(r'\.Lg_[0-9a-f]{8}')
 
 
-_EXTEND = re.compile(r'uxtw x(\d+), w(\d+)')
-_ZERO_VECTOR = re.compile(r'movi v(\d+)\.2d, #0')
-_FROM_GPR = re.compile(r'fmov ([sd])(\d+), ([wx])(\d+)')
+def _local_target(inst):
+    """The ``.L`` label a local branch names last, or None."""
+    if (inst.op in _LOCAL_BRANCHES or inst.op.startswith('b.')) and inst.args:
+        target = inst.args[-1]
+        if type(target) is Name and target.text.startswith('.L'):
+            return target.text
+    return None
 
 
 def _facts(code):
     """Host register uses/defs for the forms outside the optimizer's parser."""
-    if match := _EXTEND.fullmatch(code):
-        return {int(match[2])}, {int(match[1])}, True
-    if match := _ZERO_VECTOR.fullmatch(code):
-        return set(), {int(match[1]) + 32}, True
+    inst = parse(code)
+    if inst.op == 'uxtw' and len(inst.args) == 2 and is_gpr(*inst.args):
+        target, source = inst.args
+        if (target.kind, source.kind) == ('x', 'w'):
+            return frozenset({source.number}), frozenset({target.number}), True
+    if (inst.op == 'movi' and has_immediate(inst, 1, 0) and type(inst.args[0]) is Vec
+            and inst.args[0].arrangement == '2d'):
+        return frozenset(), frozenset({inst.args[0].number + 32}), True
     if code in {'brk #32800', 'brk #32802'}:
         # A fatal alignment trap (32802: guest PC from the host map): the runtime reads only the address in x12
         # (guest homes are exact in a parity region).
-        return {12}, set(), False
+        return frozenset({12}), frozenset(), False
     return instruction_facts(code, available=True)
-
-
-def _number(text):
-    return int(text, 0)
 
 
 def _views(code):
     """FP scratch reads as (register, bits); a bare vN form is a full read."""
     views = {}
-    _, _, operands = code.partition(' ')
-    for scalar, number, vector, lane in _VIEW.findall(operands):
-        if scalar:
-            register, bits = int(number) + 32, {'s': 32, 'd': 64}.get(scalar, 128)
-        else:
-            register, bits = int(vector) + 32, {'s': 32, 'd': 64}.get(lane, 128)
-        views[register] = max(bits, views.get(register, 0))
+    inst = parse(code)
+    for arg in inst.args:
+        for register in _registers_of(arg):
+            if type(arg) is Reg and arg.kind in 'sd' or type(arg) is Lane and arg.kind in 'sd' and arg.index == 0:
+                bits = {'s': 32, 'd': 64}[arg.kind]
+            else:
+                bits = 128
+            views[register] = max(bits, views.get(register, 0))
     return views
+
+
+def _registers_of(arg):
+    """Vector registers an operand names, as 32..63."""
+    return (register for register in host_registers(arg.text) if register >= 32)
 
 
 def _slot(size, lane):
@@ -85,69 +89,69 @@ def _depends_on(recipe, register, slot=None):
     return False
 
 
+def _recipe(inst, state):
+    """(target register, recipe or None) of an instruction recipes can describe."""
+    if inst.op == 'add' and len(inst.args) == 4:
+        target, window, base, extend = inst.args
+        if (is_gpr(target, base) and target.kind == 'x' and window == Reg('x', 28) and base.kind == 'w'
+                and extend == Shift('uxtw', None, 'uxtw')):
+            if base.number in _GUEST_GPR:
+                return target.number, ('address', base.number, 0)
+            word = state.get(base.number, (None,))
+            return target.number, ('address32', *word[1:]) if word[0] == 'word' else None
+    if inst.op in {'add', 'sub'} and has_immediate(inst, 2) and is_gpr(*inst.args[:2]):
+        target, source, immediate = inst.args
+        amount = immediate.value * (1 if inst.op == 'add' else -1)
+        old = state.get(source.number, (None,))
+        recipe = None
+        if target.kind == source.kind == 'w' and source.number in _GUEST_GPR:
+            recipe = ('word', source.number, amount & 0xffffffff)
+        elif target.kind == source.kind == 'x' and old[0] == 'address':
+            recipe = ('address', old[1], old[2] + amount)
+        return target.number, recipe
+    if inst.op in {'movz', 'movn', 'movk'} and is_gpr(inst.args[0]) and type(inst.args[1]) is Imm:
+        target, bits = inst.args[0], register_bits(inst.args[0])
+        value, shift = inst.args[1].value, inst.args[2].amount if len(inst.args) == 3 else 0
+        mask = (1 << bits) - 1
+        if inst.op == 'movz':
+            recipe = ('const', (value << shift) & mask, bits)
+        elif inst.op == 'movn':
+            recipe = ('const', ~(value << shift) & mask, bits)
+        else:
+            old = state.get(target.number)
+            recipe = (('const', (old[1] & ~(0xffff << shift) | value << shift) & mask, bits)
+                      if old is not None and old[0] == 'const' and old[2] == bits else None)
+        return target.number, recipe
+    if inst.op == 'fmov' and len(inst.args) == 2 and is_gpr(inst.args[1]) and type(inst.args[0]) is Reg:
+        target, source = inst.args
+        if target.kind in 'sd':
+            matched = source.number in _GUEST_GPR and (target.kind, source.kind) in {('s', 'w'), ('d', 'x')}
+            return target.number + 32, ('gpr', source.number, target.kind) if matched else None
+    if extract := lane_extract(inst):
+        target, lane = extract
+        return (target.number + 32,
+                ('lane', lane.number, lane.kind, lane.index) if lane.number < 16 and lane.valid else None)
+    return None
+
+
 def _step(code, state):
     """Apply one host instruction to the scratch recipe state."""
     uses, defs, _ = _facts(code)
-    if defs == set() and uses == set(ALL_HOST_REGISTERS):
+    if not defs and uses == ALL_HOST_REGISTERS:
         return False
-    if match := _ADDRESS.fullmatch(code):
-        target, base = int(match[1]), int(match[2])
-        if base in _GUEST_GPR:
-            recipe = ('address', base, 0)
-        elif state.get(base, (None,))[0] == 'word':
-            recipe = ('address32', *state[base][1:])
-        else:
-            recipe = None
+    inst = parse(code)
+    found = _recipe(inst, state)
+    if found is not None:
+        target, recipe = found
         _kill(defs, state)
         if target in _SCRATCH and recipe is not None:
             state[target] = recipe
         return True
-    if match := _OFFSET.fullmatch(code):
-        op, width, target, source_width, source = match[1], match[2], int(match[3]), match[4], int(match[5])
-        amount = _number(match[6]) * (1 if op == 'add' else -1)
-        recipe = None
-        if width == 'w' and source_width == 'w' and source in _GUEST_GPR:
-            recipe = ('word', source, amount & 0xffffffff)
-        elif width == source_width == 'x' and state.get(source, (None,))[0] == 'address':
-            recipe = ('address', state[source][1], state[source][2] + amount)
-        _kill(defs, state)
-        if target in _SCRATCH and recipe is not None:
-            state[target] = recipe
-        return True
-    if match := _MOVE.fullmatch(code):
-        op, width, target = match[1], match[2], int(match[3])
-        value, shift = _number(match[4]), int(match[5] or 0)
-        bits = 32 if width == 'w' else 64
-        mask = (1 << bits) - 1
-        if op == 'movz':
-            recipe = ('const', (value << shift) & mask, bits)
-        elif op == 'movn':
-            recipe = ('const', ~(value << shift) & mask, bits)
-        else:
-            old = state.get(target)
-            recipe = (('const', (old[1] & ~(0xffff << shift) | value << shift) & mask, bits)
-                      if old is not None and old[0] == 'const' and old[2] == bits else None)
-        _kill(defs, state)
-        if target in _SCRATCH and recipe is not None:
-            state[target] = recipe
-        return True
-    if match := _FROM_GPR.fullmatch(code):
-        size, target, width, source = match[1], int(match[2]) + 32, match[3], int(match[4])
-        _kill(defs, state)
-        if target in _SCRATCH and source in _GUEST_GPR and (size, width) in {('s', 'w'), ('d', 'x')}:
-            state[target] = ('gpr', source, size)
-        return True
-    if match := _EXTRACT.fullmatch(code):
-        size, target, home, lane = match[1], int(match[2])+32, int(match[3]), int(match[4])
-        _kill(defs, state)
-        if target in _SCRATCH and home+32 in _GUEST_VECTOR and lane < (4 if size == 's' else 2):
-            state[target] = ('lane', home, size, lane)
-        return True
-    if match := _LANE_COPY.fullmatch(code):
-        home, size, lane, source = int(match[1]) + 32, match[2], int(match[3]), int(match[4]) + 32
-        if home in _GUEST_VECTOR and source in _SCRATCH:
-            _invalidate_home(home, state, _slot(size, lane))
-            state[source] = ('lane', home - 32, size, lane)
+    if insert := lane_insert(inst):
+        lane, source = insert
+        if lane.number < 16 and source.number + 32 in _SCRATCH:
+            _invalidate_home(lane.number + 32, state, _slot(lane.kind, lane.index))
+            state[source.number + 32] = ('lane', lane.number, lane.kind, lane.index)
             return True
     _kill(defs, state)
     return True
@@ -219,27 +223,27 @@ def region_recipes(bodies, exit_label):
         begin = len(flat)
         edges = {member + 1}
         codes = _lines(body)
-        labels = {m[1]: at for at, code in enumerate(codes) if (m := _LABEL.fullmatch(code))}
+        insts = [parse(code) for code in codes]
+        labels = {inst.label: at for at, inst in enumerate(insts) if inst.kind == 'label'}
         pending = set()
-        for at, code in enumerate(codes):
-            if (label := _LABEL.fullmatch(code)):
-                pending.discard(label[1])
+        for at, (code, inst) in enumerate(zip(codes, insts)):
+            if inst.kind == 'label':
+                pending.discard(inst.label)
                 continue
-            target = _TARGET.search(code)
-            op = code.split()[0]
+            target, op = _local_target(inst), inst.op
             if op in {'bl', 'blr', 'br', 'ret', 'svc', 'hvc', 'smc'} or (
-                    (op in {'b', 'cbz', 'cbnz', 'tbz', 'tbnz'} or op.startswith('b.'))
+                    (op in _LOCAL_BRANCHES or op.startswith('b.'))
                     and not target):
                 return _unsafe('branch', code)
             if code.startswith('.') and not (
                     code.startswith('.word ') and at and codes[at - 1] == 'brk #32800' and pending):
                 return _unsafe('directive', code)
-            if target and code.split()[0] != 'b' and labels.get(target[1], -1) > at:
+            if target and op != 'b' and labels.get(target, -1) > at:
                 flat.append(code); conditional.append(bool(pending))
-                pending.add(target[1])
+                pending.add(target)
                 continue
-            if branch := _GUEST_BRANCH.fullmatch(code):
-                destination = targets.get(branch[1], -1)
+            if target and len(inst.args) == 1 and _GUEST_LABEL.fullmatch(target):
+                destination = targets.get(target, -1)
                 final = at == len(codes) - 1 and not pending
                 guarded = (at == len(codes) - 2 and len(pending) == 1
                            and codes[-1][:-1] in pending and codes[-1].endswith(':'))
@@ -251,10 +255,10 @@ def region_recipes(bodies, exit_label):
                 edges.add(destination)
                 flat.append(code); conditional.append(bool(pending))
                 continue
-            if target and not (at == len(codes) - 1 and code == f'b {target[1]}'
-                               and ((member == len(bodies) - 1 and target[1] == exit_label)
+            if target and not (at == len(codes) - 1 and op == 'b'
+                               and ((member == len(bodies) - 1 and target == exit_label)
                                     or (member + 1 < len(bodies)
-                                        and _lines(bodies[member + 1])[:1] == [target[1] + ':']))):
+                                        and _lines(bodies[member + 1])[:1] == [target + ':']))):
                 return _unsafe('branch', code)
             flat.append(code); conditional.append(bool(pending))
         ranges.append((begin, len(flat)))
@@ -271,7 +275,7 @@ def region_recipes(bodies, exit_label):
             code = flat[at]
             uses, defs, _ = _facts(code)
             if uses == ALL_HOST_REGISTERS and not defs:
-                if not _TARGET.search(code):
+                if _local_target(parse(code)) is None:
                     return _unsafe('opaque', code)
                 uses = set()
             if not conditional[at]:

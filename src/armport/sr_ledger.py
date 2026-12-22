@@ -18,23 +18,23 @@ from typing import Any
 
 from .coverage_union import ExactPC, ensure_within_structural_set
 from .errors import InputError
-from .io import read_json, read_jsonl, sha256_file, stable_digest, write_gzip_jsonl, write_json
+from .io import (
+    read_json, read_jsonl, require_identity, sha256_file, stable_digest, write_gzip_jsonl,
+    write_json,
+)
 from .sr_contract import SR_CONTRACT_ID
-from .sr_function import EmitLibrary, product_registry
+from .sr_function import product_registry
+from .sr_program import EmitLibrary
 from .sr_f_tier import _product_identity
 from .sr_range_optimizer import RangeOptimizerTemplateRegistry
 from .sr_template_core import TemplateInstance
 from .sr_verify_struct import verify_structural_library
+from .sr_ledger_d import load_d_campaign
 
 
 SCHEMA = "armport_sr_ledger_v1"
 TIERS = ("F", "S", "D", "A")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-
-
-def require_identity(record: Mapping[str, Any], field: str, label: str) -> None:
-    if record.get(field) != stable_digest({k: v for k, v in record.items() if k != field}):
-        raise InputError(f"SR_LEDGER_IDENTITY: {label} differs")
 
 
 def exact_key(row: Mapping[str, Any]) -> ExactPC:
@@ -302,7 +302,6 @@ def publish_sr_ledger(*, a9: Path, libraries: Sequence[LedgerLibrary], output: P
             raise InputError("SR_LEDGER_INPUT_CHANGED: build changed during verification")
     d_owners = set()
     if d_campaign is not None:
-        from .sr_ledger_d import load_d_campaign
         d_owners, binding = load_d_campaign(d_campaign, libraries=libraries,
                                             build_bindings=library_bindings, s_owners=s_owners)
         inputs["d_campaign"] = binding

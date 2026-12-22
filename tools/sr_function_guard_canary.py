@@ -7,8 +7,10 @@ import signal
 
 from armport.io import write_json
 from armport.progress_reporting import ProgressReporter
-from armport.sr_verify_fn import (SrFunctionBatch, SrFunctionPage, SrFunctionIntercept,
-    SrFunctionHttpClient, encode_function_batch, parse_function_output)
+from armport.sr_function_abi import SrFunctionPage, SrFunctionIntercept
+from armport.sr_verify_fn import (
+    SrFunctionBatch, SrFunctionHttpClient, encode_function_batch, parse_function_output,
+)
 try:
     from .sr_neon_memory_canary import source_code
     from .sr_function_worker_canary import FUNCTION_PAGE, SENTINEL, STACK, HEAP, page

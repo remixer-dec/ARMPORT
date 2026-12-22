@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 
 from armport.io import stable_digest, write_json
-from armport.sr_replay import buffer_record, compare_traces, write_trace
+from armport.sr_replay import build_alignment_replay, compare_traces
+from armport.sr_replay_trace import buffer_record, write_trace
 from armport.sr_trace import TraceError
-from armport.sr_trace_nondeterminism import build_alignment_replay, build_output_mask
+from armport.sr_trace_nondeterminism import build_output_mask
 from tests.fixtures.sr_replay_fixture import meta, plan, record
 
 

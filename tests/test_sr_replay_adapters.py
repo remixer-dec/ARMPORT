@@ -10,7 +10,8 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 from armport.io import write_json
-from armport.sr_replay import ReplaySession, buffer_record, build_replay_plan, write_trace
+from armport.sr_replay import ReplaySession, build_replay_plan
+from armport.sr_replay_trace import buffer_record, write_trace
 from armport.sr_replay_adapters import (GuestMemory, HandleTable, ReplayAdapters,
                                        ReplayContract, ReplayEffect)
 from armport.sr_replay_payloads import load_payloads, write_payloads

@@ -9,11 +9,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 import re
 
-from .sr_templates_ctl import _INVERSE
+from .sr_a64 import INVERSE as _INVERSE, local_labels
 from .sr_decode import Decoded
 
 _PRIVATE = re.compile(r'\.L[A-Za-z0-9_.$]+')
-_GUEST_LABEL = re.compile(r'(?<![A-Za-z0-9_.$])\.Lg_([0-9a-f]{8})(?![A-Za-z0-9_.$])')
+_GUEST_LABEL = re.compile(r'\.Lg_([0-9a-f]{8})')
 
 
 class _EdgeBounds:
@@ -121,8 +121,8 @@ class AllocationCFG:
                     and not result.writes and result.reads <= {'nzcv'}
                     and result.memory_effects <= {'none'} and not result.fp_status_commit):
                 branches[index] = target
-            targets = {int(match[1], 16) for line in bodies[index]
-                       for match in _GUEST_LABEL.finditer(line.partition('//')[0])}
+            targets = {int(match[1], 16) for line in bodies[index] for label in local_labels(line)
+                       if (match := _GUEST_LABEL.fullmatch(label))}
             if instruction is not None and instruction.control is not None:
                 control = instruction.control
                 if control.target is not None:

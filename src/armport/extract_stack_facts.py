@@ -6,6 +6,8 @@ bounds or nonalias properties are inferred for escaped stack pointers.
 """
 from dataclasses import dataclass
 
+from .extract_instructions import _memory_width
+
 
 @dataclass(frozen=True)
 class StackAddress:
@@ -28,7 +30,6 @@ def stack_transfer(ins, incoming, outgoing, arm, cs, *, is_call, call_symbol=Non
     invalidate every overlapping word. Conditional paths are joined by the
     caller, so conditional stores cannot create an unconditional fact.
     """
-    from .extract_decode import _memory_width
 
     ops, loaded = ins.operands, None
     outgoing = dict(outgoing)

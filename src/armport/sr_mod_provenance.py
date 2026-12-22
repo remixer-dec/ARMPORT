@@ -5,7 +5,7 @@ Every call and assignment contributes; one native caller cannot qualify a
 parameter also supplied by an unknown or guest caller. Platform unwind APIs
 supply native contexts/PCs under their declared SDK ABI, never by mod name.
 """
-from .sr_mod_object import canonical_type, nodes
+from .sr_mod_ast import canonical_type, nodes
 from collections import deque
 import re
 

@@ -8,10 +8,10 @@ import argparse
 from pathlib import Path
 
 from armport.errors import InputError
-from armport.extract import (
+from armport.extract_decode import _decode_reachable
+from armport.extract_elf import (
     _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
-    _collect_relocations, _collect_symbols, _decode_reachable, _executable_sections,
-    _load_dependencies,
+    _collect_relocations, _collect_symbols, _executable_sections, _load_dependencies,
 )
 from armport.extract_models import _Symbol, _EntryPoint
 from armport.io import read_json, read_jsonl, sha256_file, write_json

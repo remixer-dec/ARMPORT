@@ -51,14 +51,10 @@ from armport.rule_verification_execution import (
     DirectRuleExecutors,
     DirectRuleObservationConverter,
 )
-from armport.verification_boundary import (
-    BoundaryObservationValidator,
-    ExecutionRequest,
-    BoundaryMismatch,
-    VerificationBoundaryError,
-    VerificationCaseResult,
-    compare_projected_states,
-    execute_verification_case,
+from armport.verification_boundary import VerificationBoundaryError
+from armport.verification_execution import (
+    BoundaryObservationValidator, ExecutionRequest, BoundaryMismatch, VerificationCaseResult,
+    compare_projected_states, execute_verification_case,
 )
 
 

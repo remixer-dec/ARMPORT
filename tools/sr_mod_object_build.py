@@ -20,8 +20,10 @@ import tarfile
 from elftools.elf.elffile import ELFFile
 from armport.progress_reporting import ProgressReporter
 from armport.workflow_progress import WorkflowProgress
-from armport.sr_mod_object import (compiler_roots, source_root, plan_builtin, record_layouts, nodes,
-                                   companion_source, object_routes)
+from armport.sr_mod_ast import nodes
+from armport.sr_mod_object import (
+    compiler_roots, source_root, plan_builtin, record_layouts, companion_source, object_routes,
+)
 from armport.sr_mod_headers import plan_header_slots
 from armport.sr_mod_types import compiler_probe, resolve_signatures, signature_requests, bind_native_contract, PROBE
 from armport.sr_mod_records import RecordIndex

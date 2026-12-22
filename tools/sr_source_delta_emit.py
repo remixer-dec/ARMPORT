@@ -13,15 +13,35 @@ from pathlib import Path
 
 from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.errors import InputError
-from armport.extract import _a32_immediate_control_target, _thumb_immediate_control_target
+from armport.extract_instructions import (
+    _a32_immediate_control_target, _thumb_immediate_control_target,
+)
 from armport.io import read_json, read_jsonl, write_json, write_jsonl
 from armport.sr_contract import get_sr_contract
-from armport.sr_function import (EmitLibrary, _Resolver, _FunctionEmitter,
-    _assemble_all, _attach_host_ranges, _strip_map_objects,
-    _write_jsonl_gz, _coverage_gate, _range_optimizer_summary,
-    attach_landing_pads, entry_symbol, continuation_symbol,
-    load_library_functions, load_census_instances, build_function_table, pad_records, product_registry,
-    local_subroutine_targets)
+from armport.sr_assembly import (
+    _assemble_all,
+    _attach_host_ranges,
+    _strip_map_objects,
+    _write_jsonl_gz,
+)
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import (
+    _coverage_gate,
+    _range_optimizer_summary,
+    build_function_table,
+    pad_records,
+    product_registry,
+)
+from armport.sr_private_frames import local_subroutine_targets
+from armport.sr_program import (
+    EmitLibrary,
+    _Resolver,
+    attach_landing_pads,
+    entry_symbol,
+    continuation_symbol,
+    load_library_functions,
+    load_census_instances,
+)
 
 
 def rebind_row_summary(summary, rows):
@@ -147,7 +167,7 @@ def main():
     discovered=set()
     while selected-discovered:
         for ordinal in sorted(selected-discovered):
-            _FunctionEmitter(resolver,functions[ordinal],census,registry,contract).discover()
+            FunctionEmitter(resolver,functions[ordinal],census,registry,contract).discover()
             discovered.add(ordinal)
         # A newly required entry into an old owner requires that owner's re-emission.
         for table,original in ((resolver.extra_entries,original_extra),(resolver.continuations,original_cont)):
@@ -157,7 +177,7 @@ def main():
     fresh=[];sources=[]
     snapshot=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()})
     for ordinal in sorted(selected):
-        item=_FunctionEmitter(resolver,functions[ordinal],census,registry,contract,
+        item=FunctionEmitter(resolver,functions[ordinal],census,registry,contract,
             range_optimizer_version=read_range_optimizer_report(baseline_summary, {}).get('version', 'v1'),
             engine_lowering_version=baseline_summary.get('engine_lowering', {}).get('version'),
             fp_status_liveness=bool(baseline_summary.get('fp_status_liveness')),

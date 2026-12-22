@@ -14,9 +14,18 @@ from armport.io import read_json, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.sr_contract import get_sr_contract
 from armport.sr_fp_liveness import library_status_proof
-from armport.sr_function import (EmitLibrary, _FunctionEmitter, _Resolver,
-    _attach_host_ranges, attach_landing_pads, continuation_symbol, entry_symbol,
-    load_census_instances, load_library_functions, product_registry)
+from armport.sr_assembly import _attach_host_ranges
+from armport.sr_emitter import FunctionEmitter
+from armport.sr_function import product_registry
+from armport.sr_program import (
+    EmitLibrary,
+    _Resolver,
+    attach_landing_pads,
+    continuation_symbol,
+    entry_symbol,
+    load_census_instances,
+    load_library_functions,
+)
 from armport.sr_hook import build_sr_m1_real_gate, run_sr_m1_real_gate
 from armport.sr_module import ModuleImage
 from armport.sr_symbolizer import build_function_table
@@ -62,14 +71,14 @@ def main():
     resolver.build()
     census, registry, contract = load_census_instances(library.census), product_registry(), get_sr_contract()
     for function in selected:
-        _FunctionEmitter(resolver, function, census, registry, contract).discover()
+        FunctionEmitter(resolver, function, census, registry, contract).discover()
     emit = args.output/'emission'
     function_dir = emit/'functions'
     function_dir.mkdir(parents=True)
     records, entries = [], []
     for index, function in enumerate(selected):
         report('Regenerate source functions', 45 + 20 * index / len(selected))
-        item = _FunctionEmitter(resolver, function, census, registry, contract,
+        item = FunctionEmitter(resolver, function, census, registry, contract,
             range_optimizer_version='v2', engine_lowering_version='region-v2',
             fp_status_liveness=True, vfp_alignment=config['vfp_alignment']).emit()
         assembly = function_dir/(item.symbol+'.s')

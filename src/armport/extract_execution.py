@@ -102,7 +102,7 @@ _worker_handle = None
 
 def _initialize_worker(path, context):
     global _worker_context, _worker_handle
-    from .extract import _load_dependencies
+    from .extract_elf import _load_dependencies
     capstone, arm_const, types = _load_dependencies()
     _worker_handle = Path(path).open('rb')
     _worker_context = dict(context, elf=types[0](_worker_handle),

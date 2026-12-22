@@ -13,8 +13,8 @@ from unittest.mock import Mock, patch
 from armport.sr_b3 import SrSourceInterceptIndex, SrTargetMapIndex
 from armport.sr_coverage_fn import SrCoverageGuidance, SrCoverageInputBatch
 from armport.sr_target_exec import SrObservation
-from armport.sr_verify_fn import (SrFunctionBatchResult, SrFunctionCandidate,
-                                SrFunctionPage, SrFunctionVectorResult)
+from armport.sr_function_abi import SrFunctionPage
+from armport.sr_verify_fn import SrFunctionBatchResult, SrFunctionCandidate, SrFunctionVectorResult
 from tools import sr_function_pilot_run as pilot
 
 

@@ -2,11 +2,39 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
-from bisect import bisect_right, bisect_left
+from bisect import bisect_left, bisect_right
 from typing import Any
 
-from .extract_models import _Mapping, _Seed, _Symbol, _EntryPoint
+from .errors import DependencyError
+from .extract_models import _EntryPoint, _Mapping, _RelocationEvidence, _Seed, _Symbol
+
+
+_ARM_RELOCATION_NAMES = {
+    2: "R_ARM_ABS32",
+    21: "R_ARM_GLOB_DAT",
+    22: "R_ARM_JUMP_SLOT",
+    23: "R_ARM_RELATIVE",
+    38: "R_ARM_TARGET1",
+}
+
+
+_ARM_ATTRIBUTE_TAGS = {
+    "TAG_CPU_NAME",
+    "TAG_CPU_ARCH",
+    "TAG_CPU_ARCH_PROFILE",
+    "TAG_ARM_ISA_USE",
+    "TAG_THUMB_ISA_USE",
+    "TAG_FP_ARCH",
+    "TAG_ADVANCED_SIMD_ARCH",
+    "TAG_DIV_USE",
+    "TAG_MP_EXTENSION_USE",
+    "TAG_VIRTUALIZATION_USE",
+}
+
+
+_ARM_PROFILE_NAMES = {65: "application", 77: "microcontroller", 82: "realtime"}
 
 
 def sized_interior_entry_index(symbols, owners):
@@ -434,3 +462,266 @@ def _proven_plt_layout(
         if section_size == header + entry_count * entry
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+def _load_dependencies() -> tuple[Any, Any, tuple[Any, Any, Any]]:
+    try:
+        import capstone
+        from capstone import arm_const
+        from .elf_index import IndexedELFFile as ELFFile
+        from elftools.elf.relocation import RelocationSection
+        from elftools.elf.sections import SymbolTableSection
+    except ImportError as error:
+        raise DependencyError(
+            "scan requires capstone and pyelftools; install the armport package"
+        ) from error
+    return capstone, arm_const, (ELFFile, SymbolTableSection, RelocationSection)
+
+
+def _arm_architecture_contract(elf: Any) -> dict[str, Any]:
+    """Capture the ELF assumptions that constrain ARM instruction decoding."""
+
+    collected: dict[str, set[int | str]] = {}
+    attribute_sections = 0
+    parse_errors: list[str] = []
+    for section in elf.iter_sections():
+        if section.name != ".ARM.attributes" or not hasattr(
+            section, "iter_subsections"
+        ):
+            continue
+        attribute_sections += 1
+        try:
+            for subsection in section.iter_subsections():
+                header = getattr(subsection, "header", {})
+                vendor = (
+                    header.get("vendor_name") if hasattr(header, "get") else None
+                )
+                if vendor not in {"aeabi", None}:
+                    continue
+                for scope in subsection.iter_subsubsections():
+                    for attribute in scope.iter_attributes():
+                        tag = str(attribute.tag)
+                        if tag in _ARM_ATTRIBUTE_TAGS:
+                            collected.setdefault(tag, set()).add(attribute.value)
+        except Exception as error:  # pyelftools exposes several parser errors
+            parse_errors.append(type(error).__name__)
+
+    attributes: dict[str, int | str | list[int | str]] = {}
+    conflicts: list[str] = []
+    for tag, raw_values in sorted(collected.items()):
+        values = sorted(raw_values, key=lambda item: (str(type(item)), str(item)))
+        attributes[tag] = values[0] if len(values) == 1 else values
+        if len(values) > 1:
+            conflicts.append(tag)
+    profile = attributes.get("TAG_CPU_ARCH_PROFILE")
+    profile_name = (
+        _ARM_PROFILE_NAMES.get(profile, f"unknown:{profile}")
+        if isinstance(profile, int) and profile
+        else "unspecified"
+    )
+    return {
+        "schema_version": 1,
+        "machine": "EM_ARM",
+        "elf_class": 32,
+        "endianness": "little",
+        "e_flags": int(elf.header["e_flags"]),
+        "attribute_source": (
+            "aeabi_file_attributes" if attributes else "elf_header_only"
+        ),
+        "attribute_section_count": attribute_sections,
+        "attributes": attributes,
+        "attribute_conflicts": conflicts,
+        "attribute_parse_errors": sorted(set(parse_errors)),
+        "profile": profile_name,
+    }
+
+
+def _executable_sections(elf: Any) -> list[tuple[int, int, int, str]]:
+    result: list[tuple[int, int, int, str]] = []
+    for index, section in enumerate(elf.iter_sections()):
+        flags = int(section["sh_flags"])
+        if not flags & 0x4 or not int(section["sh_size"]):
+            continue
+        start = int(section["sh_addr"])
+        result.append((index, start, start + int(section["sh_size"]), section.name))
+    return result
+
+
+def _collect_address_relocations(
+    elf: Any, relocation_type: Any, symbol_table_type: Any
+) -> dict[int, _RelocationEvidence]:
+    """Collect address-space relocations without discarding symbol-less RELATIVE.
+
+    The older instruction map intentionally contains only named relocations in
+    one target section.  PIC/GOT proof also needs dynamic relocations whose
+    ``sh_info`` is zero and R_ARM_RELATIVE entries whose target is carried by
+    the in-place addend, so retain those facts in a separate exact catalog.
+    """
+
+    sections = list(elf.iter_sections())
+    allocated = [
+        (
+            index,
+            int(section["sh_addr"]),
+            int(section["sh_addr"]) + int(section["sh_size"]),
+            section,
+        )
+        for index, section in enumerate(sections)
+        if int(section["sh_flags"]) & 0x2 and int(section["sh_size"])
+    ]
+    result: dict[int, _RelocationEvidence] = {}
+    for relocation_section in sections:
+        if not isinstance(relocation_section, relocation_type):
+            continue
+        linked_symbols = elf.get_section(int(relocation_section["sh_link"]))
+        target_index = int(relocation_section["sh_info"])
+        fixed_target = (
+            elf.get_section(target_index)
+            if 0 < target_index < len(sections)
+            else None
+        )
+        for relocation in relocation_section.iter_relocations():
+            raw_offset = int(relocation["r_offset"])
+            if elf.header["e_type"] == "ET_REL":
+                if fixed_target is None:
+                    continue
+                address = int(fixed_target["sh_addr"]) + raw_offset
+                target = (
+                    target_index,
+                    int(fixed_target["sh_addr"]),
+                    fixed_target,
+                )
+            else:
+                address = raw_offset
+                containing = next(
+                    (item for item in allocated if item[1] <= address < item[2]),
+                    None,
+                )
+                if containing is None:
+                    continue
+                target = (containing[0], containing[1], containing[3])
+
+            symbol: str | None = None
+            symbol_value: int | None = None
+            symbol_type: str | None = None
+            symbol_index = int(relocation["r_info_sym"])
+            if symbol_index and isinstance(linked_symbols, symbol_table_type):
+                linked_symbol = linked_symbols.get_symbol(symbol_index)
+                candidate = linked_symbol.name
+                symbol = candidate or None
+                raw_value = int(linked_symbol["st_value"])
+                symbol_section = linked_symbol["st_shndx"]
+                symbol_value = raw_value
+                if elf.header["e_type"] == "ET_REL" and isinstance(
+                    symbol_section, int
+                ):
+                    symbol_value += int(
+                        elf.get_section(symbol_section)["sh_addr"]
+                    )
+                symbol_type = str(linked_symbol["st_info"]["type"])
+
+            addend: int | None
+            if relocation.is_RELA():
+                addend = int(relocation["r_addend"])
+            else:
+                section_offset = address - target[1]
+                target_data = target[2].data()
+                addend = (
+                    int.from_bytes(
+                        target_data[section_offset : section_offset + 4],
+                        "little",
+                        signed=False,
+                    )
+                    if 0 <= section_offset <= len(target_data) - 4
+                    else None
+                )
+
+            type_number = int(relocation["r_info_type"])
+            result[address] = _RelocationEvidence(
+                address=address,
+                type_number=type_number,
+                type_name=_ARM_RELOCATION_NAMES.get(
+                    type_number, f"R_ARM_{type_number}"
+                ),
+                symbol=symbol,
+                symbol_value=symbol_value,
+                symbol_type=symbol_type,
+                addend=addend,
+                target_section_index=target[0],
+                target_section=target[2].name,
+                target_section_offset=address - target[1],
+            )
+    return result
+
+
+def _collect_relocated_code_pointer_seeds(
+    elf: Any,
+    relocations: dict[int, _RelocationEvidence],
+) -> list[_Seed]:
+    """Recover exact internal code entries named by relocated pointer slots."""
+
+    executable = _executable_sections(elf)
+    seeds: set[tuple[int, int, bool, str]] = set()
+    for relocation in relocations.values():
+        if relocation.target_section.startswith(".rel"):
+            continue
+        raw_target: int | None = None
+        if relocation.type_name == "R_ARM_RELATIVE":
+            raw_target = relocation.addend
+        elif relocation.type_name in {"R_ARM_ABS32", "R_ARM_TARGET1"}:
+            if relocation.symbol_value is not None and relocation.symbol_type in {
+                "STT_FUNC",
+                "STT_NOTYPE",
+            }:
+                raw_target = relocation.symbol_value + (relocation.addend or 0)
+        elif relocation.type_name in {"R_ARM_GLOB_DAT", "R_ARM_JUMP_SLOT"}:
+            if relocation.symbol_value and relocation.symbol_type == "STT_FUNC":
+                raw_target = relocation.symbol_value
+        if raw_target is None or raw_target == 0:
+            continue
+        address = raw_target & ~1
+        containing = _section_containing(executable, address)
+        if containing is None or "plt" in containing[3].lower():
+            continue
+        if relocation.target_section in {
+            ".preinit_array",
+            ".init_array",
+            ".fini_array",
+        }:
+            source = f"initializer_relocation:{relocation.target_section}"
+        else:
+            source = f"relocated_code_pointer:{relocation.target_section}"
+        seeds.add((containing[0], address, bool(raw_target & 1), source))
+    return [
+        _Seed(
+            section_index=section_index,
+            address=address,
+            thumb=thumb,
+            source=source,
+        )
+        for section_index, address, thumb, source in sorted(seeds)
+    ]
+
+
+def _allocated_nonexecutable_ranges(elf: Any) -> list[tuple[int, int]]:
+    return sorted(
+        (
+            int(section["sh_addr"]),
+            int(section["sh_addr"])+int(section["sh_size"]),
+        )
+        for section in elf.iter_sections()
+        if int(section["sh_flags"]) & 0x2
+        and not int(section["sh_flags"]) & 0x4
+        and int(section["sh_size"])
+    )
+
+
+def _hidden_name(section: str, section_offset: int) -> str:
+    digest = hashlib.sha256(
+        f"{section}:{section_offset}".encode("utf-8")
+    ).hexdigest()[:12]
+    return f"hidden_{digest}"
+
+
+def _base_symbol_name(name: str) -> str:
+    return name.split("@", 1)[0]

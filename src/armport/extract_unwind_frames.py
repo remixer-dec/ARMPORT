@@ -2,6 +2,9 @@
 from bisect import bisect_right
 from dataclasses import dataclass
 
+from .extract_elf import _signed_prel31
+from .extract_instructions import _memory_width
+
 
 @dataclass(frozen=True)
 class UnwindLayout:
@@ -123,7 +126,6 @@ def linked_compact_unwind_programs(elf, executable_sections):
     """Index exact linked exidx entries, including bounded compact extab data."""
     if elf.header['e_type'] not in ('ET_DYN', 'ET_EXEC'):
         return {}
-    from .extract_elf import _signed_prel31
     sections = sorted(((int(s['sh_addr']), int(s['sh_size']), s) for s in elf.iter_sections()
         if int(s['sh_flags']) & 2 and not int(s['sh_flags']) & 4 and s['sh_type'] != 'SHT_NOBITS'),
         key=lambda item: (item[0], item[1]))
@@ -329,7 +331,6 @@ def a32_unwind_layout_matches(body, address, layout, known_states, control_facts
                 if arm.ARM_REG_SP in writes or arm.ARM_REG_PC in writes:
                     return False
                 # Explicit stack writes may target locals, never saved values.
-                from .extract_decode import _memory_width
                 for operand in ins.operands:
                     if operand.type != arm.ARM_OP_MEM or not operand.access & cs.CS_AC_WRITE:
                         continue

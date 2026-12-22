@@ -5,7 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
-from armport.sr_mod_object import ModObjectError, plan_builtin, companion_source, object_routes
+from armport.sr_mod_ast import ModObjectError
+from armport.sr_mod_object import plan_builtin, companion_source, object_routes
 from armport.sr_mod_types import resolve_type, resolve_signatures, bind_native_contract, compiler_probe
 from armport.sr_marshal import _HANDLE_ENUM
 from tests.configured_paths import MOD_CPP_DIR, available

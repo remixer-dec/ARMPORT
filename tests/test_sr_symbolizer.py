@@ -14,7 +14,7 @@ from elftools.elf.elffile import ELFFile
 
 from armport.errors import InputError
 from armport.cli import main as cli_main
-from armport.sr_function import _strip_instruction_map_sections
+from armport.sr_assembly import _strip_instruction_map_sections
 from armport.sr_symbolizer import (
     audit_product_instruction_map,
     load_symbolizer_artifact,

@@ -21,16 +21,12 @@ from armport.sr_target_fn import (
     SrTargetNativeEntry,
     build_native_function_target,
 )
-from armport.sr_verify_fn import (
-    SR_FUNCTION_INTERCEPT_FUNCTION,
-    SR_FUNCTION_INTERCEPT_IMPORT,
-    SR_FUNCTION_INTERCEPT_SENTINEL,
-    SR_FUNCTION_INTERCEPT_SVC,
-    SrFunctionBatch,
-    SrFunctionIntercept,
+from armport.sr_function_abi import (
+    SR_FUNCTION_INTERCEPT_FUNCTION, SR_FUNCTION_INTERCEPT_IMPORT,
+    SR_FUNCTION_INTERCEPT_SENTINEL, SR_FUNCTION_INTERCEPT_SVC, SrFunctionIntercept,
     SrFunctionPage,
-    encode_function_batch,
 )
+from armport.sr_verify_fn import SrFunctionBatch, encode_function_batch
 from tools.sr_function_worker_canary import (
     FUNCTION_PAGE,
     HEAP,

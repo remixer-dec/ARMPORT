@@ -9,7 +9,7 @@ from unittest.mock import patch
 from armport.errors import InputError
 from armport.io import stable_digest, write_json, write_jsonl
 from armport.sr_contract import SR_CONTRACT_ID
-from armport.sr_function import EmitLibrary
+from armport.sr_program import EmitLibrary
 from armport.sr_ledger import LedgerLibrary, join_tiers
 from armport.sr_ledger_d import DCampaign, load_d_campaign, validate_run_build_binding
 from armport.sr_verify_fn import SrFunctionCandidate, function_evidence_record, pilot_promotion_report

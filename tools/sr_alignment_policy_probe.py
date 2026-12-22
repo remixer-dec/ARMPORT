@@ -18,7 +18,8 @@ from armport.sr_device_oracle import SrOraclePage
 from armport.sr_qualify import SrOracleHttpClient, SrQualificationCase, compare_observations
 from armport.sr_template_core import TemplateInstance
 from armport.sr_vectors import SrMemoryVectorProfile, NativeVectorGenerator, build_native_vector_generator
-from armport.sr_verify_fn import SrFunctionHttpClient, SrFunctionIntercept, SR_FUNCTION_INTERCEPT_SENTINEL
+from armport.sr_function_abi import SrFunctionIntercept, SR_FUNCTION_INTERCEPT_SENTINEL
+from armport.sr_verify_fn import SrFunctionHttpClient
 if __package__:
     from .sr_function_worker_canary import HEAP, SENTINEL, batch
 else:

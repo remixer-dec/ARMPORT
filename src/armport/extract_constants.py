@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .extract_instructions import _memory_width
+
 
 class PathConstants:
     def __init__(self, capstone: Any, arm: Any, body: bytes, start: int):
@@ -16,7 +18,6 @@ class PathConstants:
         Unknown definitions poison facts; predicated writes retain both old
         and new values. A bounded set is a precision limit, never a guess.
         """
-        from .extract_decode import _memory_width
 
         ins, arm = instruction, self.arm
         if not self.regs:

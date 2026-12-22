@@ -11,7 +11,7 @@ from armport.io import read_jsonl, write_json
 from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases
 from armport.progress_reporting import ProgressReporter
 from armport.sr_f_tier import build_publication_plans, publish_f_tier
-from armport.sr_function import EmitLibrary
+from armport.sr_program import EmitLibrary
 
 
 

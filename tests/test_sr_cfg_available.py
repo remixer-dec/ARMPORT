@@ -12,6 +12,7 @@ from armport.sr_engine_lowering import lower_regions
 from armport.sr_engine_ir import Lowering
 from armport.sr_engine_outline import _relax_guarded_branches
 from armport.sr_engine_values import reuse_region_constants, materialize_constant
+from armport.sr_a64 import parse
 from armport.sr_instruction_optimizer import _signed_accumulate, optimize_instruction
 from armport.sr_range_optimizer import count_instructions
 from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage,
@@ -91,14 +92,16 @@ class AvailableContracts(unittest.TestCase):
 
     def test_wide_accumulate_requires_dead_temporary_and_independent_product_home(self):
         source = ('smull x4, w5, w6', 'sxtw x5, w7', 'add x4, x4, x5')
-        self.assertEqual(_signed_accumulate(source, 0, set()),
-                         ('sxtw x4, w7', 'smaddl x4, w5, w6, x4'))
-        self.assertIsNone(_signed_accumulate(source, 0, {5}))
+        def fuse(lines, live):
+            fused = _signed_accumulate([parse(line) for line in lines], 0, live)
+            return fused and tuple(inst.text for inst in fused)
+        self.assertEqual(fuse(source, set()), ('sxtw x4, w7', 'smaddl x4, w5, w6, x4'))
+        self.assertIsNone(fuse(source, {5}))
         for near in (('smull x4, w4, w6', *source[1:]),
                      (source[0], 'sxtw x5, w4', source[2]),
                      (source[0], source[1], 'adds x4, x4, x5'),
                      (source[0], 'uxtw x5, w7', source[2])):
-            self.assertIsNone(_signed_accumulate(near, 0, set()))
+            self.assertIsNone(fuse(near, set()))
 
     def test_branch_relaxation_preserves_target_and_requires_private_skip(self):
         target = '.Lsr_promoted_00001004'

@@ -2,9 +2,56 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
-from .extract_runtime import RuntimeLayoutRegion, RuntimeStateProof
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeLayoutRegion:
+    """One compiler mapping-symbol span in an exact runtime function match."""
+
+    offset: int
+    size: int
+    kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeStateProof:
+    mode: str
+    section_index: int
+    section_offset: int
+    archive_sha256: str
+    member: str
+    reference_section: int
+    reference_offset: int
+    symbol: str
+    size: int
+    method: str = "runtime_object_link_replay_v1"
+    # Layout is decode metadata, not part of the established serialized state
+    # proof.  Keeping it out of equality and to_dict preserves existing packet
+    # and cache identities while allowing a validated object correspondence to
+    # classify otherwise unreachable bytes.
+    layout_regions: tuple[RuntimeLayoutRegion, ...] = field(
+        default=(), compare=False, hash=False, repr=False
+    )
+
+    @property
+    def sort_key(self):
+        return (self.archive_sha256, self.member, self.reference_section, self.reference_offset, self.symbol)
+
+    def to_dict(self):
+        return {
+            "mode": self.mode,
+            "section_index": self.section_index,
+            "section_offset": self.section_offset,
+            "archive_sha256": self.archive_sha256,
+            "member": self.member,
+            "reference_section": self.reference_section,
+            "reference_offset": self.reference_offset,
+            "symbol": self.symbol,
+            "size": self.size,
+            "method": self.method,
+        }
 
 
 @dataclass(slots=True, frozen=True)
@@ -137,3 +184,11 @@ class _RelocationEvidence:
 
 class _DecodeRejected(Exception):
     pass
+
+
+def _inferred_zero_sized_symbol_extent(symbol: _Symbol) -> bool:
+    return (
+        symbol.identity_source == "symbol"
+        and symbol.boundary_source == "next_entry_point"
+        and "zero_sized_symbol" in symbol.seed_sources
+    )

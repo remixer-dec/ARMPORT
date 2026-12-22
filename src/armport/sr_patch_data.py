@@ -14,7 +14,7 @@ from elftools.elf.relocation import RelocationSection
 
 from .errors import InputError
 from .io import read_json, sha256_file, stable_digest
-from .sr_ledger import require_identity
+from .io import require_identity
 
 
 @dataclass(frozen=True)
