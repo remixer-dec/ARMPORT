@@ -50,6 +50,16 @@ class StoreAbortContractTests(unittest.TestCase):
                     self.assertEqual(len(compare_function_results(left,right)),1)
                     self.assertEqual(len(left.final.memory_delta),1) # evidence remains immutable
 
+    def test_structure_lanes_and_register_post_increment_bound_the_unknown_span(self):
+        for instruction, size in (('vst3.8 {d0, d1, d2}, [r0], r1', 24), ('vst4.16 {d1, d3, d5, d7}, [r0]!', 32),
+                ('vst1.32 {d16, d17}, [r0], r1', 16), ('vst4.8 {d0[7], d1[7], d2[7], d3[7]}, [r0]!', 4),
+                ('vst3.32 {d0[1], d2[1], d4[1]}, [r0]', 12)):
+            with self.subTest(instruction=instruction):
+                batch,left,right=self.fixture(instruction,available=3)
+                contract=neon_store_abort_contract(batch,left.final,isa='A32')
+                self.assertEqual((contract.start,contract.end),(HEAP+4093,HEAP+4093+size))
+                self.assertEqual(self.compare(batch,left,right),())
+
     def test_memory_before_after_and_on_readonly_page_remains_exact(self):
         batch,left,right=self.fixture()
         for address in (HEAP+4096-13,HEAP+4096,HEAP+8192,HEAP+7):

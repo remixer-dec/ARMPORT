@@ -1,3 +1,12 @@
+# NEON structure memory and arithmetic; a wrong cached register — 2026-12-22
+
+- Packages 4 and 5 of `docs/SR_ISA_COVERAGE_PLAN.md`. New `sr_templates_neon` lowers `vld1`–`vld4`/`vst1`–`vst4` in every list, lane, spacing, alignment and base-update form, and the NEON operations listed there in all their shapes. The decoder and the GNU cross-check cover the same forms. On the 24 sample libraries coverage goes from 99.89% to 99.985%, and functions with a gap from 273 to 72.
+- `sr_engine_lanes`: the scalar register allocator could cache a copied value as "the low lane of guest vector n" and keep using it after that vector was overwritten. `vmov.f32 s20, s16; vmla.f32 s16, …; vmla.f32 s20, …` could read the new `s16`. The entry is now dropped on any overlapping write. Comparing emissions with and without the fix, code changes in 8 UE3 functions (among them `AActor::physWalking` and `RenderBloom`) and 1 MBExp function (`Missile::stick_to_mission_object`). The DMTest `20261221-v4` emission contains the wrong code, and its forward campaign reported no difference in those functions.
+- Forms that were wrong before and are fixed: signed and 64-bit D `vshr`, `vceq.f32`, `vclt.f32 #0`, vector `vmls.f32`, `vmov.i64`, `vmov.f32` to a D register, Thumb one-lane `vld1`/`vst1`, `vld2.32`/`vst2.32` of four registers from an odd one. The template text of DMTest's 230,018 distinct instructions is unchanged; one of Warband's changes (`vshr.u64` on Q registers, now one instruction instead of three).
+- The store-abort contract covers `vst3`/`vst4`, one-lane stores and register post-increment. `legacy_two_lane_alignment` is gone, because the decoder now accepts those forms. FP qualification plans include all structure memory.
+- No carry-over change is defined for this commit: the next emission re-emits every function.
+- Tests: `test_sr_templates_neon` (every family against unicorn in both ISAs, saturation, conditions, faults), allocator copies in `test_sr_allocation_continuity`, GNU agreement and UNDEFINED neighbours in `test_sr_decode`. Not run on the ARM32 device.
+
 # One parsed A64 instruction, and smaller modules — 2026-12-22
 
 - The passes that rewrite emitted assembly each matched instruction text with their own regular expressions. They now share `sr_a64.parse`, and `sr_a64.instruction_facts` is the only place that states register effects.

@@ -274,7 +274,8 @@ def _flatten(decoded: Decoded, operands: list[Any]) -> list[Any]:
                 count = operand.count
             flat.extend(VReg(operand.kind, operand.first + index) for index in range(count))
         elif isinstance(operand, ElementList):
-            if operand.lane is None:
+            # Capstone gives all-lanes lists as plain registers.
+            if operand.lane is None or operand.lane < 0:
                 flat.extend(VReg("d", value) for value in operand.regs)
             else:
                 flat.extend(Scalar(value, operand.lane) for value in operand.regs)
@@ -361,6 +362,10 @@ def _normalize_sr(decoded: Decoded, capstone: Decoded) -> Decoded:
             operand = replace(operand, imm=0)
         if isinstance(operand, Mem) and operand.imm == 0 and operand.reg is None:
             operand = replace(operand, add=True)
+        if isinstance(operand, Mem) and operand.reg is not None and any(
+                isinstance(value, ElementList) for value in decoded.operands):
+            # Capstone gives the register post-increment as a post-index operand.
+            operand = replace(operand, index=False)
         normalized_memory.append(operand)
     return replace(decoded, mnemonic=mnemonic, operands=tuple(normalized_memory), variant="",
                    cond=None if decoded.cond == "al" else decoded.cond,

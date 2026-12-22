@@ -27,8 +27,11 @@ from .sr_template_core import (
 from .sr_templates_int import _decode
 from .sr_decode import Mem, Reg, SysReg, UnsupportedEncoding
 from .sr_decode_types import VReg
-from .sr_fp_status_asm import fp_status_lines, restore_guest_fpscr
-from .sr_memory_alignment import memory_alignment_guard, structure_memory_alignment
+from .sr_fp_status_asm import (
+    fp_status_lines, neon_fpcr_enter, neon_fpcr_leave, restore_guest_fpscr,
+)
+from .sr_memory_alignment import memory_alignment_guard
+from .sr_templates_neon import NEON_MNEMONICS, emit_neon
 from .sr_templates_mem import (
     _add_signed,
     _guest_destination_name,
@@ -48,7 +51,6 @@ _ACCUMULATE = frozenset({"vmla", "vmls", "vnmla", "vnmls", "vfma", "vfms"})
 _COMPARE = frozenset({"vcmp", "vcmpe"})
 _SCALAR_MEMORY = frozenset({"vldr", "vstr"})
 _MULTI_MEMORY = frozenset({"vldmia", "vldmdb", "vstmia", "vstmdb", "vpush", "vpop"})
-_STRUCTURE_MEMORY = frozenset({"vld1", "vld2", "vst1", "vst2"})
 _NEON_SIMPLE = frozenset({
     "vand", "vbic", "vceq", "vclt", "vext", "vmovl", "vmovn", "vmvn",
     "vorr", "vrev64", "vshr",
@@ -56,7 +58,7 @@ _NEON_SIMPLE = frozenset({
 
 FP_MNEMONICS = tuple(sorted(
     _SCALAR_ARITHMETIC | _ACCUMULATE | _COMPARE | _SCALAR_MEMORY |
-    _MULTI_MEMORY | _STRUCTURE_MEMORY | _NEON_SIMPLE |
+    _MULTI_MEMORY | _NEON_SIMPLE | NEON_MNEMONICS |
     {"vcvt", "vcvtr", "vdup", "vmov", "vmrs", "vmsr"}
 ))
 
@@ -74,6 +76,15 @@ def fp_template_registry() -> TemplateRegistry:
 
 def emit_fp(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
     """Lower one supported VFP/NEON instance and trap every near miss."""
+
+    result = _emit_scalar_or_simple(instance, context)
+    if result.trap_code == "SR_UNSUPPORTED_INSTANCE" and result.internal_error is None:
+        return emit_neon(instance, context) or result
+    return result
+
+
+def _emit_scalar_or_simple(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
+    """Lower scalar VFP and the NEON shapes that read Capstone detail."""
 
     family = str(instance.form_key.get("base_mnemonic", "")).lower()
     if family in {"vmrs", "vmsr"}:
@@ -121,8 +132,6 @@ def emit_fp(instance: TemplateInstance, context: TemplateContext) -> TemplateRes
             result = _emit_duplicate(decoded, instance, context)
         elif family in _MULTI_MEMORY:
             result = _emit_multi_memory(decoded, instance, context)
-        elif family in _STRUCTURE_MEMORY:
-            result = _emit_structure_memory(decoded, instance, context)
         elif family in _NEON_SIMPLE:
             result = _emit_neon(decoded, instance, context)
         else:
@@ -290,47 +299,6 @@ def _decode_vdup_element_lane(
     return bits, lane, destination_name, f"d{source}"
 
 
-def _is_structure_lane_encoding(instance: TemplateInstance) -> bool:
-    word = _a32_word(instance)
-    return word is not None and word & 0xFF90_0000 == 0xF480_0000
-
-
-def _decode_structure_lane(
-    instance: TemplateInstance, mnemonic: str,
-) -> tuple[int, int, tuple[str, ...]] | None:
-    """Decode VLD/VST one-lane structure forms, including encoded alignment."""
-
-    word = _a32_word(instance)
-    if word is None or word & 0xFF90_0000 != 0xF480_0000:
-        return None
-    load = bool(word & (1 << 21))
-    if load != mnemonic.startswith("vld"):
-        return None
-    structure = (word >> 8) & 3
-    expected_structure = {"vld1": 0, "vst1": 0, "vld2": 1, "vst2": 1}.get(mnemonic)
-    if expected_structure is None or structure != expected_structure:
-        return None
-    size = (word >> 10) & 3
-    if size == 3:
-        return None
-    bits = 8 << size
-    selector = (word >> 4) & 0xF
-    lane_shift = {8: 1, 16: 2, 32: 3}[bits]
-    lane = selector >> lane_shift
-    alignment = selector & ((1 << lane_shift) - 1)
-    allowed_alignment = {
-        (0, 8): {0}, (0, 16): {0, 1}, (0, 32): {0, 3},
-        (1, 8): {0, 1}, (1, 16): {0, 1}, (1, 32): {0, 1},
-    }
-    if alignment not in allowed_alignment[(structure, bits)]:
-        return None
-    first = (((word >> 22) & 1) << 4) | ((word >> 12) & 0xF)
-    count = structure + 1
-    if first + count > 32:
-        return None
-    return bits, lane, tuple(f"d{first + offset}" for offset in range(count))
-
-
 def _extract_scalar(name: str, scratch: int) -> tuple[str, ...]:
     return fp_lane_extract(name, f"v{scratch}")
 
@@ -467,11 +435,11 @@ def _emit_arithmetic(
         if right is None:
             return None
         operation = {"vadd": "fadd", "vsub": "fsub", "vmul": "fmul"}[decoded.mnemonic]
-        lines = [*_neon_fpcr_enter(), *right_lines,
+        lines = [*neon_fpcr_enter(), *right_lines,
                  f"{operation} v18.4s, v{names[1][1:]}.4s, {right}"]
         lines.extend(_insert_vector(names[0], 18) or ())
         lines.extend(fp_status_lines())
-        lines.extend(_neon_fpcr_leave())
+        lines.extend(neon_fpcr_leave())
         return _result(lines, reads=set(names[1:]), writes={names[0], "fpscr"})
 
     if decoded.mnemonic == "vadd" and suffix == "i32":
@@ -505,23 +473,6 @@ def _emit_scalar_arithmetic(mnemonic, names, suffix):
     return _result(lines, reads=set(names[1:]), writes={names[0], "fpscr"})
 
 
-def _neon_fpcr_enter() -> tuple[str, ...]:
-    return (
-        "mrs x14, fpcr",
-        "movz w11, #0",
-        "movk w11, #0x03c0, lsl #16",
-        "bic w12, w14, w11",
-        "movz w13, #0",
-        "movk w13, #0x0300, lsl #16",
-        "orr w12, w12, w13",
-        "msr fpcr, x12",
-    )
-
-
-def _neon_fpcr_leave() -> tuple[str, ...]:
-    return ("msr fpcr, x14",)
-
-
 def _emit_accumulate(
     decoded: Any, instance: TemplateInstance,
 ) -> TemplateResult | None:
@@ -532,6 +483,8 @@ def _emit_accumulate(
     names = [str(_reg_name(ins, item)) for item in operands]
     kind = "s" if _suffix(decoded) == "f32" else "d"
     if _suffix(decoded) == "f32" and names[0].startswith("q") and names[1].startswith("q"):
+        if decoded.mnemonic == "vmls":
+            return None  # sr_templates_neon: the vector FNMUL does not exist.
         if names[2].startswith("d"):
             encoded = _decode_neon_scalar_f32_lane(instance)
             if encoded is None or tuple(names) != encoded[:3]:
@@ -539,7 +492,7 @@ def _emit_accumulate(
         right_lines, right = _neon_f32_operand(instance, names[2], 18)
         if right is None:
             return None
-        lines = [*_neon_fpcr_enter(), f"mov v16.16b, v{names[0][1:]}.16b",
+        lines = [*neon_fpcr_enter(), f"mov v16.16b, v{names[0][1:]}.16b",
                  f"mov v17.16b, v{names[1][1:]}.16b", *right_lines]
         if decoded.mnemonic in {"vfma", "vfms"}:
             operation = "fmla" if decoded.mnemonic == "vfma" else "fmls"
@@ -552,7 +505,7 @@ def _emit_accumulate(
                           "fadd v20.4s, v16.4s, v19.4s"))
         lines.extend((_insert_vector(names[0], 20) or ()))
         lines.extend(fp_status_lines())
-        lines.extend(_neon_fpcr_leave())
+        lines.extend(neon_fpcr_leave())
         return _result(lines, reads=set(names), writes={names[0], "fpscr"})
     if any(_scalar_shape(name) is None or name[0] != kind for name in names):
         return None
@@ -647,10 +600,10 @@ def _emit_convert(decoded: Any, context: TemplateContext) -> TemplateResult | No
         ("f32", "s32"), ("f32", "u32"),
     }:
         operation = "scvtf" if source_type == "s32" else "ucvtf"
-        lines = [*_neon_fpcr_enter(), f"{operation} v18.4s, v{source[1:]}.4s"]
+        lines = [*neon_fpcr_enter(), f"{operation} v18.4s, v{source[1:]}.4s"]
         lines.extend(_insert_vector(destination, 18) or ())
         lines.extend(fp_status_lines())
-        lines.extend(_neon_fpcr_leave())
+        lines.extend(neon_fpcr_leave())
         return _result(lines, reads={source}, writes={destination, "fpscr"})
 
     if _scalar_shape(destination) is None or _scalar_shape(source) is None:
@@ -732,7 +685,8 @@ def _emit_move(decoded: Any, instance: TemplateInstance, context: TemplateContex
             reads={core_name}, writes={vector_name},
         )
 
-    if len(operands) == 2 and names[0] and _scalar_shape(names[0]) is not None and _is_fp(operands[1]):
+    if len(operands) == 2 and names[0] and _scalar_shape(names[0]) is not None and _is_fp(operands[1])\
+            and suffix == ("f32" if names[0].startswith("s") else "f64"):
         bits = 32 if names[0].startswith("s") else 64
         value = struct.unpack("<I" if bits == 32 else "<Q", struct.pack("<f" if bits == 32 else "<d", float(operands[1].fp)))[0]
         scratch = 's16' if bits == 32 else 'd16'
@@ -779,6 +733,8 @@ def _emit_move(decoded: Any, instance: TemplateInstance, context: TemplateContex
 
     if len(operands) == 2 and names[0] and _vector_shape(names[0]) and (_is_imm(operands[1]) or _is_fp(operands[1])):
         bits = _datatype_bits(decoded, default=32)
+        if bits == 64:
+            return None  # Capstone truncates the immediate; see sr_templates_neon.
         value = int(operands[1].imm) if _is_imm(operands[1]) else struct.unpack("<I", struct.pack("<f", float(operands[1].fp)))[0]
         arrangement = _arrangement(names[0], bits)
         if arrangement is None:
@@ -933,117 +889,20 @@ def _emit_multi_memory(decoded: Any, instance: TemplateInstance, context: Templa
     return _result(lines, reads=reads, writes=writes, memory="read" if load else "write")
 
 
-def _emit_structure_memory(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
-    ins = decoded.instruction
-    operands = list(ins.operands)
-    memory_index = next((i for i, item in enumerate(operands) if _is_mem(item)), -1)
-    if memory_index <= 0 or memory_index != len(operands) - 1:
-        return None
-    registers = operands[:memory_index]
-    capstone_names = [str(_reg_name(ins, item)) for item in registers if _is_reg(item)]
-    if len(capstone_names) != len(registers) or any(not name.startswith("d") for name in capstone_names):
-        return None
-    memory = operands[memory_index]
-    base_name = ins.reg_name(memory.mem.base).lower()
-    base_lines, base = _core_source(base_name, instance, context, "w6")
-    base_destination = _guest_destination_name(base_name, context)
-    if base is None or bool(ins.writeback) and base_destination is None:
-        return None
-    lane_form = _is_structure_lane_encoding(instance)
-    lane_descriptor = _decode_structure_lane(instance, decoded.mnemonic) if lane_form else None
-    if lane_form and lane_descriptor is None:
-        return None
-    if lane_descriptor is not None:
-        element_bits, lane, names_tuple = lane_descriptor
-        names = list(names_tuple)
-        if capstone_names != names:
-            return None
-    else:
-        element_bits = _datatype_bits(decoded)
-        lane = -1
-        names = capstone_names
-    if decoded.mnemonic in {"vld2", "vst2"} and lane < 0 and (element_bits != 32 or len(names) != 4):
-        return None
-    transfer = len(names) * (element_bits // 8) if lane >= 0 else len(names) * 8
-    load = decoded.mnemonic.startswith("vld")
-    try:
-        if lane_descriptor is not None:
-            # The lane descriptor above independently validates all selector
-            # bits, including the supported vld2/vst2 lane forms not admitted
-            # by the AD-1 general decoder. A nonzero hint aligns the complete
-            # single-lane structure, not each individual element.
-            word = _a32_word(instance)
-            assert word is not None
-            lane_shift = {8: 1, 16: 2, 32: 3}[element_bits]
-            hint = (word >> 4) & ((1 << lane_shift) - 1)
-            alignment = transfer if hint else 1
-        else:
-            alignment = structure_memory_alignment(instance.encoding, instance.isa, decoded.mnemonic)
-    except (UnsupportedEncoding, ValueError):
-        return None
-    lines = [*base_lines, "add x12, x28, " + base + ", uxtw",
-             *memory_alignment_guard(alignment, context)]
-    if lane >= 0:
-        scalar = {8: "b", 16: "h", 32: "s", 64: "d"}[element_bits]
-        for offset, name in enumerate(names):
-            vector_lane = _vector_lane(name, lane, element_bits)
-            if vector_lane is None:
-                return None
-            width, vector, index = vector_lane
-            address = f"[x12, #{offset * (element_bits // 8)}]"
-            if load:
-                lines.extend((f"ldr {scalar}16, {address}", f"mov v{vector}.{width}[{index}], v16.{width}[0]"))
-            else:
-                lines.extend((f"mov v16.{width}[0], v{vector}.{width}[{index}]", f"str {scalar}16, {address}"))
-    elif decoded.mnemonic in {"vld1", "vst1"}:
-        for index, name in enumerate(names):
-            if load:
-                lines.extend((f"ldr d16, [x12, #{index * 8}]", *(_insert_vector(name, 16) or ())))
-            else:
-                extracted = _extract_vector(name, 16)
-                if extracted is None:
-                    return None
-                lines.extend((*extracted[0], f"str d16, [x12, #{index * 8}]"))
-    else:
-        first_pair = names[:2]
-        second_pair = names[2:]
-        if any(int(pair[1:]) + 1 != int(group[1][1:]) for pair, group in ((first_pair[0], first_pair), (second_pair[0], second_pair))):
-            return None
-        if load:
-            lines.append("ld2 {v16.4s, v17.4s}, [x12]")
-            for name, scratch in zip(names, (16, 16, 17, 17), strict=True):
-                half = int(name[1:]) & 1
-                vector, lane_index = divmod(int(name[1:]), 2)
-                lines.append(f"mov v{vector}.d[{lane_index}], v{scratch}.d[{half}]")
-        else:
-            for name, scratch in zip(names, (16, 16, 17, 17), strict=True):
-                vector, lane_index = divmod(int(name[1:]), 2)
-                half = int(name[1:]) & 1
-                lines.append(f"mov v{scratch}.d[{half}], v{vector}.d[{lane_index}]")
-            lines.append("st2 {v16.4s, v17.4s}, [x12]")
-    if bool(ins.writeback):
-        lines.extend(_add_signed(str(base_destination), base, transfer))
-    reads = {base_name}
-    writes = set(names) if load else set()
-    if not load:
-        reads.update(names)
-    if bool(ins.writeback):
-        writes.add(base_name)
-    return _result(lines, reads=reads, writes=writes, memory="read" if load else "write")
-
-
 def _emit_neon(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
     del instance, context
     ins = decoded.instruction
     operands = list(ins.operands)
     names = [_reg_name(ins, item) if _is_reg(item) else None for item in operands]
     bits = _datatype_bits(decoded, default=8)
+    # sr_templates_neon lowers float compares, signed shifts and 64-bit elements.
+    floating = _suffix(decoded).startswith("f")
 
     if decoded.mnemonic in {"vand", "vorr"} and len(names) == 3 and all(names):
         return _emit_vector_binary([str(item) for item in names], "and" if decoded.mnemonic == "vand" else "orr", 8)
-    if decoded.mnemonic == "vceq" and len(names) == 3 and all(names):
+    if decoded.mnemonic == "vceq" and len(names) == 3 and all(names) and not floating:
         return _emit_vector_binary([str(item) for item in names], "cmeq", bits)
-    if decoded.mnemonic == "vclt" and len(operands) == 3 and names[0] and names[1] and _is_imm(operands[2]) and int(operands[2].imm) == 0:
+    if decoded.mnemonic == "vclt" and not floating and len(operands) == 3 and names[0] and names[1] and _is_imm(operands[2]) and int(operands[2].imm) == 0:
         return _emit_vector_unary(str(names[0]), str(names[1]), "cmlt", bits, immediate_zero=True)
     if decoded.mnemonic == "vmvn" and len(operands) == 2 and names[0]:
         if names[1]:
@@ -1080,7 +939,7 @@ def _emit_neon(decoded: Any, instance: TemplateInstance, context: TemplateContex
         return _result(lines, reads={left, right}, writes={destination})
     if decoded.mnemonic == "vrev64" and len(names) == 2 and all(names):
         return _emit_vector_unary(str(names[0]), str(names[1]), "rev64", bits)
-    if decoded.mnemonic == "vshr" and len(operands) == 3 and names[0] and names[1] and _is_imm(operands[2]):
+    if decoded.mnemonic == "vshr" and _suffix(decoded).startswith("u") and bits < 64 and len(operands) == 3 and names[0] and names[1] and _is_imm(operands[2]):
         return _emit_vector_unary(str(names[0]), str(names[1]), "ushr", bits, immediate=int(operands[2].imm))
     if decoded.mnemonic == "vmovl" and len(names) == 2 and all(names):
         destination, source = str(names[0]), str(names[1]); extracted = _extract_vector(source, 17)

@@ -933,7 +933,7 @@ class SrB3PreparationTests(unittest.TestCase):
                 with self.assertRaises(InputError):
                     source_fault_alignments(packet, 0x1000, page_contents=contents)
 
-    def test_legacy_two_lane_alignment_generalizes_without_decoder_admission(self) -> None:
+    def test_two_lane_structure_alignment_covers_every_size_and_register(self) -> None:
         for load in (False, True):
             for size in range(3):
                 for first in (0, 5, 16, 30):
@@ -952,7 +952,7 @@ class SrB3PreparationTests(unittest.TestCase):
         packet = {"source_isa": "arm", "instructions": [
             {"mnemonic": "vld2", "offset": 0, "size": 4},
         ]}
-        for word in (0xF4A3092F, 0xF4E3F90F, 0xF4A30D0F):
+        for word in (0xF4A3092F, 0xF4E3F90F, 0xF4A30DCF):
             with self.assertRaises(InputError):
                 source_fault_alignments(packet, 0x1000,
                     page_contents={0x1000: word.to_bytes(4, "little") + bytes(4092)})

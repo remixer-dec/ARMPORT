@@ -62,6 +62,15 @@ def rewrite_scalar_instruction(lines):
     return rewrite_scalar_region(lines, cache, tuple(range(16, 32)))
 
 
+def _reads_through(register, kind, home):
+    """True when writing ``home`` changes a ``kind`` value cached in ``register``.
+
+    A cached register below 16 is not a copy: it names the low lane of that
+    guest vector, which each write-through store updates.
+    """
+    return register < 16 and _overlap((register, kind, 0), home)
+
+
 def future_home_uses(fragments):
     """Next reads of the current values, stopping at overlapping writes.
 
@@ -151,7 +160,9 @@ def rewrite_scalar_region(lines, cache, pool, *, fixed_homes=None, diagnostics=N
                     temporaries[destination] = view[0]
                     removed += 1
                     continue
-                if home in cache:
+                if home in cache and not any(
+                        step[0] == 'insert' and _reads_through(cache[home], home[1], step[3])
+                        for step in steps[position+1:last_use.get(destination, position)]):
                     temporaries[destination] = cache[home]
                     removed += 1
                     continue
@@ -254,7 +265,8 @@ def rewrite_scalar_region(lines, cache, pool, *, fixed_homes=None, diagnostics=N
                 rewritten.append(substitute_registers(line, rename))
             if kind == 'insert':
                 for alias in list(cache):
-                    if _overlap(alias, home):
+                    if (_overlap(alias, home)
+                            or view is None and _reads_through(cache[alias], alias[1], home)):
                         del cache[alias]
                 cache[home] = (view[0] if view is not None and view[1] == 0
                                else temporaries[reads[0]])

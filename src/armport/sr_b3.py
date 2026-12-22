@@ -15,7 +15,6 @@ from .errors import InputError
 from .sr_engine_observation import observation_records
 from .io import read_json, read_jsonl
 from .sr_decode import Mem, UnsupportedEncoding, decode
-from .sr_memory_alignment import legacy_two_lane_alignment
 from .sr_function_abi import (
     SR_FUNCTION_INTERCEPT_FUNCTION, SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN,
     SR_FUNCTION_INTERCEPT_IMPORT, SR_FUNCTION_INTERCEPT_IMPORT_NORETURN,
@@ -905,15 +904,7 @@ def source_fault_alignments(
             try:
                 decoded = decode(isa, content[index:index + size], guest_pc)
             except UnsupportedEncoding as failure:
-                try:
-                    alignment = legacy_two_lane_alignment(
-                        content[index:index + size], isa, mnemonic,
-                    )
-                except ValueError:
-                    raise InputError("SR_FUNCTION_ALIGNMENT: source encoding is unsupported") from failure
-                if alignment > 1:
-                    values[guest_pc] = alignment
-                continue
+                raise InputError("SR_FUNCTION_ALIGNMENT: source encoding is unsupported") from failure
             mnemonic = decoded.mnemonic
             if mnemonic not in _NEON_STRUCTURE_MEMORY:
                 raise InputError("SR_FUNCTION_ALIGNMENT: source instruction differs")

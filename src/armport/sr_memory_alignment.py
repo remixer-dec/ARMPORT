@@ -35,30 +35,6 @@ def structure_memory_alignment(encoding: bytes, isa: str, mnemonic: str) -> int:
     return alignment
 
 
-def legacy_two_lane_alignment(encoding: bytes, isa: str, mnemonic: str) -> int:
-    """Classify the legacy A32 two-structure lane shape, without AD-1 admission.
-
-    AD-1 deliberately excludes this shape; the legacy product supports it.
-    This checks its complete size/index/alignment selector directly and does
-    not change the decoder, translation admission, or the native reference.
-    """
-    if isa != "A32" or len(encoding) != 4 or mnemonic not in {"vld2", "vst2"}:
-        raise ValueError("unsupported legacy lane shape")
-    word = int.from_bytes(encoding, "little")
-    if (word & 0xFF90_0000 != 0xF480_0000
-            or bool(word & (1 << 21)) != (mnemonic == "vld2")
-            or (word >> 8) & 3 != 1):
-        raise ValueError("legacy lane encoding differs")
-    size = (word >> 10) & 3
-    first = (((word >> 22) & 1) << 4) | ((word >> 12) & 15)
-    if size == 3 or first == 31 or (word >> 16) & 15 == 15:
-        raise ValueError("invalid legacy lane operands")
-    hint = (word >> 4) & ((1 << (size + 1)) - 1)
-    if hint not in {0, 1}:
-        raise ValueError("invalid legacy lane alignment selector")
-    return (2 << size) if hint else 1
-
-
 def word_alignment_check(insts, at=0):
     """(register number, label) of a complete word check of x12 at ``at``, or None.
 

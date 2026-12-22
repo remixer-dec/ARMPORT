@@ -26,3 +26,22 @@ def fp_status_lines() -> tuple[str, ...]:
         "orr w12, w12, w11",
         "str w12, [x15, #0]",
     )
+
+
+def neon_fpcr_enter() -> tuple[str, ...]:
+    """Select the Advanced SIMD standard FPSCR value; x14 keeps the guest mode."""
+
+    return (
+        "mrs x14, fpcr",
+        "movz w11, #0",
+        "movk w11, #0x03c0, lsl #16",
+        "bic w12, w14, w11",
+        "movz w13, #0",
+        "movk w13, #0x0300, lsl #16",
+        "orr w12, w12, w13",
+        "msr fpcr, x12",
+    )
+
+
+def neon_fpcr_leave() -> tuple[str, ...]:
+    return ("msr fpcr, x14",)

@@ -8,7 +8,10 @@ import tempfile
 import unittest
 
 from armport.sr_engine_ir import Lowering
-from armport.sr_engine_lanes import optimize_scalar_fragments, rewrite_scalar_region
+from armport.sr_engine_lanes import (
+    optimize_scalar_fragments, rewrite_scalar_instruction, rewrite_scalar_region,
+)
+from armport.sr_engine_lowering import lower_regions
 from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage,
     build_native_executor, deterministic_selftest_state)
 from tests import test_sr_optimization_delivery as delivery
@@ -31,8 +34,33 @@ class AllocationContinuity(unittest.TestCase):
                 writing = (*lines[:-1], f'mov v{vector}.d[{lane}], v17.d[0]')
                 self.assertIsNone(rewrite_scalar_region(writing, {}, (24, 25), fixed_homes=split))
 
+    def test_low_lane_copies_survive_a_write_to_their_source(self):
+        # A cached low lane names the guest vector itself (registers below 16).
+        swap = ('mov d18, v0.d[1]', 'mov d19, v0.d[0]', 'mov v0.d[0], v18.d[0]', 'mov v0.d[1], v19.d[0]')
+        rewritten, _ = rewrite_scalar_instruction(swap)
+        self.assertEqual(rewritten[-1], 'mov v0.d[1], v17.d[0]')
+        self.assertIn('mov d17, v0.d[0]', rewritten[:2])
+        # The copy is read after its source changed: whole, by an S half, in place.
+        copies = (['vmov.f32 s7,s0', 'vadd.f32 s0,s4,s5', 'vmul.f32 s9,s7,s7'],
+                  ['vmov.f64 d3,d0', 'vadd.f32 s1,s4,s5', 'vadd.f64 d5,d3,d4'],
+                  ['vmov.f64 d3,d0', 'vmov.f32 s0,s9', 'vadd.f64 d5,d3,d4'],
+                  ['vswp d0,d1', 'vadd.f64 d5,d0,d1', 'vswp d1,d0'])
+        inputs = [replace(deterministic_selftest_state(index), fpscr=0, vectors=struct.pack(
+            '<64f', *((index + 1) * (lane - 31) / 7 for lane in range(64)))) for index in range(3)]
+        with tempfile.TemporaryDirectory() as directory:
+            checker = delivery.AllocationDelivery()
+            checker.executor = NativeTargetExecutor(build_native_executor(Path(directory)/'exec.so'))
+            for copy in copies:
+                source = copy + ['vadd.f32 s20,s20,s21', 'vmul.f32 s21,s20,s20']*6
+                pcs, results, decoded, bindings = delivery.source_sequence(source)
+                for unobserved in (False, True):
+                    plan = lower_regions(pcs, [results[p.rva].lines for p in pcs], results,
+                        decoded=decoded, version='region-v2', fp_status_liveness=True,
+                        fp_status_unobserved=unobserved, status_bindings=bindings, outline_cold=True)
+                    with self.subTest(copy=copy, unobserved=unobserved):
+                        checker.check_arm(pcs, plan, inputs, fpscr_mask=0 if unobserved else 0xffffffff)
+
     def test_cost_selected_split_aliases_replay_exact_state_faults_and_snapshots(self):
-        from armport.sr_engine_lowering import lower_regions
         from tests.test_sr_allocation_cfg import states
         source = (['vadd.f32 s2,s2,s3', 'vadd.f32 s3,s3,s2']*12
                   + ['vadd.f64 d2,d1,d1', 'vmov r0,r1,d1']

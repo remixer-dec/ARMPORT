@@ -64,13 +64,16 @@ _CARRY_READERS = frozenset({'adc', 'sbc', 'rsc', 'rrx'})
 # writes FPSCR.NZCV, which reaches APSR only through VMRS APSR_nzcv (modelled
 # in flag_effects). A condition is still a read. Unlisted forms stay unknown.
 _VFP_SIMD = frozenset({
-    'vabd', 'vabs', 'vadd', 'vand', 'vbic', 'vbif', 'vbit', 'vbsl', 'vceq', 'vcge',
-    'vcgt', 'vcle', 'vclt', 'vcmp', 'vcmpe', 'vcvt', 'vcvtb', 'vcvtr', 'vcvtt', 'vdiv',
-    'vdup', 'veor', 'vext', 'vfma', 'vfms', 'vfnma', 'vfnms', 'vld1', 'vld2', 'vldm',
-    'vldmdb', 'vldmia', 'vldr', 'vmax', 'vmin', 'vmla', 'vmls', 'vmov', 'vmovl', 'vmovn',
-    'vmul', 'vmvn', 'vneg', 'vnmla', 'vnmls', 'vnmul', 'vorn', 'vorr', 'vpadd', 'vpmax',
-    'vpmin', 'vpop', 'vpush', 'vrev64', 'vshl', 'vshll', 'vshr', 'vsqrt', 'vst1', 'vst2',
-    'vstm', 'vstmdb', 'vstmia', 'vstr', 'vsub', 'vtst'})
+    'vabd', 'vabs', 'vadd', 'vaddhn', 'vaddw', 'vand', 'vbic', 'vbif', 'vbit', 'vbsl',
+    'vceq', 'vcge', 'vcgt', 'vcle', 'vclt', 'vclz', 'vcmp', 'vcmpe', 'vcvt', 'vcvtb',
+    'vcvtr', 'vcvtt', 'vdiv', 'vdup', 'veor', 'vext', 'vfma', 'vfms', 'vfnma', 'vfnms',
+    'vhadd', 'vhsub', 'vld1', 'vld2', 'vld3', 'vld4', 'vldm', 'vldmdb', 'vldmia',
+    'vldr', 'vmax', 'vmin', 'vmla', 'vmlal', 'vmls', 'vmlsl', 'vmov', 'vmovl', 'vmovn',
+    'vmul', 'vmull', 'vmvn', 'vneg', 'vnmla', 'vnmls', 'vnmul', 'vorn', 'vorr', 'vpadd',
+    'vpmax', 'vpmin', 'vpop', 'vpush', 'vqmovn', 'vqmovun', 'vqrdmulh', 'vqshrn',
+    'vqshrun', 'vqsub', 'vrev16', 'vrev32', 'vrev64', 'vshl', 'vshll', 'vshr', 'vshrn',
+    'vsli', 'vsqrt', 'vsri', 'vst1', 'vst2', 'vst3', 'vst4', 'vstm', 'vstmdb', 'vstmia',
+    'vstr', 'vsub', 'vsubhn', 'vswp', 'vtbl', 'vtrn', 'vtst', 'vzip'})
 # Instructions whose only flag access is their condition. Everything else is
 # unknown: it reads every flag and writes none.
 _FLAG_FREE = frozenset({

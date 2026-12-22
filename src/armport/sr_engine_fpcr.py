@@ -2,7 +2,7 @@
 
 ARM NEON float arithmetic uses the standard FPSCR (flush-to-zero, default
 NaN, round to nearest); each templated operation switches FPCR into that
-mode and back (sr_templates_fp._neon_fpcr_enter/_leave). Inside a run of
+mode and back (sr_fp_status_asm.neon_fpcr_enter/_leave). Inside a run of
 such operations, separated only by PCs that never read the FP mode, the
 switch back and the next switch in are redundant.
 
@@ -26,7 +26,7 @@ from .sr_engine_ir import (
 from .sr_range_optimizer import count_instructions
 
 RULE = 'coalesced-fpcr-run'
-# The exact template lines (sr_templates_fp._neon_fpcr_enter/_leave).
+# The exact template lines (sr_fp_status_asm.neon_fpcr_enter/_leave).
 ENTER = ('mrs x14, fpcr', 'movz w11, #0', 'movk w11, #0x03c0, lsl #16', 'bic w12, w14, w11',
          'movz w13, #0', 'movk w13, #0x0300, lsl #16', 'orr w12, w12, w13', 'msr fpcr, x12')
 LEAVE = ('msr fpcr, x14',)

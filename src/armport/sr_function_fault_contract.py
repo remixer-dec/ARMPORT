@@ -17,6 +17,7 @@ from .sr_function_abi import (
     SR_FUNCTION_INPUT_MAGIC,
 )
 
+_STRUCTURE_STORES = frozenset({'vst1', 'vst2', 'vst3', 'vst4'})
 STORE_ABORT_MEMORY_POLICY = "armv7-source-bound-neon-store-abort-memory-v1"
 
 
@@ -71,12 +72,14 @@ def neon_store_abort_contract(batch, observation, *, isa):
         raise InputError('SR_ABORT_CONTRACT: unsupported instruction encoding') from error
     elements=next((o for o in ins.operands if isinstance(o,ElementList)),None)
     mem=next((o for o in ins.operands if isinstance(o,Mem)),None)
-    if (ins.mnemonic not in {'vst1','vst2'} or ins.cond not in (None,'al') or ins.unpredictable
-            or elements is None or elements.lane is not None or mem is None
-            or mem.base==15 or mem.reg is not None or mem.imm not in (None,0)):
+    if (ins.mnemonic not in _STRUCTURE_STORES or ins.cond not in (None,'al') or ins.unpredictable
+            or elements is None or mem is None
+            or mem.base==15 or mem.imm not in (None,0)):
         raise InputError('SR_ABORT_CONTRACT: unsupported decoded store shape')
     start=observation.core[mem.base]
-    end=start+8*len(elements.regs)
+    # The register of a post-increment changes the base, never the span.
+    width=8 if elements.lane is None else int(ins.datatypes[0])//8
+    end=start+width*len(elements.regs)
     fault=observation.fault_guest_address
     if (not elements.regs or end>0x100000000 or not start<=fault<end
             or start%(mem.align or 1)):
@@ -100,7 +103,7 @@ def store_abort_source_isas(owners):
         if str(packet.get('source_isa', '')).lower() not in {'arm', 'a32'}:
             continue
         for item in packet.get('instructions', ()):
-            if str(item.get('mnemonic', '')).lower().split('.')[0] not in {'vst1', 'vst2'}:
+            if str(item.get('mnemonic', '')).lower().split('.')[0] not in _STRUCTURE_STORES:
                 continue
             offset, size = item.get('offset'), item.get('size')
             if (type(entry) is not int or type(offset) is not int or offset < 0

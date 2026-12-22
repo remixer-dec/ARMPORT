@@ -378,6 +378,40 @@ class GnuCrossCheckTests(unittest.TestCase):
         self.assertEqual(summary["status_counts"], {"template_internal_error": 2})
         self.assertEqual(summary["template_routes"], {"control": 1, "family": 1})
 
+    def test_neon_structures_and_wide_forms_match_gnu(self) -> None:
+        from tests.test_sr_templates_neon import NeonExecution, data_forms, memory_forms
+        forms = [*data_forms(), *memory_forms()]
+        NeonExecution.setUpClass()
+        self.addCleanup(NeonExecution.tearDownClass)
+        for isa in ("A32", "T32"):
+            rows = compare_with_gnu([(isa, word) for word in NeonExecution().assemble(forms, isa)])
+            self.assertEqual([(row.gnu, row.sr) for row in rows if row.status != "match"], [], isa)
+
+    def test_structure_lists_lanes_and_post_increment(self) -> None:
+        def operands(word: int) -> tuple:
+            return decode("A32", word.to_bytes(4, "little")).operands
+        # vld4.16 {d1[2], d3[2], d5[2], d7[2]}, [r0:64], r1
+        elements, memory = operands(0xF4A017B1)
+        self.assertEqual((elements.regs, elements.lane), ((1, 3, 5, 7), 2))
+        self.assertEqual((memory.base, memory.reg, memory.align, memory.wback), (0, 1, 8, True))
+        # vld3.8 {d16[], d17[], d18[]}, [r2]!
+        elements, memory = operands(0xF4E20E0D)
+        self.assertEqual((elements.regs, elements.lane, memory.reg, memory.wback), ((16, 17, 18), -1, None, True))
+
+    def test_undefined_neon_neighbours_are_rejected(self) -> None:
+        for word in (
+            0xF42004CF,  # vld3 of 64-bit elements
+            0xF42000CF,  # vld4 of 64-bit elements
+            0xF420042F,  # vld3 with a 128-bit alignment hint
+            0xF4A00CCF,  # vld1 of 64-bit elements to all lanes
+            0xF3BE0200,  # vmovn with a size field of 3
+            0xF2900E00,  # vmull.p16
+            0xF3BA0000,  # vswp with a 32-bit size field
+        ):
+            with self.subTest(word=hex(word)):
+                with self.assertRaises(UnsupportedEncoding):
+                    decode("A32", word.to_bytes(4, "little"))
+
     def test_representative_words_match_objdump(self) -> None:
         words = [
             0xE0A00001, 0xE0B00001, 0xEB000010, 0xFA000010, 0xE12FFF1E, 0xE8BD8010,

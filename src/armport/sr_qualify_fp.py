@@ -60,6 +60,7 @@ from .sr_qualify_mem import (
     _patched_host_pages,
 )
 from .sr_target_exec import NativeTargetExecutor, SrMappedPage, build_native_executor
+from .sr_memory_alignment import structure_memory_alignment
 from .sr_product import bundled_product_libraries
 from .sr_template_core import TemplateContext, TemplateInstance
 from .sr_template_lint import lint_template_text
@@ -68,6 +69,7 @@ from .sr_templates_fp import (
     fp_template_registry,
 )
 from .sr_templates_int import _decode
+from .sr_templates_neon import STRUCTURE_MEMORY
 from .sr_vectors import NativeVectorGenerator, SrMemoryVectorProfile, build_native_vector_generator
 
 
@@ -82,9 +84,8 @@ INSTANCE_VECTORS: Final = 80
 FORM_REPRESENTATIVE_VECTORS: Final = 4_096
 CANARY_VECTORS: Final = 4_096
 FP_MEMORY_MNEMONICS: Final = frozenset({
-    "vldr", "vstr", "vld1", "vld2", "vst1", "vst2",
-    "vldmia", "vldmdb", "vstmia", "vstmdb", "vpush", "vpop",
-})
+    "vldr", "vstr", "vldmia", "vldmdb", "vstmia", "vstmdb", "vpush", "vpop",
+}) | STRUCTURE_MEMORY
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,9 +205,9 @@ def select_fp_canary(
         ("literal_memory", _literal),
         ("multi_memory_load", lambda c: _mnemonic(c) in {"vldmia", "vldmdb", "vpop"}),
         ("multi_memory_store", lambda c: _mnemonic(c) in {"vstmia", "vstmdb", "vpush"}),
-        ("structure_load", lambda c: _mnemonic(c) in {"vld1", "vld2"}),
-        ("structure_store", lambda c: _mnemonic(c) in {"vst1", "vst2"}),
-        ("aligned_structure", lambda c: _mnemonic(c) in {"vld1", "vld2", "vst1", "vst2"} and _structure_alignment(c) > 1),
+        ("structure_load", lambda c: _mnemonic(c) in STRUCTURE_MEMORY and _mnemonic(c).startswith("vld")),
+        ("structure_store", lambda c: _mnemonic(c) in STRUCTURE_MEMORY and _mnemonic(c).startswith("vst")),
+        ("aligned_structure", lambda c: _mnemonic(c) in STRUCTURE_MEMORY and _structure_alignment(c) > 1),
         ("writeback", lambda c: c.form_key.get("writeback") is True),
         ("predicated", lambda c: c.form_key.get("condition_class") == "COND"),
     )
@@ -593,8 +594,10 @@ def _fp_memory_vector_profile(
     alignment = 1
     if decoded.mnemonic.startswith(("vldm", "vstm")) or decoded.mnemonic in {"vpush", "vpop"}:
         alignment = 4
-    elif memory is not None and int(memory.mem.disp) in {32, 64, 128}:
-        alignment = {32: 4, 64: 8, 128: 16}[int(memory.mem.disp)]
+    elif memory is not None:
+        # The vector protocol carries alignments up to 16 bytes.
+        alignment = min(16, structure_memory_alignment(
+            instance.encoding, instance.isa, decoded.mnemonic))
     return SrMemoryVectorProfile(base, minimum_alignment=alignment)
 
 

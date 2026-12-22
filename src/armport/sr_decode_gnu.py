@@ -175,11 +175,11 @@ def _operand(decoded: Decoded, operand: object) -> str:
 def _element_list(operand: ElementList) -> str:
     regs = operand.regs
     lane = "" if operand.lane is None else ("[]" if operand.lane < 0 else f"[{operand.lane}]")
-    if lane:
-        return "{" + ", ".join(f"d{value}{lane}" for value in regs) + "}"
     consecutive = all(regs[index + 1] == regs[index] + 1 for index in range(len(regs) - 1))
-    if len(regs) > 1 and consecutive:
-        return "{" + f"d{regs[0]}-d{regs[-1]}" + "}"
+    if len(regs) > 1 and consecutive and (operand.lane is None or operand.lane < 0):
+        return "{" + f"d{regs[0]}{lane}-d{regs[-1]}{lane}" + "}"
+    if lane:
+        return "{" + ",".join(f"d{value}{lane}" for value in regs) + "}"
     return "{" + ", ".join(f"d{value}" for value in regs) + "}"
 
 
@@ -192,7 +192,7 @@ def _memory(decoded: Decoded, memory: Mem) -> str:
         if memory.base == 13:
             base = "sp"
         return f"[{base}, #{memory.imm}]"
-    if memory.align is not None or decoded.mnemonic in {"vld1", "vld2", "vst1", "vst2"}:
+    if memory.align is not None or decoded.mnemonic.startswith(("vld1", "vld2", "vld3", "vld4", "vst1", "vst2", "vst3", "vst4")):
         text = f"[{base}" + (f" :{memory.align * 8}" if memory.align else "") + "]"
         if memory.reg is not None:
             return f"{text}, {_r(memory.reg)}"
@@ -259,6 +259,9 @@ def render_gnu(decoded: Decoded) -> str:
 
     if mnemonic in {"vldr", "vstr"}:
         dts = ""
+    if mnemonic == "vshl" and isinstance(operands[-1], Imm):
+        # objdump prints the signed type for the sign-agnostic immediate form.
+        dts = ".s" + decoded.datatypes[0][1:]
     if mnemonic == "vmov" and decoded.variant == "imm":
         operands = [operands[0], Imm(operands[1].value)]  # type: ignore[union-attr]
     if mnemonic in {"vcmp", "vcmpe"} and decoded.variant == "zero":
@@ -339,7 +342,9 @@ def _render_neon_immediate(decoded: Decoded, cond: str) -> str:
     elif dt == "i16":
         text = f"#{value & 0xFFFF}"
     else:
-        text = f"#{value & 0xFFFF_FFFF}"
+        # objdump prints a 32-bit element as a signed number.
+        element = value & 0xFFFF_FFFF
+        text = f"#{element - (element >> 31 << 32)}"
     if decoded.mnemonic in {"vmvn"} and dt == "i32":
         pass
     return f"{decoded.mnemonic}{cond}.{dt} {destination}, {text}"
@@ -459,7 +464,7 @@ def _equivalent(sr_text: str, gnu_text: str) -> bool:
 
 def _canonical(text: str) -> str:
     text = text.replace("\t", " ")
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip().replace(", ", ",")
     mnemonic, separator, operands = text.partition(" ")
     # Some GNU versions print the stack addressing alias for single-register
     # STMDB. Both names specify decrement-before, with the same writeback bit.

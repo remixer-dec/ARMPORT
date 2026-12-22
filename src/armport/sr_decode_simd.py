@@ -400,9 +400,37 @@ def decode_neon_data_processing(word: int, address: int, isa: str) -> Decoded:
                 raise UnsupportedEncoding("vdup scalar size")
             return _make(word, address, "vdup", (_q_or_d(quad, d), Scalar(m, index)),
                          isa=isa, datatypes=(str(size),), variant="scalar")
-        raise UnsupportedEncoding("AdvSIMD table lookup or reserved")
+        if b >> 2 == 0b10 and not c & 0b0100:
+            count = (b & 0b11) + 1
+            if n + count > 32:
+                raise UnsupportedEncoding("vtbl list beyond d31")
+            return _make(word, address, "vtbl", (VReg("d", d), VRegList("d", n, count), VReg("d", m)),
+                         isa=isa, datatypes=("8",))
+        raise UnsupportedEncoding("AdvSIMD table extension or reserved")
     if c & 0b0100:
         return _neon_scalar(word, address, isa, d, n)
+    return _neon_different_lengths(word, address, isa, unsigned, d, n, m)
+
+
+def _neon_different_lengths(
+    word: int, address: int, isa: str, unsigned: int, d: int, n: int, m: int
+) -> Decoded:
+    a = _bits(word, 11, 8)
+    size = _bits(word, 21, 20)
+    signed_dt = ("u" if unsigned else "s") + str(8 << size)
+    if a in (0b0100, 0b0110) and not unsigned:
+        return _make(word, address, "vsubhn" if a & 0b0010 else "vaddhn",
+                     (VReg("d", d), _q_or_d(True, n), _q_or_d(True, m)), isa=isa,
+                     datatypes=("i" + str(16 << size),))
+    if a == 0b0001:
+        return _make(word, address, "vaddw", (_q_or_d(True, d), _q_or_d(True, n), VReg("d", m)),
+                     isa=isa, datatypes=(signed_dt,))
+    long = (_q_or_d(True, d), VReg("d", n), VReg("d", m))
+    names = {0b1000: "vmlal", 0b1010: "vmlsl", 0b1100: "vmull"}
+    if a in names:
+        return _make(word, address, names[a], long, isa=isa, datatypes=(signed_dt,))
+    if a == 0b1110 and not unsigned and size == 0:
+        return _make(word, address, "vmull", long, isa=isa, datatypes=("p8",))
     raise UnsupportedEncoding("AdvSIMD three registers of different lengths")
 
 
@@ -423,10 +451,30 @@ def _neon_three_same(
         return _make(word, address, name, operands, isa=isa,
                      variant="move" if name == "vorr" and n == m else "")
     integer_size = str(8 << size)
+    signed_dt = ("u" if unsigned else "s") + integer_size
+    if (a, b) in ((0b0000, 0), (0b0010, 0), (0b0110, 1), (0b1010, 0), (0b1011, 1)):
+        if size == 3:
+            raise UnsupportedEncoding("AdvSIMD 64-bit element")
+        if a >= 0b1010 and quad:
+            raise UnsupportedEncoding("AdvSIMD pairwise Q register")
+        if a == 0b1011:
+            if unsigned:
+                raise UnsupportedEncoding("AdvSIMD 1011 U=1")
+            return _make(word, address, "vpadd", operands, isa=isa, datatypes=("i" + integer_size,))
+        name = {0b0000: "vhadd", 0b0010: "vhsub", 0b0110: "vmin", 0b1010: "vpmax"}[a]
+        return _make(word, address, name, operands, isa=isa, datatypes=(signed_dt,))
+    if a == 0b0010 and b:
+        return _make(word, address, "vqsub", operands, isa=isa, datatypes=(signed_dt,))
+    if a == 0b1011 and not b and unsigned:
+        if size not in (1, 2):
+            raise UnsupportedEncoding("vqrdmulh element size")
+        return _make(word, address, "vqrdmulh", operands, isa=isa, datatypes=("s" + integer_size,))
     if a in (0b0100, 0b0101):
         name = (("vshl", "vqshl"), ("vrshl", "vqrshl"))[a - 4][b]
         return _make(word, address, name, (operands[0], operands[2], operands[1]),
-                     isa=isa, datatypes=(("u" if unsigned else "s") + integer_size,))
+                     isa=isa, datatypes=(signed_dt,))
+    if size == 3 and (a, b) in ((0b1000, 1), (0b1001, 0), (0b1001, 1)):
+        raise UnsupportedEncoding("AdvSIMD 64-bit element")
     if a == 0b1000 and not b:
         return _make(word, address, "vsub" if unsigned else "vadd", operands, isa=isa,
                      datatypes=("i" + integer_size,))
@@ -439,6 +487,8 @@ def _neon_three_same(
         return _make(word, address, "vmls" if unsigned else "vmla", operands, isa=isa,
                      datatypes=("i" + integer_size,))
     if a == 0b1001 and b:
+        if unsigned and size:
+            raise UnsupportedEncoding("vmul polynomial size")
         return _make(word, address, "vmul", operands, isa=isa,
                      datatypes=(("p" if unsigned else "i") + integer_size,))
     if size & 1:
@@ -448,6 +498,8 @@ def _neon_three_same(
         if unsigned:
             if high:
                 return _make(word, address, "vabd", operands, isa=isa, datatypes=("f32",))
+            if quad:
+                raise UnsupportedEncoding("AdvSIMD pairwise Q register")
             return _make(word, address, "vpadd", operands, isa=isa, datatypes=("f32",))
         return _make(word, address, "vsub" if high else "vadd", operands, isa=isa,
                      datatypes=("f32",))
@@ -466,6 +518,8 @@ def _neon_three_same(
         if unsigned and high:
             return _make(word, address, "vcgt", operands, isa=isa, datatypes=("f32",))
     if a == 0b1111 and not b:
+        if unsigned and quad:
+            raise UnsupportedEncoding("AdvSIMD pairwise Q register")
         name = ("vmin" if high else "vmax") if not unsigned else ("vpmin" if high else "vpmax")
         return _make(word, address, name, operands, isa=isa, datatypes=("f32",))
     raise UnsupportedEncoding("AdvSIMD three registers same length")
@@ -519,6 +573,28 @@ def _neon_shift(
         return _make(word, address, "vshl",
                      (_q_or_d(quad, d), _q_or_d(quad, m), Imm(amount)), isa=isa,
                      datatypes=("i" + str(size),))
+    if a in (0b0100, 0b0101) and unsigned:
+        inserted = imm6 if size == 64 else imm6 - size
+        amount = inserted if a & 1 else size - inserted
+        return _make(word, address, "vsli" if a & 1 else "vsri",
+                     (_q_or_d(quad, d), _q_or_d(quad, m), Imm(amount)), isa=isa,
+                     datatypes=(str(size),))
+    if a in (0b1000, 0b1001) and not long_bit and not quad:
+        if a == 0b1001:
+            name, dt = "vqshrn", ("u" if unsigned else "s") + str(2 * size)
+        elif unsigned:
+            name, dt = "vqshrun", "s" + str(2 * size)
+        else:
+            name, dt = "vshrn", "i" + str(2 * size)
+        return _make(word, address, name, (VReg("d", d), _q_or_d(True, m), Imm(2 * size - imm6)),
+                     isa=isa, datatypes=(dt,))
+    if a in (0b1110, 0b1111) and not long_bit:
+        if size != 32:
+            raise UnsupportedEncoding("AdvSIMD fixed-point size")
+        fixed_dt = "u32" if unsigned else "s32"
+        return _make(word, address, "vcvt",
+                     (_q_or_d(quad, d), _q_or_d(quad, m), Imm(64 - imm6)), isa=isa,
+                     datatypes=(fixed_dt, "f32") if a & 1 else ("f32", fixed_dt), variant="fixed")
     if a == 0b1010 and not long_bit and not quad:
         shift = imm6 - size
         if shift == 0:
@@ -535,10 +611,21 @@ def _neon_two_misc(word: int, address: int, isa: str, d: int, m: int, quad: bool
     b = _bits(word, 10, 6)
     element = 8 << size
     if a == 0b00:
-        if (b >> 1) == 0b0000:
-            return _make(word, address, "vrev64", (_q_or_d(quad, d), _q_or_d(quad, m)),
+        if (b >> 1) <= 0b0010:
+            reverse = b >> 1
+            if reverse + size >= 3:
+                raise UnsupportedEncoding("vrev element size")
+            return _make(word, address, ("vrev64", "vrev32", "vrev16")[reverse],
+                         (_q_or_d(quad, d), _q_or_d(quad, m)),
                          isa=isa, datatypes=(str(element),))
+        if (b >> 1) == 0b1001:
+            if size == 3:
+                raise UnsupportedEncoding("AdvSIMD 64-bit element")
+            return _make(word, address, "vclz", (_q_or_d(quad, d), _q_or_d(quad, m)),
+                         isa=isa, datatypes=("i" + str(element),))
         if (b >> 1) == 0b1011:
+            if size:
+                raise UnsupportedEncoding("vmvn size")
             return _make(word, address, "vmvn", (_q_or_d(quad, d), _q_or_d(quad, m)),
                          isa=isa, variant="reg")
     if a == 0b01:
@@ -547,6 +634,8 @@ def _neon_two_misc(word: int, address: int, isa: str, d: int, m: int, quad: bool
         names = {0b000: "vcgt", 0b001: "vcge", 0b010: "vceq", 0b011: "vcle",
                  0b100: "vclt", 0b110: "vabs", 0b111: "vneg"}
         if opcode in names:
+            if size == 3 or float_form and size != 2:
+                raise UnsupportedEncoding("AdvSIMD two-register element size")
             name = names[opcode]
             dt = ("f32" if float_form else ("s" + str(element)))
             if name == "vceq" and not float_form:
@@ -558,6 +647,19 @@ def _neon_two_misc(word: int, address: int, isa: str, d: int, m: int, quad: bool
                          (_q_or_d(quad, d), _q_or_d(quad, m), Imm(0)), isa=isa,
                          datatypes=(dt,), variant="zero")
     if a == 0b10:
+        permute = {0b0000: "vswp", 0b0001: "vtrn", 0b0011: "vzip"}.get(b >> 1)
+        if permute is not None:
+            if (size if permute == "vswp" else size == 3 or permute == "vzip" and size == 2 and not quad):
+                raise UnsupportedEncoding("AdvSIMD permute size")
+            return _make(word, address, permute, (_q_or_d(quad, d), _q_or_d(quad, m)), isa=isa,
+                         datatypes=() if permute == "vswp" else (str(element),),
+                         unpredictable="permute with itself" if d == m else None)
+        if b >> 2 == 0b010 and size == 3:
+            raise UnsupportedEncoding("AdvSIMD narrowing size")
+        if b in (0b01001, 0b01010, 0b01011):
+            return _make(word, address, "vqmovun" if b == 0b01001 else "vqmovn",
+                         (VReg("d", d), _q_or_d(True, m)), isa=isa,
+                         datatypes=(("u" if b == 0b01011 else "s") + str(element * 2),))
         if b == 0b01000:
             return _make(word, address, "vmovn", (VReg("d", d), _q_or_d(True, m)), isa=isa,
                          datatypes=("i" + str(element * 2),))
@@ -586,7 +688,12 @@ def _neon_scalar(word: int, address: int, isa: str, d: int, n: int) -> Decoded:
         element = 32
     else:
         raise UnsupportedEncoding("AdvSIMD scalar size")
-    names = {0b0000: ("vmla", "i"), 0b0001: ("vmla", "f"), 0b0100: ("vmls", "i"),
+    unsigned = quad
+    if a in (0b0010, 0b0110, 0b1010):
+        return _make(word, address, {0b0010: "vmlal", 0b0110: "vmlsl", 0b1010: "vmull"}[a],
+                     (_q_or_d(True, d), VReg("d", n), scalar), isa=isa,
+                     datatypes=(("u" if unsigned else "s") + str(element),), variant="scalar")
+    names = {0b1101: ("vqrdmulh", "s"), 0b0000: ("vmla", "i"), 0b0001: ("vmla", "f"), 0b0100: ("vmls", "i"),
              0b0101: ("vmls", "f"), 0b1000: ("vmul", "i"), 0b1001: ("vmul", "f")}
     if a not in names:
         raise UnsupportedEncoding("AdvSIMD scalar opcode")
@@ -622,19 +729,20 @@ def decode_neon_load_store(word: int, address: int, isa: str) -> Decoded:
         layouts = {
             0b0111: ("1", 1, 1), 0b1010: ("1", 2, 1), 0b0110: ("1", 3, 1),
             0b0010: ("1", 4, 1), 0b1000: ("2", 2, 1), 0b1001: ("2", 2, 2),
-            0b0011: ("2", 4, 1),
+            0b0011: ("2", 4, 1), 0b0100: ("3", 3, 1), 0b0101: ("3", 3, 2),
+            0b0000: ("4", 4, 1), 0b0001: ("4", 4, 2),
         }
         if kind not in layouts:
             raise UnsupportedEncoding("AdvSIMD structure type")
         structure, count, spacing = layouts[kind]
-        if structure == "2" and size == 0b11:
-            raise UnsupportedEncoding("vld2 64-bit elements")
+        if structure != "1" and size == 0b11:
+            raise UnsupportedEncoding("structure of 64-bit elements")
         if structure == "1" and count == 1 and align_field & 0b10:
             raise UnsupportedEncoding("vld1 one register alignment")
-        if structure == "1" and count == 3 and align_field & 0b10:
-            raise UnsupportedEncoding("vld1 three register alignment")
-        if structure == "2" and count == 2 and align_field == 0b11:
-            raise UnsupportedEncoding("vld2 alignment")
+        if count == 3 and align_field & 0b10:
+            raise UnsupportedEncoding("three register alignment")
+        if count == 2 and align_field == 0b11:
+            raise UnsupportedEncoding("two register alignment")
         align = None if align_field == 0 else 4 << align_field
         registers = tuple(d + index * spacing for index in range(count))
         if registers[-1] > 31:
@@ -646,26 +754,62 @@ def decode_neon_load_store(word: int, address: int, isa: str) -> Decoded:
                      variant=f"multiple:{count}x{spacing}")
     size = _bits(word, 11, 10)
     structure = _bits(word, 9, 8) + 1
-    index_align = _bits(word, 7, 4)
+    selector = _bits(word, 7, 4)
     if size == 0b11:
-        raise UnsupportedEncoding("AdvSIMD all-lanes load not admitted")
-    if structure != 1:
-        raise UnsupportedEncoding("AdvSIMD single-lane vld2-4 not admitted")
-    if size == 0:
-        if index_align & 1:
-            raise UnsupportedEncoding("vld1 lane byte alignment")
-        index, align = index_align >> 1, None
-    elif size == 1:
-        if index_align & 0b10:
-            raise UnsupportedEncoding("vld1 lane half should-be-zero")
-        index, align = index_align >> 2, 2 if index_align & 1 else None
+        if not load:
+            raise UnsupportedEncoding("all-lanes store")
+        size, count, spacing, align = _all_lanes_layout(structure, selector)
+        lane = -1
     else:
-        if index_align & 0b100:
-            raise UnsupportedEncoding("vld1 lane word should-be-zero")
-        if (index_align & 0b11) not in (0b00, 0b11):
-            raise UnsupportedEncoding("vld1 lane word alignment")
-        index, align = index_align >> 3, 4 if index_align & 0b11 else None
+        lane, spacing, align = _one_lane_layout(structure, size, selector)
+        count = structure
+    registers = tuple(d + index * spacing for index in range(count))
+    if registers[-1] > 31:
+        raise UnsupportedEncoding("structure list beyond d31")
     memory = Mem(rn, align=align, index=True, **memory_kwargs)  # type: ignore[arg-type]
-    return _make(word, address, "vld1" if load else "vst1",
-                 (ElementList((d,), lane=index), memory), isa=isa,
-                 datatypes=(str(8 << size),), writeback=memory.wback, variant="lane")
+    return _make(word, address, ("vld" if load else "vst") + str(structure),
+                 (ElementList(registers, lane=lane), memory), isa=isa,
+                 datatypes=(str(8 << size),), writeback=memory.wback,
+                 variant="lane" if lane >= 0 else "all-lanes")
+
+
+def _one_lane_layout(structure: int, size: int, selector: int) -> tuple[int, int, int | None]:
+    """Return ``(lane, register spacing, alignment in bytes)`` of index_align."""
+
+    lane = selector >> (size + 1)
+    spaced = size > 0 and bool(selector >> size & 1)
+    hint = selector & ((1 << size) - 1 if size else 1)
+    if structure == 1:
+        if spaced or hint not in (0, (1 << size) - 1 if size else 0):
+            raise UnsupportedEncoding("vld1 lane alignment")
+        return lane, 1, 1 << size if hint else None
+    if structure == 3:
+        if hint:
+            raise UnsupportedEncoding("vld3 lane alignment")
+        align = None
+    elif structure == 2:
+        if hint > 1:
+            raise UnsupportedEncoding("vld2 lane alignment")
+        align = 2 << size if hint else None
+    else:
+        if hint == 3:
+            raise UnsupportedEncoding("vld4 lane alignment")
+        # Only the word form has a second hint, for 128 bits.
+        align = (4 << hint if size == 2 else 4 << size) if hint else None
+    return lane, 2 if spaced else 1, align
+
+
+def _all_lanes_layout(structure: int, selector: int) -> tuple[int, int, int, int | None]:
+    """Return ``(size, registers, register spacing, alignment in bytes)``."""
+
+    size = selector >> 2
+    wide = bool(selector & 0b10)
+    hint = bool(selector & 1)
+    if structure == 4 and size == 0b11 and hint:
+        return 2, 4, 2 if wide else 1, 16
+    if size == 0b11 or structure == 3 and hint or structure == 1 and size == 0 and hint:
+        raise UnsupportedEncoding("all-lanes size or alignment")
+    if structure == 1:
+        return size, 2 if wide else 1, 1, 1 << size if hint else None
+    align = {2: 2 << size, 3: None, 4: 8 if size == 2 else 4 << size}[structure]
+    return size, structure, 2 if wide else 1, align if hint else None
