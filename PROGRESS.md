@@ -1,3 +1,10 @@
+# Endless functions no longer stop the campaign — 2026-12-22
+
+- `sr_function_pilot_run` stopped when every input of a function spent the local block budget in a loop without calls. DMTest function 4263 (`hidden_ab302e78da51`) doubles a size read from memory; the bounded fixture's zeroed heap keeps it at 0. Such a function is now searched again with the seeded fixture (`endless_input_fixture` in its evidence).
+- If no seeded input terminates either, `endless_event_limit` finds the last event before the loop, and both sides run to that limit. All events up to it are compared and no PC is promoted (`event_limit_cutoffs.endless`). A function that loops before its second event under both fixtures has nothing to compare and still stops the campaign.
+- The input contract gains `endless_input_policy`. Listing it in `checkpoint_carry_over_keys` keeps the functions already finished.
+- Tests: the limit search and the fixture choice. On the ARM32 device 4263 passes with 4 complete inputs and 0 differences. Function 812, made endless with a 10-block budget and no retry, compares 36 events over 4 inputs with 0 differences.
+
 # Thumb IT, integer forms and exclusives — 2026-12-22
 
 - Packages 1–3 of `docs/SR_ISA_COVERAGE_PLAN.md`. `IT` blocks of every length are one family and emit a `nop`. New templates: Thumb `adr`/`addw`/`subw`, `orn`, `sdiv`/`udiv` (also A32). New T32 decodes: ADR.W, `bfi`/`bfc`, the reverses, `smla<xy>`/`smul<xy>`, `smmul`/`smmla`, the divides and all eight exclusives. On the 24 sample libraries coverage goes from 97.84% to 99.89%, and functions with a gap from 13,215 to 273.

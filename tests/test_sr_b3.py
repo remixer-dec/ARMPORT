@@ -358,6 +358,29 @@ class SrB3PreparationTests(unittest.TestCase):
         self.assertFalse(pilot_runner.is_cutoff(SimpleNamespace(**good),
                                                 SimpleNamespace(vector_count=2, first_vector_index=7)))
 
+    def test_endless_inputs_retry_the_seeded_fixture_only_after_the_bounded_one(self):
+        retry = pilot_runner.endless_retry_profile
+        self.assertEqual(retry('bounded-arguments-v1', False), 'seeded')
+        # An r0-sized stack fits only the bounded fixture; mixed includes both.
+        self.assertIsNone(retry('bounded-arguments-v1', True))
+        self.assertIsNone(retry('mixed-arguments-v1', False))
+        self.assertIsNone(retry('seeded', False))
+
+    def test_endless_event_limit_keeps_every_event_before_the_silent_loop(self):
+        for events in (0, 1, 2, 3, 4, 5, 8, 9, 100, 4096, 5000):
+            for maximum in (1, 2, 7, 64, 4096):
+                probes = []
+
+                def reaches(limit):
+                    self.assertTrue(1 <= limit <= maximum)
+                    probes.append(limit)
+                    return events > limit
+
+                with self.subTest(events=events, maximum=maximum):
+                    self.assertEqual(pilot_runner.endless_event_limit(reaches, maximum),
+                                     max(0, min(events - 1, maximum)))
+                    self.assertLessEqual(len(probes), 2 * maximum.bit_length() + 1)
+
     def test_source_resource_admission_rejects_unsupported_near_misses(self):
         from unittest.mock import Mock
         batch = SimpleNamespace(vector_count=1,vector_seed=55,first_vector_index=7,writable_page_variant=0)

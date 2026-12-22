@@ -1205,6 +1205,42 @@ def is_cutoff(result, batch) -> bool:
             and bool(result.partial_events))
 
 
+ENDLESS_INPUT_POLICY = 'seeded-fixture-then-event-prefix-v1'
+ENDLESS_PREFIX_BATCHES = 4
+
+
+def endless_retry_profile(input_profile, entry_argument_adapter) -> str | None:
+    """The second fixture tried when no input of the first one terminates.
+
+    A zeroed object and small arguments can hold a loop bound at zero for
+    every input. Mixed policies already include the seeded fixture, and an
+    r0-sized stack fits only the bounded one.
+    """
+    return 'seeded' if input_profile == 'bounded-arguments-v1' and not entry_argument_adapter else None
+
+
+def endless_event_limit(reaches_limit: Callable[[int], bool], maximum: int) -> int:
+    """Largest event limit an endless input still reaches; zero if none.
+
+    An input that records n+1 events and then loops without another event is
+    cut off at every limit up to n. Running both sides at n compares all n
+    events without waiting for the loop.
+    """
+    if not reaches_limit(1):
+        return 0
+    low, high = 1, 2
+    while high <= maximum and reaches_limit(high):
+        low, high = high, high * 2
+    high = min(high, maximum + 1)
+    while high - low > 1:
+        middle = (low + high) // 2
+        if reaches_limit(middle):
+            low = middle
+        else:
+            high = middle
+    return low
+
+
 def first_comparison_difference(reference, actual, *, batch=None, source_isas=None,
                                 observation=None) -> dict[str, Any]:
     """Keep a bounded, hash-free diagnostic for the first failing field."""
@@ -1438,6 +1474,11 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         # on both sides are compared up to the shorter recorded event prefix;
         # they promote no PCs.
         "event_limit_comparison": "cutoff-min-prefix-v1",
+        # Functions whose every input loops without events are searched again
+        # with the seeded fixture, then compared up to their last event before
+        # the loop. Both previously stopped the campaign, so no stored PASS
+        # depends on it.
+        "endless_input_policy": ENDLESS_INPUT_POLICY,
         # SVC returns are bound from each image's own instruction map. Coverage
         # previously trapped every SVC owner, so no stored PASS depends on it.
         "coverage_svc_return_binding": "image-instruction-map-v1",
@@ -2128,8 +2169,13 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         phase_timings['construction_seconds'] += time.monotonic()-function_started
         # Inputs both sides cut off at the event limit, in attempt order.
         cutoff_batches: list[SrCoverageInputBatch] = []
+        # Inputs that spent the local block budget, with their fixture.
+        endless_batches: list[tuple[str, SrCoverageInputBatch]] = []
+        endless_limits: dict[SrCoverageInputBatch, int] = {}
 
         def note_cutoff(batch, unavailable):
+            if unavailable is not None and unavailable.status == SR_FUNCTION_COVERAGE_BLOCK_BUDGET:
+                endless_batches.append((input_profile, batch))
             if (unavailable is not None and unavailable.reason == 'resource'
                     and unavailable.status == SR_FUNCTION_EVENT_LIMIT):
                 cutoff_batches.append(batch)
@@ -2201,35 +2247,74 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 observations.append(unavailable if unavailable is not None else observed)
             return tuple(observations)
 
-        guidance = coverage_guided_inputs(
-            len(blocks), execute_coverage,
-            initial_vector_indices=function_scalar_edge_indices(
-                batch_input_profile(input_profile, initial.vector_seed)),
-            vector_seed=initial.vector_seed,
-            batch_vectors=1,
-            budget_seconds=args.coverage_budget_seconds,
-            max_batches=args.coverage_max_batches,
-            min_selected_batches=input_contract["coverage_comparison_batch_floor"],
-            stop_policy=getattr(args, 'coverage_stop_policy', 'wall-time-v1'),
-            execute_many=execute_coverage_wave if preparation_pool is not None else None,
-            execution_window=args.preparation_workers,
-            max_rejected_batches=COVERAGE_MAX_REJECTED_BATCHES,
-            max_post_selection_rejected_batches=
-                COVERAGE_MAX_POST_SELECTION_REJECTED_BATCHES,
-        )
-        report("coverage", guidance.attempted_batches, guidance.attempted_batches,
+        def search_inputs(execute_many):
+            return coverage_guided_inputs(
+                len(blocks), execute_coverage,
+                initial_vector_indices=function_scalar_edge_indices(
+                    batch_input_profile(input_profile, initial.vector_seed)),
+                vector_seed=initial.vector_seed,
+                batch_vectors=1,
+                budget_seconds=args.coverage_budget_seconds,
+                max_batches=args.coverage_max_batches,
+                min_selected_batches=input_contract["coverage_comparison_batch_floor"],
+                stop_policy=getattr(args, 'coverage_stop_policy', 'wall-time-v1'),
+                execute_many=execute_many,
+                execution_window=args.preparation_workers if execute_many is not None else 1,
+                max_rejected_batches=COVERAGE_MAX_REJECTED_BATCHES,
+                max_post_selection_rejected_batches=
+                    COVERAGE_MAX_POST_SELECTION_REJECTED_BATCHES,
+            )
+
+        def reaches_event_limit(batch, limit):
+            counters.reset()  # Refills the block budget the last run spent.
+            encoded = bytearray(encode_function_batch(replace(
+                coverage_batch, vector_seed=batch.vector_seed,
+                first_vector_index=batch.first_vector_index, vector_count=batch.vector_count,
+                input_profile=batch_input_profile(input_profile, batch.vector_seed),
+                max_events_per_vector=limit)))
+            return runner.execute(encoded, function_entry=coverage_entry,
+                intercepts=coverage_intercepts, native_entries=coverage_native_entries,
+                coverage_cpu_budget_us=COVERAGE_CPU_BUDGET_US).status == SR_FUNCTION_EVENT_LIMIT
+
+        guidance = search_inputs(execute_coverage_wave if preparation_pool is not None else None)
+        attempted_batches, rejected_batches = guidance.attempted_batches, guidance.rejected_batches
+        guidance_seconds = guidance.elapsed_seconds
+        if not guidance.selected and not cutoff_batches and endless_batches:
+            first_profile = input_profile
+            retry_profile = endless_retry_profile(
+                first_profile, function_id in context['entry_argument_adapters'])
+            if retry_profile is not None:
+                input_profile = retry_profile
+                guidance = search_inputs(None)
+                attempted_batches += guidance.attempted_batches
+                rejected_batches += guidance.rejected_batches
+                guidance_seconds += guidance.elapsed_seconds
+            if not guidance.selected and not cutoff_batches:
+                for input_profile in dict.fromkeys((first_profile, input_profile)):
+                    for batch in (item for profile, item in endless_batches if profile == input_profile):
+                        # Page variants change the encoded image, not the loop search.
+                        if batch.writable_page_variant or len(cutoff_batches) == ENDLESS_PREFIX_BATCHES:
+                            continue
+                        limit = endless_event_limit(
+                            lambda value: reaches_event_limit(batch, value), owner_event_limit)
+                        if limit:
+                            cutoff_batches.append(batch)
+                            endless_limits[batch] = limit
+                    if cutoff_batches:
+                        break
+        report("coverage", attempted_batches, attempted_batches,
                overall_completed=len(evidence), overall_total=len(selected_records))
-        phase_timings['coverage_guidance_seconds'] += guidance.elapsed_seconds
-        phase_timings['coverage_batches'] += guidance.attempted_batches
+        phase_timings['coverage_guidance_seconds'] += guidance_seconds
+        phase_timings['coverage_batches'] += attempted_batches
         phase_started = time.monotonic()
         state["phase"] = "target-preparation"
         # Without any completing input, inputs cut off at the event limit on
         # both sides are compared up to the shorter prefix and promote nothing.
         cutoff_mode = not guidance.selected and bool(cutoff_batches)
-        if not guidance.selected and guidance.rejected_batches and not cutoff_mode:
+        if not guidance.selected and rejected_batches and not cutoff_mode:
             raise InputError('coverage input admission exhausted without an executable source input; '
-                             f'attempts={guidance.attempted_batches} rejected={guidance.rejected_batches} '
-                             f'elapsed_seconds={guidance.elapsed_seconds:.3f}')
+                             f'attempts={attempted_batches} rejected={rejected_batches} '
+                             f'elapsed_seconds={guidance_seconds:.3f}')
         selected = guidance.selected or tuple(cutoff_batches) or (initial,)
         cutoff_vectors = cutoff_events = 0
         del coverage_encoded
@@ -2257,6 +2342,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 first_vector_index=batch.first_vector_index,
                 vector_count=batch.vector_count,
                 input_profile=batch_input_profile(input_profile, batch.vector_seed),
+                max_events_per_vector=endless_limits.get(batch, comparison_batch.max_events_per_vector),
                 pages=coverage_variant_pages(
                     comparison_batch.pages,
                     comparison_batch.function_entry,
@@ -2515,9 +2601,12 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         item["masked_only_differences"] = masked_only_differences
         if "observation_canary" in input_contract:
             item["observation_canary_vectors"] = observation_canary_vectors
-        item["coverage_rejected_inputs"] = guidance.rejected_batches
+        item["coverage_rejected_inputs"] = rejected_batches
+        if input_profile != context['function_input_profiles'][function_id]:
+            item["endless_input_fixture"] = input_profile
         if cutoff_mode:
-            item["event_limit_cutoffs"] = dict(vectors=cutoff_vectors, compared_events=cutoff_events)
+            item["event_limit_cutoffs"] = dict(vectors=cutoff_vectors, compared_events=cutoff_events,
+                                               **({"endless": True} if endless_limits else {}))
         item["input_contract"] = input_contract
         if differences:
             item["decision"] = "FAIL"
