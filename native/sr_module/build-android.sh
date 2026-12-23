@@ -38,11 +38,13 @@ fi
 sr_gl_hidden_extensions=
 sr_gl_hidden_vendors=
 sr_gl_depth_offset_bits=0
+sr_arm32_cpu_identity=1
 sr_start_text=
 . "$product_config"
 
 mkdir -p "$output/objects/runtime" "$output/libraries"
 flags="-D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror"
+flags="$flags -DSR_ARM32_CPU_IDENTITY=$sr_arm32_cpu_identity"
 if [ "${SR_DISPATCH_PROFILE:-0}" = 1 ]; then
     # Diagnostic dispatch counters (sr_dispatch.c); never shipped. Library
     # stubs need it too, so that every transfer reaches the recorder.

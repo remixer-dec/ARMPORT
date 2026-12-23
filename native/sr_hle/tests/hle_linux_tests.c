@@ -696,7 +696,11 @@ static int test_guest_cpuinfo(void) {
     CHECK(read(fd, text, 9) == 9);
     CHECK(lseek(fd, 0, SEEK_SET) == 0);
     CHECK(read(fd, text, sizeof(text)-1) > 0);
+#if SR_ARM32_CPU_IDENTITY
     CHECK(strstr(text, "CPU architecture: ") && strstr(text, " neon ") && strstr(text, " vfpv4 "));
+#else
+    CHECK(strstr(text, "CPU architecture: 7\n") && strstr(text, "Features\t: vfp vfpv3 neon\n"));
+#endif
     CHECK(!strstr(text, "asimd") && !strstr(text, " fp ") && !strstr(text, " aes"));
     int alias = dup(fd); CHECK(alias >= 0); close(fd);
     CHECK(lseek(alias, 0, SEEK_SET) == 0 && read(alias, text, 9) == 9); close(alias);
@@ -721,7 +725,7 @@ static int test_guest_cpuinfo(void) {
         struct stat info;CHECK(fstat(fd,&info)==0 && S_ISREG(info.st_mode) && info.st_nlink==0);
         CHECK(write(fd,"x",1)==-1 && errno==EBADF);
         memset(text,0,sizeof(text));CHECK(read(fd,text,sizeof(text)-1)>0);
-        CHECK(strstr(text,"CPU architecture: ") && strstr(text," neon ") && !strstr(text,"asimd"));
+        CHECK(strstr(text,"CPU architecture: ") && strstr(text," neon") && !strstr(text,"asimd"));
         alias=dup(fd);CHECK(alias>=0);close(fd);
         CHECK(lseek(alias,0,SEEK_SET)==0 && read(alias,text,9)==9);close(alias);
     }
@@ -734,14 +738,19 @@ static int test_guest_cpuinfo(void) {
     sr_hle_open(&f); CHECK((int32_t)f.result[0] == -1 && errno == EACCES);
     f = frame(); f.core[0] = 0x2800; f.core[1] = O_RDONLY | O_DIRECTORY;
     sr_hle_open(&f); CHECK((int32_t)f.result[0] == -1 && errno == ENOTDIR);
-    FILE *file = sr_hle_fopen("/proc/cpuinfo", "r"); CHECK(file != NULL);
+    FILE *file = NULL;
+    CHECK(!sr_hle_open_cpu_file("/dev/null", "r", &file) && !sr_hle_open_cpu_file(NULL, "r", &file));
+#if SR_ARM32_CPU_IDENTITY
+    CHECK(sr_hle_open_cpu_file("/proc/cpuinfo", "r", &file) && file != NULL);
     memset(text, 0, sizeof(text)); CHECK(fread(text, 1, sizeof(text) - 1, file) > 0); fclose(file);
     CHECK(strstr(text, " vfpv4 ") && !strstr(text, "asimd"));
-    CHECK(sr_hle_fopen("/proc/cpuinfo", "r+") == NULL && errno == EACCES);
+    CHECK(sr_hle_open_cpu_file("/proc/cpuinfo", "r+", &file) && file == NULL && errno == EACCES);
     uint32_t vector[7];
-    file = sr_hle_fopen("/proc/self/auxv", "rb"); CHECK(file != NULL);
+    CHECK(sr_hle_open_cpu_file("/proc/self/auxv", "rb", &file) && file != NULL);
     CHECK(fread(vector, 1, sizeof(vector), file) == 24 && vector[0] == 16 && (vector[1] & 1U << 12)); fclose(file);
-    file = sr_hle_fopen("/dev/null", "r"); CHECK(file != NULL && fgetc(file) == EOF); fclose(file);
+#else
+    CHECK(!sr_hle_open_cpu_file("/proc/cpuinfo", "r", &file) && !sr_hle_open_cpu_file("/proc/self/auxv", "rb", &file));
+#endif
     f = frame(); f.core[0] = put_string(0x2800, "/proc/cpuinfo/sr-near-miss");
     sr_hle_open(&f); CHECK((int32_t)f.result[0] == -1 && errno == ENOTDIR);
     f = frame(); f.core[0] = put_string(0x2800, "/dev/null");

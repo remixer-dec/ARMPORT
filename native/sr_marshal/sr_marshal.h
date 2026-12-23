@@ -101,6 +101,9 @@ size_t sr_marshal_handle_live_count(void);
  * marshalled stdio are supported; native FILE pointers/buffers never escape.
  * Guest mutation of the view is rejected at the next boundary. */
 #define SR_MARSHAL_FILE_BYTES 84U
+/* fopen of a file the runtime answers itself: 1, and the stream or null with
+ * errno. 0: the importer calls its own fopen, where mods may have hooks. */
+SR_API int sr_rt_marshal_cpu_file(const char *path, const char *mode, void **host);
 SR_API uint32_t sr_rt_marshal_file_create(struct sr_marshal_frame *, void *host);
 SR_API uint32_t sr_rt_marshal_file_borrow(struct sr_marshal_frame *, void *host);
 SR_API int sr_rt_marshal_file_close(void *host);

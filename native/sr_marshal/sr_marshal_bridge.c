@@ -1750,7 +1750,7 @@ static int system_name_out(const struct utsname *s, uint8_t output[390]) {
         memcpy(output + i * 65, fields[i], 65);
     }
     /* What an arm64 kernel tells a 32-bit process. */
-    if (!strcmp(s->machine, "aarch64")) memcpy(output + 4 * 65, "armv8l", 7);
+    if (SR_ARM32_CPU_IDENTITY && !strcmp(s->machine, "aarch64")) memcpy(output + 4 * 65, "armv8l", 7);
     return 0;
 }
 

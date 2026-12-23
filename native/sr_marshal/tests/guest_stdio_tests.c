@@ -1,5 +1,6 @@
 /* Complete bionic streams for a guest that carries its own stdio. The guest
  * side is modelled by field accesses at the android-4.1.1_r1 __sFILE offsets. */
+#include "sr_hle_internal.h"
 #include "sr_marshal.h"
 #include <assert.h>
 #include <errno.h>
@@ -48,6 +49,10 @@ static void close_stream(uint32_t f) {      /* what the guest's own fclose does 
 static void content(const char *expected) {
     char bytes[64]; int fd = open(path, O_RDONLY); ssize_t n = read(fd, bytes, sizeof(bytes)); close(fd);
     assert(n == (ssize_t)strlen(expected) && memcmp(bytes, expected, (size_t)n) == 0);
+}
+
+bool sr_hle_open_cpu_file(const char *path, const char *mode, FILE **file) {
+    (void)path; (void)mode; (void)file; return false;
 }
 
 int main(void) {

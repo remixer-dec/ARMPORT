@@ -114,10 +114,10 @@ class SrProductProfileTests(unittest.TestCase):
         subprocess.run(["sh", "-n"], input=config, text=True, check=True)
         profile["gl_hidden_extensions"] = ["GL_EXT_one", "GL_EXT_two"]
         self.assertIn("sr_gl_hidden_extensions=GL_EXT_one,GL_EXT_two\n", render_android_product_config(profile))
-        self.assertIn("sr_gl_hidden_vendors=''\nsr_gl_depth_offset_bits=0\n", config)
-        profile.update(gl_hidden_vendors=["Old Vendor", "Other"], gl_depth_offset_bits=16)
+        self.assertIn("sr_gl_hidden_vendors=''\nsr_gl_depth_offset_bits=0\nsr_arm32_cpu_identity=1\n", config)
+        profile.update(gl_hidden_vendors=["Old Vendor", "Other"], gl_depth_offset_bits=16, arm32_cpu_identity=False)
         config = render_android_product_config(profile)
-        self.assertIn("sr_gl_hidden_vendors='Old Vendor,Other'\nsr_gl_depth_offset_bits=16\n", config)
+        self.assertIn("sr_gl_hidden_vendors='Old Vendor,Other'\nsr_gl_depth_offset_bits=16\nsr_arm32_cpu_identity=0\n", config)
         subprocess.run(["sh", "-n"], input=config, text=True, check=True)
 
     def test_start_screen_is_a_device_setting_with_a_resolved_buffer(self) -> None:
@@ -180,6 +180,7 @@ class SrProductProfileTests(unittest.TestCase):
             (lambda p: p.update(mod_support="no"), "mod_support"),
             (lambda p: p.update(gl_hidden_extensions=["GL_EXT_one; touch injected"]), "hidden GL"),
             (lambda p: p.update(gl_hidden_vendors=["a\"b"]), "hidden GL vendors"),
+            (lambda p: p.update(arm32_cpu_identity=0), "arm32_cpu_identity"),
             (lambda p: p.update(egl_depth_bits=20), "egl_depth_bits"),
             (lambda p: p.update(gl_depth_offset_bits=32), "gl_depth_offset_bits"),
             (lambda p: p.update(start_screen={"choices": [{"name": "a", "options": []}]}), "start_screen options"),

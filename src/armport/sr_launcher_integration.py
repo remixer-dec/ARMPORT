@@ -18,7 +18,8 @@ from .errors import InputError
 from .io import read_json, write_json
 from .io import tree_identity
 from .sr_module import SR_DISPATCH_TRAMPOLINE
-from .sr_product import profile_from_manifest, product_link_order, safe_library_name
+from .sr_product import (profile_from_manifest, product_link_order, render_device_settings, safe_library_name,
+                         validate_product_profile)
 
 
 def link_declaration(profile: dict, provider: str) -> dict:
@@ -38,7 +39,10 @@ def link_declaration(profile: dict, provider: str) -> dict:
     return declaration
 
 
-def configure_launcher_integration(kit: Path, output: Path, provider='libmodlauncher.so') -> dict:
+def configure_launcher_integration(kit: Path, output: Path, provider='libmodlauncher.so', *,
+                                   settings: dict | None = None) -> dict:
+    """``settings`` is the current product profile; its device settings replace the
+    kit's, which may predate them."""
     manifest = read_json(kit/'manifest.json')
     if (manifest.get('artifact_identity') != tree_identity(kit, exclude=('manifest.json',)) or
             not (kit/'native-integration.json').is_file() or not (kit/'translation-layout.json').is_file()):
@@ -46,6 +50,10 @@ def configure_launcher_integration(kit: Path, output: Path, provider='libmodlaun
     if output.exists():
         raise InputError('SR_LAUNCHER_PROVIDER: fresh integration required')
     profile = profile_from_manifest(manifest)
+    if settings is not None:
+        validate_product_profile(settings)
+        if {r['name'] for r in settings['libraries']} != {r['name'] for r in profile['libraries']}:
+            raise InputError('SR_LAUNCHER_PROVIDER: the product profile is for other libraries')
     declaration = link_declaration(profile, provider)
     if (kit/'launcher-integration.json').exists():
         previous = read_json(kit/'launcher-integration.json')
@@ -80,7 +88,8 @@ def configure_launcher_integration(kit: Path, output: Path, provider='libmodlaun
                 str(int(name == profile['runtime_owner'] or name in profile['lookup_owners'])),
                 str(int(name == profile['boundary_owner'])), directory+'/exports.map')
         lines.append('    sr_link_owner '+' '.join(shlex.quote(a) for a in args))
-    lines += ['}', 'sr_product_library_count='+str(len(rows)), '']
+    lines += ['}', 'sr_product_library_count='+str(len(rows)),
+              *render_device_settings(settings if settings is not None else profile), '']
     (output/'product-build.conf').write_text('\n'.join(lines))
     (output/'sr-runtime-provider.h').write_text('#pragma once\n#define SR_RUNTIME_PROVIDER "'+provider+'"\n')
     write_json(output/'launcher-integration.json', declaration)

@@ -5,6 +5,7 @@
  */
 #include "sr_marshal.h"
 #include "sr_hle.h"
+#include "sr_hle_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -404,6 +405,13 @@ int sr_marshal_file_guest_setvbuf(struct sr_marshal_frame *frame, uint32_t guest
     put32(at + AT_W, mode == _IOFBF && (flags & FILE_WRITE) ? size : 0);
     put16(at + AT_FLAGS, flags);
     return status;
+}
+
+int sr_rt_marshal_cpu_file(const char *path, const char *mode, void **host) {
+    FILE *file = NULL;
+    const bool answered = sr_hle_open_cpu_file(path, mode, &file);
+    *host = file;
+    return answered;
 }
 
 uint32_t sr_rt_marshal_file_create(struct sr_marshal_frame *frame, void *host) {

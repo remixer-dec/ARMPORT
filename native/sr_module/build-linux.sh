@@ -44,10 +44,12 @@ command -v "$cc" >/dev/null || { echo "SR_LINUX_TOOLCHAIN_MISSING: $cc" >&2; exi
 sr_gl_hidden_extensions=
 sr_gl_hidden_vendors=
 sr_gl_depth_offset_bits=0
+sr_arm32_cpu_identity=1
 . "$product_config"
 
 mkdir -p "$output/objects/runtime" "$output/objects/platform" "$output/libraries"
 flags="-D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror"
+flags="$flags -DSR_ARM32_CPU_IDENTITY=$sr_arm32_cpu_identity"
 sr_compile() {
     "$cc" $flags -I"$kit/include" -I"$kit/runtime" -I"$platform" \
         ${SR_LINUX_INCLUDE_PATH:+-idirafter "$SR_LINUX_INCLUDE_PATH"} "$@"

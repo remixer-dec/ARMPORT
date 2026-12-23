@@ -21,7 +21,7 @@ HLE_SOURCES: Final = (
 )
 
 
-def build_sr_hle_linux_gate(output: Path) -> Path:
+def build_sr_hle_linux_gate(output: Path, *, defines: tuple[str, ...] = ()) -> Path:
     compiler = shutil.which("gcc")
     if compiler is None:
         raise ToolchainError("SR_D3_COMPILER_MISSING: gcc")
@@ -33,7 +33,7 @@ def build_sr_hle_linux_gate(output: Path) -> Path:
     command = [
         compiler, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
         "-fno-builtin", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror",
-        "-pthread", "-I", str(runtime), "-I", str(native),
+        "-pthread", *(f"-D{value}" for value in defines), "-I", str(runtime), "-I", str(native),
         *(str(native / source) for source in HLE_SOURCES),
         str(native / "tests" / "hle_linux_tests.c"), "-Wl,--wrap=dlopen", "-ldl", "-o", str(output),
     ]

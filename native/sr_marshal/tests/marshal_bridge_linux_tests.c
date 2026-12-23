@@ -21,6 +21,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "sr_hle_internal.h"
+
 /* The upper half holds the buffers over 1 MiB; the heap grows from 1 MiB. */
 #define MEMORY_SIZE (8U * 1024U * 1024U)
 #define CHECK(value) do { if (!(value)) { \
@@ -468,15 +470,25 @@ void sr_marshal_hostcall_fclose(struct sr_marshal_frame *);
 void sr_marshal_hostcall_fseek(struct sr_marshal_frame *);
 void sr_marshal_hostcall_fgetc(struct sr_marshal_frame *);
 void sr_marshal_hostcall_fputs(struct sr_marshal_frame *);
-FILE *sr_hle_fopen(const char *path, const char *mode);
-FILE *sr_hle_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+bool sr_hle_open_cpu_file(const char *path, const char *mode, FILE **file) {
+    if (strcmp(path, "/proc/cpuinfo") != 0) return false;
+    *file = fopen("/dev/null", mode);
+    return true;
+}
 
 static int test_file_views(void) {
     char path[] = "/tmp/sr-file-view-XXXXXX";
     int source_fd = mkstemp(path); CHECK(source_fd >= 0);
     CHECK(write(source_fd, "abc\n", 4) == 4); close(source_fd);
-    put_string(0x4500, path); put_string(0x4580, "r+");
+    /* A CPU file comes from the runtime, any other from the importer's fopen. */
+    put_string(0x4500, "/proc/cpuinfo"); put_string(0x4580, "r");
     struct sr_marshal_frame f = frame(); f.core[0]=0x4500; f.core[1]=0x4580;
+    sr_marshal_hostcall_fopen(&f);
+    uint32_t cpu = f.result[0]; CHECK(f.status==0 && cpu);
+    f=frame(); f.core[0]=cpu; sr_marshal_hostcall_fgetc(&f); CHECK(f.status==0 && f.result[0]==UINT32_MAX);
+    f=frame(); f.core[0]=cpu; sr_marshal_hostcall_fclose(&f); CHECK(f.status==0 && f.result[0]==0);
+    put_string(0x4500, path); put_string(0x4580, "r+");
+    f = frame(); f.core[0]=0x4500; f.core[1]=0x4580;
     sr_marshal_hostcall_fopen(&f);
     uint32_t view = f.result[0];
     CHECK(f.status==0 && view && sr_rt_window_readable(view,SR_MARSHAL_FILE_BYTES));

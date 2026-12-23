@@ -86,6 +86,14 @@ static const sr_mod_import_call sr_product_import_calls[] = {
                 self.assertIn('native_fixture;',(root/'combined'/relative/'exports.map').read_text())
             updated=read_json(root/'combined/manifest.json')
             self.assertEqual(updated['artifact_identity'],tree_identity(root/'combined',exclude=('manifest.json',)))
+            # Warband keeps the CPU description it was tested with, also from a kit older than the setting.
+            self.assertIn('sr_arm32_cpu_identity=0\n',(root/'combined/product-build.conf').read_text())
+            older=read_json(kit/'manifest.json');del older['product']['arm32_cpu_identity']
+            write_json(kit/'manifest.json',older)
+            configure_launcher_integration(kit,root/'older','libalternative.so',settings=load_product_profile())
+            self.assertIn('sr_arm32_cpu_identity=0\n',(root/'older/product-build.conf').read_text())
+            with self.assertRaisesRegex(InputError,'other libraries'):
+                configure_launcher_integration(kit,root/'other',settings=load_product_profile(ROOT/'native/sr_module/products/dmtest.json'))
             (kit/'unexpected').write_text('unbound input')
             with self.assertRaisesRegex(InputError,'bound native kit'):
                 configure_launcher_integration(kit,root/'rejected')

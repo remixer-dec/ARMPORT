@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from elftools.elf.elffile import ELFFile
+
 from armport.errors import InputError
 from armport.io import stable_digest, write_json
 from armport.sr_boundary import load_boundary_ledger
@@ -498,6 +500,16 @@ int main(void) {
             self.assertEqual((kit / "thunk-plan.json").read_bytes(), THUNKS.read_bytes())
             compile_report = compile_marshal_kit(kit)
             link_report = run_sr_marshal_linux_link_gate(kit, root / "link")
+            # Mods hook fopen per calling library, so each needs its own slot,
+            # and nothing may refer to runtime internals of the owner.
+            for name in sorted({item["image"] for item in plan["slots"] if item["symbol"] == "fopen"}):
+                with (root / "link" / name).open("rb") as stream:
+                    elf = ELFFile(stream)
+                    relocations = elf.get_section_by_name(".rela.plt")
+                    symbols = elf.get_section(relocations["sh_link"])
+                    slots = {symbols.get_symbol(item["r_info_sym"]).name for item in relocations.iter_relocations()}
+                self.assertIn("fopen", slots, name)
+                self.assertFalse({item for item in slots if item.startswith("sr_hle_")}, name)
         self.assertEqual(compile_report["decision"], "PASS")
         self.assertEqual(link_report["bridge_providers"], 1)
         self.assertEqual(link_report["marshal_slots"], plan["summary"]["per_importer_slots"])

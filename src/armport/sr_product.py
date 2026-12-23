@@ -28,8 +28,8 @@ GL_UPLOAD_SYMBOLS = ("glTexImage2D", "glCompressedTexImage2D", "glTexSubImage2D"
 
 # How the product treats the device. They reach only the runtime build and the
 # package, so a linked product accepts new values (see with_device_settings).
-DEVICE_SETTINGS = ("egl_depth_bits", "gl_depth_offset_bits", "gl_hidden_extensions", "gl_hidden_vendors",
-                   "start_screen")
+DEVICE_SETTINGS = ("arm32_cpu_identity", "egl_depth_bits", "gl_depth_offset_bits", "gl_hidden_extensions",
+                   "gl_hidden_vendors", "start_screen")
 
 
 def safe_library_name(name: str) -> str:
@@ -178,6 +178,8 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
     if (not isinstance(vendors, list) or any(not isinstance(v, str) or not _GL_VENDOR.fullmatch(v) for v in vendors)
             or len(set(vendors)) != len(vendors)):
         fail("invalid hidden GL vendors")
+    if not isinstance(profile.get("arm32_cpu_identity", True), bool):
+        fail("arm32_cpu_identity must be a boolean")
     if type(profile.get("egl_depth_bits", 24)) is not int or profile.get("egl_depth_bits", 24) not in (16, 24, 32):
         fail("egl_depth_bits must be 16, 24 or 32")
     if type(profile.get("gl_depth_offset_bits", 16)) is not int or profile.get("gl_depth_offset_bits", 16) not in (16, 24):
@@ -293,6 +295,14 @@ def linux_host_libraries(android_libraries: list[str]) -> list[str]:
             if LINUX_HOST_LIBRARIES[name] is not None]
 
 
+def render_device_settings(profile: Mapping[str, Any]) -> list[str]:
+    """The device settings the native build scripts read."""
+    return [f"sr_gl_hidden_extensions={','.join(profile.get('gl_hidden_extensions', ()))}",
+            f"sr_gl_hidden_vendors={shlex.quote(','.join(profile.get('gl_hidden_vendors', ())))}",
+            f"sr_gl_depth_offset_bits={profile.get('gl_depth_offset_bits', 0)}",
+            f"sr_arm32_cpu_identity={int(profile.get('arm32_cpu_identity', True))}"]
+
+
 def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
                            legacy_layout: bool = False, start_text: tuple[int, int, int] | None = None) -> str:
     validate_product_profile(profile)
@@ -313,9 +323,7 @@ def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
                 str(int(name == profile["boundary_owner"])), version_script)
         lines.append("    sr_link_owner " + " ".join(shlex.quote(v) for v in args))
     lines += ["}", f"sr_product_library_count={len(records)}",
-              f"sr_gl_hidden_extensions={','.join(profile.get('gl_hidden_extensions', ()))}",
-              f"sr_gl_hidden_vendors={shlex.quote(','.join(profile.get('gl_hidden_vendors', ())))}",
-              f"sr_gl_depth_offset_bits={profile.get('gl_depth_offset_bits', 0)}"]
+              *render_device_settings(profile)]
     if start_text:
         address, size, char_bytes = start_text
         lines.append(f"sr_start_text='-DSR_START_TEXT_ADDRESS=0x{address:x}u -DSR_START_TEXT_SIZE={size}u "

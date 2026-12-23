@@ -198,6 +198,12 @@ enum {
 };
 
 static size_t describe_guest_cpu(char *out, size_t capacity) {
+    if (!SR_ARM32_CPU_IDENTITY) {
+        static const char fixed[] = "processor\t: 0\nProcessor\t: ARMv7 Processor (v7l)\n"
+                                    "CPU architecture: 7\nFeatures\t: vfp vfpv3 neon\n\n";
+        memcpy(out, fixed, sizeof(fixed) - 1);
+        return sizeof(fixed) - 1;
+    }
     static const char unknown[] =
         "processor\t: 0\nFeatures\t: " SR_GUEST_FEATURES "\nCPU architecture: 7\n\n";
     size_t used = 0;
@@ -254,7 +260,8 @@ static int open_guest_description(int flags, const char *description, size_t siz
 }
 
 static bool guest_cpu_path(const char *path) {
-    return strcmp(path, "/proc/cpuinfo") == 0 || strcmp(path, "/proc/self/auxv") == 0;
+    return strcmp(path, "/proc/cpuinfo") == 0 ||
+           (SR_ARM32_CPU_IDENTITY && strcmp(path, "/proc/self/auxv") == 0);
 }
 
 static int open_guest_cpu(const char *path, int flags) {
@@ -279,15 +286,15 @@ static int open_guest_cpu(const char *path, int flags) {
     return result;
 }
 
-FILE *sr_hle_fopen(const char *path, const char *mode) {
-    if (path == NULL || mode == NULL) { errno = EINVAL; return NULL; }
-    if (!guest_cpu_path(path)) return fopen(path, mode);
-    if (mode[0] != 'r' || strchr(mode, '+') != NULL) { errno = EACCES; return NULL; }
+bool sr_hle_open_cpu_file(const char *path, const char *mode, FILE **file) {
+    if (!SR_ARM32_CPU_IDENTITY || path == NULL || mode == NULL || !guest_cpu_path(path)) return false;
+    *file = NULL;
+    if (mode[0] != 'r' || strchr(mode, '+') != NULL) { errno = EACCES; return true; }
     int descriptor = open_guest_cpu(path, O_RDONLY | (strchr(mode, 'e') != NULL ? O_CLOEXEC : 0));
-    if (descriptor < 0) return NULL;
-    FILE *file = fdopen(descriptor, mode);
-    if (file == NULL) { int saved = errno; close(descriptor); errno = saved; }
-    return file;
+    if (descriptor < 0) return true;
+    *file = fdopen(descriptor, mode);
+    if (*file == NULL) { int saved = errno; close(descriptor); errno = saved; }
+    return true;
 }
 
 void sr_hle_open(struct sr_hle_frame *frame) {

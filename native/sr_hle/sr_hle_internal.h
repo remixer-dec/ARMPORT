@@ -70,7 +70,14 @@ SR_HLE_HIDDEN void sr_hle_log(int level, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 SR_HLE_HIDDEN void *sr_hle_guest(struct sr_hle_frame *frame, uint32_t guest,
                                  uint32_t size, bool write);
-SR_HLE_HIDDEN FILE *sr_hle_fopen(const char *path, const char *mode);
+/* "arm32_cpu_identity" in the product profile: CPU files and uname describe the
+ * CPU as a 32-bit process sees it. Off, only open("/proc/cpuinfo") is answered,
+ * with a fixed ARMv7 text. */
+#ifndef SR_ARM32_CPU_IDENTITY
+#define SR_ARM32_CPU_IDENTITY 1
+#endif
+/* False when the path is not a CPU file; the caller then opens it itself. */
+SR_HLE_HIDDEN bool sr_hle_open_cpu_file(const char *path, const char *mode, FILE **file);
 SR_HLE_HIDDEN char *sr_hle_string(struct sr_hle_frame *frame, uint32_t guest);
 SR_HLE_HIDDEN char *sr_hle_string_precision(struct sr_hle_frame *frame, uint32_t guest,
                                           int precision);

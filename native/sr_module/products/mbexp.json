@@ -4,6 +4,7 @@
   "boundary_owner": "libfmodex.so",
   "boundary_base": 65536,
   "lookup_owners": ["libMBExpMobile.so"],
+  "arm32_cpu_identity": false,
   "libraries": [
     {"name": "libMBExpMobile.so", "tag": "mb", "dependencies": ["libfmodex.so"], "android_libraries": ["m", "log", "dl", "android", "EGL", "GLESv2"], "legacy_version_script": "libMBExpMobile.map"},
     {"name": "libfmodex.so", "tag": "fmod", "dependencies": [], "android_libraries": ["m", "log", "dl"], "legacy_version_script": "libfmodex.map"}

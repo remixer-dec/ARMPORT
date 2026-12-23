@@ -23,8 +23,8 @@ def main():
     p.add_argument("--jni-surface", choices=("universal", "legacy"), default="universal",
                    help="universal binds every DEX native and JNI function; legacy is the fixed Warband contract")
     p.add_argument("--product-profile", type=Path,
-                   help="Current product profile; its device settings (hidden GL names, depth bits, start screen) "
-                        "replace the linked ones without a new link")
+                   help="Current product profile; its device settings (CPU identity, hidden GL names, depth bits, start "
+                        "screen) replace the linked ones without a new link")
     a = p.parse_args()
     try:
         r = integrate_native_product(a.link_kit, a.thunk_kit, a.ledger, a.apk, a.output,
