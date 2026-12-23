@@ -36,6 +36,9 @@ fi
 # Generated locally from a validated profile. It contains data-only calls to
 # sr_link_owner in dependency order; no product names live in this runner.
 sr_gl_hidden_extensions=
+sr_gl_hidden_vendors=
+sr_gl_depth_offset_bits=0
+sr_start_text=
 . "$product_config"
 
 mkdir -p "$output/objects/runtime" "$output/libraries"
@@ -85,6 +88,7 @@ if [ -f "$kit/native-integration.json" ]; then
         object=$output/objects/runtime/sr_marshal_gl.o
         sr_compile -std=c11 -fno-builtin -pthread \
             "-DSR_GL_HIDDEN_EXTENSIONS=\"$sr_gl_hidden_extensions\"" \
+            "-DSR_GL_HIDDEN_VENDORS=\"$sr_gl_hidden_vendors\"" \
             -c "$kit/runtime/sr_marshal_gl.c" -o "$object"
         set -- "$@" "$object"
     fi
@@ -123,7 +127,7 @@ if [ -f "$kit/launcher-integration.json" ]; then
 fi
 
 sr_compile -c "$kit/runtime/sr_stubs.S" -o "$output/objects/sr_stubs.o"
-sr_compile -std=c11 -fno-builtin -pthread -c \
+sr_compile -std=c11 -fno-builtin -pthread $sr_start_text -c \
     "$kit/runtime/sr_library_ctor.c" -o "$output/objects/sr_library_ctor.o"
 sr_compile -c "$kit/runtime/sr_lookup_forwarders.S" \
     -o "$output/objects/sr_lookup_forwarders.o"
@@ -131,6 +135,11 @@ sr_compile -std=c11 -fno-builtin -pthread -c \
     "$kit/shared/sr_thunk_support.c" -o "$output/objects/sr_thunk_support.o"
 sr_compile -std=c11 -fno-builtin -pthread -c \
     "$kit/shared/sr_boundary_data.c" -o "$output/objects/sr_boundary_data.o"
+
+if [ "$sr_gl_depth_offset_bits" != 0 ]; then
+    sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/sr_gl_depth_offset.c" \
+        "-DSR_GL_DEPTH_OFFSET_BITS=$sr_gl_depth_offset_bits" -o "$output/objects/sr_gl_depth_offset.o"
+fi
 
 common="-shared -nostdlib++ -fuse-ld=lld -Wl,--no-undefined -Wl,-z,relro -Wl,-z,now -Wl,-z,max-page-size=16384 -Wl,--build-id=none"
 if [ "${SR_RUNTIME_ONLY:-0}" = 1 ]; then
@@ -199,6 +208,10 @@ sr_link_owner() {
     if [ "$lookup_owner" -eq 1 ]; then
         set -- "$@" "$output/objects/sr_lookup_forwarders.o"
     fi
+    case "$sr_gl_depth_offset_bits $host_libraries " in
+        0*) ;;
+        *" -lGLESv2 "*) set -- "$@" "$output/objects/sr_gl_depth_offset.o" -Wl,--wrap=glPolygonOffset;;
+    esac
     for dependency in $dependencies; do
         set -- "$@" "-l:$dependency"
     done

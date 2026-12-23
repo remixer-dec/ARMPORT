@@ -30,7 +30,7 @@ from .io import tree_identity
 from .sr_module import (SR_DISPATCH_TRAMPOLINE, SR_ISA_ARM, SR_ISA_THUMB,
                         _partial_link, _require_tool, _validate_emit_dir, load_product_module_inputs)
 from .sr_product import (profile_from_manifest, render_android_product_config,
-                         render_product_version_script, safe_library_name)
+                         render_product_version_script, safe_library_name, with_device_settings)
 from .sr_thunkgen import load_thunk_plan, validate_thunk_plan
 
 
@@ -41,6 +41,7 @@ NATIVE_SOURCES = (
     "sr_marshal/sr_marshal_activity.c", "sr_marshal/sr_marshal_bridge.c",
     "sr_marshal/sr_marshal_handle.c", "sr_marshal/sr_marshal_jni.c",
     "sr_marshal/sr_marshal_wide.c", "sr_marshal/sr_marshal_file.c", "sr_marshal/sr_marshal_gl.c",
+    "sr_marshal/sr_gl_depth_offset.c",
     "sr_export/sr_export_bridge.c",
 )
 NATIVE_HEADERS = ("sr_hle/sr_hle.h", "sr_hle/sr_hle_internal.h", "sr_hle/sr_guest_abi32.h",
@@ -184,11 +185,13 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
                              math_intrinsics: bool = True,
                              fast_validation: bool = True,
                              configuration: str | None = None,
-                             jni_surface: str = "universal") -> dict[str, Any]:
+                             jni_surface: str = "universal",
+                             product_profile: Path | None = None) -> dict[str, Any]:
     """Generate a fresh D3/D4/D5 product boundary, never an execution admission.
 
     The universal JNI surface binds every DEX-declared native and every JNI
     function; ``legacy`` keeps the fixed Warband export contract.
+    ``product_profile`` replaces the linked product's device settings.
     """
     if jni_surface not in ("universal", "legacy"):
         raise InputError("SR_NATIVE_JNI_SURFACE: expected universal or legacy")
@@ -205,6 +208,8 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
     if output.exists():
         raise InputError("SR_NATIVE_OUTPUT: fresh namespace required")
     profile = profile_from_manifest(base)
+    if product_profile:
+        profile = with_device_settings(profile, read_json(product_profile))
     # Native modules add host dependencies to their declared owner. Never
     # rely on a consumer's dependencies to satisfy owner-local runtime code.
     profile = copy.deepcopy(profile)
@@ -230,7 +235,14 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
                    {r["name"] for r in inputs.product["libraries"]} != set(base["libraries"])):
         raise InputError("SR_NATIVE_CONTEXT: module input ownership/build binding differs")
     images = {record["name"]: record["guest_base"] for record in profile["images"]}
-    guest_stdio = resolve_guest_objects(ledger, guest_definitions(apk, images))
+    definitions = guest_definitions(apk, images)
+    guest_stdio = resolve_guest_objects(ledger, definitions)
+    start_text = None
+    if buffer := profile.get("start_screen", {}).get("text"):
+        address, size = definitions.get(buffer["image"], {}).get(buffer["symbol"], (0, 0))
+        if not size:
+            raise InputError(f"SR_NATIVE_START_TEXT: {buffer['image']} has no buffer {buffer['symbol']}")
+        start_text = address, size, buffer["char_bytes"]
     syscalls = unsupported_syscalls(apk, images)
     compiler = shutil.which("gcc")
     if not compiler:
@@ -327,7 +339,7 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         shutil.copyfile(work / "d4/sr_boundary_data.c", output / "shared/sr_boundary_data.c")
         shutil.copyfile(work / "d5/export-plan.json", output / "export-plan.json")
         shutil.copyfile(root / "native/sr_module/build-android.sh", output / "build-android.sh")
-        (output / "product-build.conf").write_text(render_android_product_config(profile))
+        (output / "product-build.conf").write_text(render_android_product_config(profile, start_text=start_text))
         report = {"schema": "armport_sr_native_product_v1", "decision": "GENERATED",
             "base_link_kit_identity": base["artifact_identity"], "marshal_plan_id": marshal["marshal_plan_id"],
             "export_plan_id": exports["export_plan_id"], "native_sources": len(NATIVE_SOURCES),

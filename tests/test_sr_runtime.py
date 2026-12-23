@@ -100,6 +100,10 @@ class SrRuntimeTests(unittest.TestCase):
         completed = self.run_case("window")
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
+    def test_start_text(self) -> None:
+        completed = self.run_case("start_text")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_heap_basic(self) -> None:
         completed = self.run_case("heap_basic")
         self.assertEqual(completed.returncode, 0, completed.stderr)

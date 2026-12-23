@@ -3,7 +3,9 @@
 
 The product's ARM64 libraries replace the original 32-bit ones, which a 64-bit
 device never loads once an APK has ARM64 libraries; every other entry keeps its
-bytes and only signatures change. Libraries are compressed unless the manifest
+bytes and only signatures change. The product setting ``egl_depth_bits`` also
+raises the depth size the app's Java code asks EGL for, and ``start_screen``
+applies its start options, with a popup first if any choice has several. Libraries are compressed unless the manifest
 has Android map them from the APK. Without mod support they ship without
 function names; the build's ``named-libraries`` resolve crash addresses, since
 stripping changes no loaded byte. The signed APK is published into the
@@ -14,6 +16,8 @@ names its builder path for installation.
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import re
 import shlex
 import sys
@@ -26,7 +30,22 @@ from armport.io import read_json, required_setting, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
 from armport.sr_guest_symbols import write_unnamed_library
-from armport.sr_product import mod_support
+from armport.sr_product import mod_support, validate_product_profile
+
+
+def _packaging_profile(built: dict, profile: dict) -> dict:
+    """``profile``, which may differ from the built product only in packaging settings."""
+    validate_product_profile(profile)
+
+    def compiled(item: dict) -> dict:
+        rest = {key: value for key, value in item.items() if key not in ("egl_depth_bits", "start_screen")}
+        # The native build adds the runtime's own system libraries.
+        libraries = [{**library, "android_libraries": None} for library in item["libraries"]]
+        return {**rest, "libraries": libraries, "start_text": item.get("start_screen", {}).get("text")}
+
+    if compiled(built) != compiled(profile):
+        raise InputError("SR_PACKAGE: the profile has settings that need a new native build")
+    return profile
 
 
 def main() -> int:
@@ -36,6 +55,8 @@ def main() -> int:
                         help="sr_module_android_build output (libraries/ and audit)")
     parser.add_argument("--manifest", type=Path, required=True, help="native product manifest.json")
     parser.add_argument("--apk", type=Path, required=True, help="original APK")
+    parser.add_argument("--product-profile", type=Path,
+                        help="take the packaging settings (egl_depth_bits, start_screen choices) from this profile")
     parser.add_argument("--keep-arm32", action="store_true",
                         help="keep the original 32-bit libraries, so 32-bit-only devices can install the APK")
     parser.add_argument("--function-names", action="store_true",
@@ -67,6 +88,11 @@ def main() -> int:
         if not summary.is_file() or "decision\tPASS" not in summary.read_text().splitlines():
             raise InputError("SR_PACKAGE: Android link audit did not pass")
         manifest = read_json(args.manifest)
+        product = manifest.get("product") or {}
+        if args.product_profile:
+            product = _packaging_profile(product, read_json(args.product_profile))
+        screen = product.get("start_screen")
+        popup = bool(screen) and any(len(choice["options"]) > 1 for choice in screen["choices"])
         names = sorted(manifest["libraries"])
         libraries = args.build / "libraries"
         if sorted(path.name for path in libraries.glob("*.so")) != names:
@@ -75,7 +101,7 @@ def main() -> int:
         named = args.build / "named-libraries"
         sources = {name: (named / name if (named / name).is_file() else libraries / name)
                    for name in names}
-        strip = not args.function_names and not mod_support(manifest.get("product") or {})
+        strip = not args.function_names and not mod_support(product)
         remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
                                         key=args.ssh_key, error_code="SR_PACKAGE_REMOTE")
         remote_root = args.remote_root or builder_work_dir("armport-sr-c5")
@@ -98,13 +124,21 @@ def main() -> int:
                     archive.add(shipped[name], arcname=f"libraries/{name}")
                 for name in ("package-android.sh", "SrApkPackage.java"):
                     archive.add(repo / "native/sr_module" / name, arcname=f"tools/{name}")
+                if screen:
+                    archive.add(repo / "native/sr_module/start", arcname="tools/start")
+                    options = json.dumps({"choices": screen["choices"]}).encode()
+                    record = tarfile.TarInfo("tools/start-screen.json")
+                    record.size = len(options)
+                    archive.addfile(record, io.BytesIO(options))
             buffer.seek(0)
             quoted = shlex.quote(remote_dir)
             remote.run(f"test ! -e {quoted} && mkdir -p {quoted} && tar -C {quoted} -xf -",
                        stdin=buffer)
         progress("package", 40.0)
         result = remote.run(f"cd {quoted} && {android_tool_env()}"
-                            f"SR_KEEP_ARM32={int(args.keep_arm32)} bash tools/package-android.sh original.apk libraries work "
+                            f"SR_KEEP_ARM32={int(args.keep_arm32)} "
+                            f"SR_START_POPUP={int(popup)} "
+                            f"SR_EGL_DEPTH_BITS={product.get('egl_depth_bits', 0)} bash tools/package-android.sh original.apk libraries work "
                             f"packaged.apk {shlex.quote(' '.join(names))}")
         lines = result.decode("utf-8", "replace").strip().splitlines()
         if not lines:

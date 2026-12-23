@@ -14,4 +14,13 @@ __attribute__((constructor)) static void sr_library_constructor(void) {
         fprintf(stderr, "%s runtime registration failed: %d\n", sr_library_tables.library_name, status);
         abort();
     }
+#ifdef SR_START_TEXT_ADDRESS
+    /* "start_screen" in the product profile: the text its options chose. */
+    status = sr_rt_start_text(&sr_library_tables, getenv("ARMPORT_START_TEXT"),
+                              SR_START_TEXT_ADDRESS, SR_START_TEXT_SIZE, SR_START_TEXT_CHAR);
+    if (status != 0) {
+        fprintf(stderr, "%s start text failed: %d\n", sr_library_tables.library_name, status);
+        abort();
+    }
+#endif
 }

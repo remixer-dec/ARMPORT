@@ -22,6 +22,9 @@ def main():
                    help="Explicit O1 mode; product omits the embedded instruction map")
     p.add_argument("--jni-surface", choices=("universal", "legacy"), default="universal",
                    help="universal binds every DEX native and JNI function; legacy is the fixed Warband contract")
+    p.add_argument("--product-profile", type=Path,
+                   help="Current product profile; its device settings (hidden GL names, depth bits, start screen) "
+                        "replace the linked ones without a new link")
     a = p.parse_args()
     try:
         r = integrate_native_product(a.link_kit, a.thunk_kit, a.ledger, a.apk, a.output,
@@ -29,7 +32,8 @@ def main():
                                      math_intrinsics=a.libm_intrinsics,
                                      fast_validation=a.fast_validation,
                                      configuration=a.configuration,
-                                     jni_surface=a.jni_surface)
+                                     jni_surface=a.jni_surface,
+                                     product_profile=a.product_profile)
         for image, numbers in r.get("unsupported_syscalls", {}).items():
             print("%s makes system calls the runtime stops on: %s" % (image, ", ".join(
                 f"{number} ({names[0]}{', ...' if len(names) > 1 else ''})" for number, names in numbers.items())))

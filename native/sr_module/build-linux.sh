@@ -42,6 +42,8 @@ command -v "$cc" >/dev/null || { echo "SR_LINUX_TOOLCHAIN_MISSING: $cc" >&2; exi
 # Generated from the validated profile (render_linux_product_config): data-only
 # sr_link_owner calls in dependency order with Linux host libraries.
 sr_gl_hidden_extensions=
+sr_gl_hidden_vendors=
+sr_gl_depth_offset_bits=0
 . "$product_config"
 
 mkdir -p "$output/objects/runtime" "$output/objects/platform" "$output/libraries"
@@ -62,6 +64,7 @@ for source in sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c
               sr_marshal_wide.c sr_marshal_file.c sr_export_bridge.c sr_marshal_gl.c; do
     object=$output/objects/runtime/${source%.c}.o
     sr_compile_c "-DSR_GL_HIDDEN_EXTENSIONS=\"$sr_gl_hidden_extensions\"" \
+        "-DSR_GL_HIDDEN_VENDORS=\"$sr_gl_hidden_vendors\"" \
         -c "$kit/runtime/$source" -o "$object"
     set -- "$@" "$object"
 done
@@ -89,6 +92,11 @@ wraps=$(grep -v '^#' "$platform/egl-wraps.txt")
 platform_exports=$(grep -v '^#' "$platform/exports.txt")
 common="-shared -Wl,--no-undefined -Wl,-z,relro -Wl,-z,now -Wl,-z,max-page-size=16384 \
 -Wl,-z,noexecstack -Wl,--build-id=none -static-libgcc"
+
+if [ "$sr_gl_depth_offset_bits" != 0 ]; then
+    sr_compile_c -c "$kit/runtime/sr_gl_depth_offset.c" \
+        "-DSR_GL_DEPTH_OFFSET_BITS=$sr_gl_depth_offset_bits" -o "$output/objects/sr_gl_depth_offset.o"
+fi
 
 sr_link_owner() {
     name=$1
@@ -152,6 +160,10 @@ sr_link_owner() {
     if [ "$lookup_owner" -eq 1 ]; then
         set -- "$@" "$output/objects/sr_lookup_forwarders.o"
     fi
+    case "$sr_gl_depth_offset_bits $host_libraries " in
+        0*) ;;
+        *" -lGLESv2 "*) set -- "$@" "$output/objects/sr_gl_depth_offset.o" -Wl,--wrap=glPolygonOffset;;
+    esac
     for dependency in $dependencies; do
         set -- "$@" "-l:$dependency"
     done

@@ -20,9 +20,16 @@ LEGACY_PROFILE = Path(__file__).resolve().parents[2] / "native/sr_module/product
 _BASENAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*\.so$")
 _TAG = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _GL_EXTENSION = re.compile(r"GL_[A-Za-z0-9_]+")
+_GL_VENDOR = re.compile(r"[A-Za-z0-9_. -]+")
 _HOST_LIBRARY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
 GL_UPLOAD_SYMBOLS = ("glTexImage2D", "glCompressedTexImage2D", "glTexSubImage2D",
                      "glBufferData", "glBufferSubData")
+
+
+# How the product treats the device. They reach only the runtime build and the
+# package, so a linked product accepts new values (see with_device_settings).
+DEVICE_SETTINGS = ("egl_depth_bits", "gl_depth_offset_bits", "gl_hidden_extensions", "gl_hidden_vendors",
+                   "start_screen")
 
 
 def safe_library_name(name: str) -> str:
@@ -47,6 +54,42 @@ def exports_translated_entries(profile: Mapping[str, Any], name: str) -> bool:
     that another product library links against export them.
     """
     return mod_support(profile) or any(name in item["dependencies"] for item in profile["libraries"])
+
+
+def _start_screen_error(screen: Any, images: set[str]) -> str | None:
+    """Why ``screen`` is not a start screen, or None.
+
+    ``text`` names the game's own start text buffer; ``choices`` are lists of
+    options, first one the default, which set ``android.os.Build`` fields
+    (``build``, unless the device value is in ``build_unless``) or add text.
+    """
+    if not isinstance(screen, dict) or set(screen) - {"text", "choices"}:
+        return "start_screen fields"
+    buffer, choices = screen.get("text"), screen.get("choices")
+    if buffer is not None and (not isinstance(buffer, dict) or set(buffer) != {"image", "symbol", "char_bytes"}
+                               or buffer["image"] not in images or not isinstance(buffer["symbol"], str)
+                               or buffer["char_bytes"] not in (1, 2, 4)):
+        return "start_screen text buffer"
+    if not isinstance(choices, list) or not choices:
+        return "start_screen needs choices"
+    for choice in choices:
+        options = choice.get("options") if isinstance(choice, dict) else None
+        if not isinstance(options, list) or not options or not all(isinstance(v, dict) for v in options):
+            return "start_screen options"
+        for names in ([v.get("name") for v in choices if isinstance(v, dict)], [v.get("name") for v in options]):
+            if any(not isinstance(v, str) or not v for v in names) or len(set(names)) != len(names):
+                return "start_screen names"
+        for option in options:
+            build, unless = option.get("build", {}), option.get("build_unless", {})
+            if (set(option) - {"name", "text", "build", "build_unless"}
+                    or not isinstance(build, dict) or not isinstance(unless, dict) or set(unless) - set(build)
+                    or any(not re.fullmatch(r"[A-Z_]+", k) or not isinstance(v, str) for k, v in build.items())
+                    or any(not isinstance(v, list) or not all(isinstance(x, str) for x in v) for v in unless.values())):
+                return "start_screen build fields"
+            text = option.get("text", "")
+            if not isinstance(text, str) or not re.fullmatch(r"[ -~]*", text) or (text and buffer is None):
+                return "start_screen option text"
+    return None
 
 
 def validate_product_profile(profile: Mapping[str, Any]) -> None:
@@ -131,6 +174,16 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
     if (not isinstance(hidden, list) or any(not isinstance(v, str) or not _GL_EXTENSION.fullmatch(v) for v in hidden)
             or len(set(hidden)) != len(hidden)):
         fail("invalid hidden GL extensions")
+    vendors = profile.get("gl_hidden_vendors", [])
+    if (not isinstance(vendors, list) or any(not isinstance(v, str) or not _GL_VENDOR.fullmatch(v) for v in vendors)
+            or len(set(vendors)) != len(vendors)):
+        fail("invalid hidden GL vendors")
+    if type(profile.get("egl_depth_bits", 24)) is not int or profile.get("egl_depth_bits", 24) not in (16, 24, 32):
+        fail("egl_depth_bits must be 16, 24 or 32")
+    if type(profile.get("gl_depth_offset_bits", 16)) is not int or profile.get("gl_depth_offset_bits", 16) not in (16, 24):
+        fail("gl_depth_offset_bits must be 16 or 24")
+    if "start_screen" in profile and (reason := _start_screen_error(profile["start_screen"], image_names)):
+        fail(reason)
     product_link_order(profile)  # Cycles cannot become loader/linker ordering accidents.
     dependencies = {v["name"]: v["dependencies"] for v in libraries}
     for name in names:
@@ -211,6 +264,20 @@ def profile_from_manifest(manifest: Mapping[str, Any], profile: Mapping[str, Any
     return value
 
 
+def with_device_settings(embedded: Mapping[str, Any], profile: Mapping[str, Any]) -> dict[str, Any]:
+    """The linked product's profile with the device settings of ``profile``.
+
+    Everything else shaped the link and must be equal.
+    """
+    validate_product_profile(profile)
+    linked = [{key: value for key, value in item.items() if key not in DEVICE_SETTINGS}
+              for item in (embedded, profile)]
+    if linked[0] != linked[1]:
+        differing = sorted(key for key in {*linked[0], *linked[1]} if linked[0].get(key) != linked[1].get(key))
+        raise InputError("SR_PRODUCT_PROFILE: these settings need a new link: " + ", ".join(differing))
+    return dict(profile)
+
+
 # Linux link names for the Android host libraries a profile declares. The
 # NDK subset and liblog come from the platform backend in the runtime owner
 # (native/sr_platform/linux); unknown libraries fail closed.
@@ -227,7 +294,7 @@ def linux_host_libraries(android_libraries: list[str]) -> list[str]:
 
 
 def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
-                           legacy_layout: bool = False) -> str:
+                           legacy_layout: bool = False, start_text: tuple[int, int, int] | None = None) -> str:
     validate_product_profile(profile)
     records = {item["name"]: item for item in profile["libraries"]}
     lines = ["# Generated from the validated product profile.", "sr_build_product() {"]
@@ -246,14 +313,25 @@ def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
                 str(int(name == profile["boundary_owner"])), version_script)
         lines.append("    sr_link_owner " + " ".join(shlex.quote(v) for v in args))
     lines += ["}", f"sr_product_library_count={len(records)}",
-              f"sr_gl_hidden_extensions={','.join(profile.get('gl_hidden_extensions', ()))}", ""]
+              f"sr_gl_hidden_extensions={','.join(profile.get('gl_hidden_extensions', ()))}",
+              f"sr_gl_hidden_vendors={shlex.quote(','.join(profile.get('gl_hidden_vendors', ())))}",
+              f"sr_gl_depth_offset_bits={profile.get('gl_depth_offset_bits', 0)}"]
+    if start_text:
+        address, size, char_bytes = start_text
+        lines.append(f"sr_start_text='-DSR_START_TEXT_ADDRESS=0x{address:x}u -DSR_START_TEXT_SIZE={size}u "
+                     f"-DSR_START_TEXT_CHAR={char_bytes}u'")
+    lines.append("")
     return "\n".join(lines)
 
 
-def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: bool = False) -> str:
-    """Emit a trusted shell input for NDK hosts without a Python interpreter."""
+def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: bool = False,
+                                  start_text: tuple[int, int, int] | None = None) -> str:
+    """Emit a trusted shell input for NDK hosts without a Python interpreter.
 
-    return _render_product_config(profile, list, legacy_layout=legacy_layout)
+    ``start_text`` is the start screen's (address, size, character bytes).
+    """
+
+    return _render_product_config(profile, list, legacy_layout=legacy_layout, start_text=start_text)
 
 
 def render_linux_product_config(profile: Mapping[str, Any]) -> str:

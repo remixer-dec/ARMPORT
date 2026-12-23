@@ -580,6 +580,23 @@ static void hide_extensions(char *text) {
     *out = 0;
 }
 
+/* An engine may apply decade-old workarounds by vendor name. A hidden name reads
+ * as "unknown", so the engine takes its path for GPUs it does not recognize. */
+#ifndef SR_GL_HIDDEN_VENDORS
+#define SR_GL_HIDDEN_VENDORS ""
+#endif
+static const char *visible_vendor(const char *text) {
+    const char *entry = SR_GL_HIDDEN_VENDORS;
+    while (*entry) {
+        size_t size = strcspn(entry, ",");
+        for (const char *at = text; size && *at; ++at)
+            if (!strncmp(at, entry, size)) return "unknown";
+        entry += size;
+        if (*entry) entry++;
+    }
+    return text;
+}
+
 static void publish_string(struct sr_marshal_frame *f, const char *text);
 static void dispatch_string(struct sr_marshal_frame *f) {
     __typeof__(&get_string) call = sr_hle_import_target("glGetString", (void *)get_string);
@@ -587,6 +604,7 @@ static void dispatch_string(struct sr_marshal_frame *f) {
     uint32_t name = f->core[0];
     const char *text = (const char *)call(name);
     if (!text) return; /* Keep native NULL and its error queue intact. */
+    if (name == 0x1f00) text = visible_vendor(text);
     if (name != 0x1f03 || !*SR_GL_HIDDEN_EXTENSIONS) { publish_string(f, text); return; }
     char *visible = strdup(text);
     if (!visible) { fail(f, SR_TRAP_WINDOW_RANGE); return; }

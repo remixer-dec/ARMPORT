@@ -1,11 +1,216 @@
 import java.io.*;
+import java.nio.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.*;
 import java.util.*;
 import java.util.zip.*;
 
 /** Preserve the original APK payload; replace only its signatures, ARM64 DSOs
-    and, on request, the ARM32 DSOs they replace. */
+    and, on request, the ARM32 DSOs they replace. With -Dsr.egl.depth.bits=N the
+    EGL attribute lists in the app's Java code also ask for N depth bits. With
+    -Dsr.start.dir=DIR the start screen (DIR/classes.dex, DIR/start-screen.json)
+    becomes the launcher and starts the app's own launcher activity. */
 class SrApkPackage {
+    static final int DEPTH_BITS = Integer.getInteger("sr.egl.depth.bits", 0);
+    static int depthLists;
+    static final String START_DIR = System.getProperty("sr.start.dir", "");
+    /** false: every start choice has one option, so they apply without a popup. */
+    static final boolean START_POPUP = !System.getProperty("sr.start.popup", "1").equals("0");
+    static final String MANIFEST = "AndroidManifest.xml", START_OPTIONS = "assets/armport-start.json";
+    static String gameActivity;
+
+    static boolean dex(String name) {
+        return name.matches("classes[0-9]*\\.dex");
+    }
+
+    /** What the APK ships for an original entry. */
+    static byte[] payload(String name, byte[] bytes) throws GeneralSecurityException, IOException {
+        if (!START_DIR.isEmpty() && name.equals(MANIFEST)) return startManifest(bytes);
+        if (DEPTH_BITS == 0 || !dex(name)) return bytes;
+        ByteBuffer code = ByteBuffer.wrap(bytes.clone()).order(ByteOrder.LITTLE_ENDIAN);
+        int changed = 0;
+        // Constant int arrays: ident 0x0300, element width 4, count, elements.
+        for (int at = 0; at + 8 <= bytes.length; at += 4) {
+            if (code.getInt(at) != 0x00040300) continue;
+            int count = code.getInt(at + 4);
+            if (count < 3 || count > 256 || at + 8 + 4L * count > bytes.length) continue;
+            changed += raiseDepth(code, at + 8, count);
+        }
+        if (changed == 0) return bytes;
+        depthLists += changed;
+        byte[] result = code.array();
+        MessageDigest sha = MessageDigest.getInstance("SHA-1");
+        sha.update(result, 32, result.length - 32);
+        System.arraycopy(sha.digest(), 0, result, 12, 20);
+        Adler32 checksum = new Adler32();
+        checksum.update(result, 12, result.length - 12);
+        code.putInt(8, (int) checksum.getValue());
+        return result;
+    }
+
+    /** Raises EGL_DEPTH_SIZE in a list of name/value pairs that ends with
+        EGL_NONE and also names a color size; anything else is not an EGL list. */
+    static int raiseDepth(ByteBuffer code, int start, int count) {
+        int depth = -1;
+        boolean color = false;
+        for (int i = 0; i < count; i += 2) {
+            int name = code.getInt(start + 4 * i);
+            if (name == 0x3038) {
+                if (depth < 0 || !color || code.getInt(depth) >= DEPTH_BITS) return 0;
+                code.putInt(depth, DEPTH_BITS);
+                return 1;
+            }
+            if (name < 0x3020 || name > 0x30ff || i + 1 == count) return 0;
+            if (name == 0x3025) depth = start + 4 * (i + 1);
+            if (name >= 0x3022 && name <= 0x3024) color = true;
+        }
+        return 0;
+    }
+
+    static int startTag(ByteBuffer xml, int at) {
+        return xml.getShort(at) == 0x102 ? xml.getInt(at + 20) : -1;
+    }
+
+    /** Offset of the attribute of the element at {@code at} that has this name, or -1. */
+    static int attribute(ByteBuffer xml, int at, int name) {
+        int first = at + 16 + xml.getShort(at + 24);
+        for (int i = 0; i < xml.getShort(at + 28); i++)
+            if (xml.getInt(first + 20 * i + 4) == name) return first + 20 * i;
+        return -1;
+    }
+
+    static String string(List<String> pool, ByteBuffer xml, int attribute) {
+        return attribute < 0 || xml.getInt(attribute + 8) < 0 ? "" : pool.get(xml.getInt(attribute + 8));
+    }
+
+    static byte[] slice(byte[] bytes, int from, int to) { return Arrays.copyOfRange(bytes, from, to); }
+
+    static ByteBuffer little(byte[] bytes) { return ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN); }
+
+    /** The binary manifest with StartScreen as the launcher: a copy of the app's
+        launcher activity under that name takes over its MAIN/LAUNCHER filter as
+        a popup (translucent theme, orientation of the screen behind it), and StartSettings becomes the application class. */
+    static byte[] startManifest(byte[] bytes) throws IOException {
+        ByteBuffer xml = little(bytes);
+        int count = xml.getInt(16), flags = xml.getInt(24), data = 8 + xml.getInt(28), poolEnd = 8 + xml.getInt(12);
+        boolean utf8 = (flags & 0x100) != 0;
+        if (xml.getShort(0) != 3 || xml.getShort(8) != 1 || xml.getInt(20) != 0)
+            throw new IOException("unknown manifest format");
+        List<String> pool = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            int at = data + xml.getInt(8 + xml.getShort(10) + 4 * i);
+            int length = utf8 ? xml.get(at + 1) : xml.getShort(at);
+            if (length < 0) throw new IOException("long manifest string");
+            pool.add(utf8 ? new String(bytes, at + 2, length, StandardCharsets.UTF_8)
+                          : new String(bytes, at + 2, 2 * length, StandardCharsets.UTF_16LE));
+        }
+        int nameId = -1, application = -1, activity = -1, filter = -1, launcher = -1, launcherEnd = -1;
+        int filterStart = -1, filterEnd = -1;
+        boolean main = false, home = false;
+        String packageName = "";
+        for (int at = poolEnd; at < bytes.length; at += xml.getInt(at + 4)) {
+            if (xml.getShort(at) == 0x180) {
+                for (int i = 0; 8 + 4 * i < xml.getInt(at + 4); i++)
+                    if (xml.getInt(at + 8 + 4 * i) == 0x01010003) nameId = i;
+                continue;
+            }
+            int tag = startTag(xml, at);
+            String element = tag < 0 ? "" : pool.get(tag);
+            String value = tag < 0 ? "" : string(pool, xml, attribute(xml, at, nameId));
+            if (element.equals("manifest")) packageName = string(pool, xml, attribute(xml, at, pool.indexOf("package")));
+            if (element.equals("application")) application = at;
+            if (element.equals("activity")) activity = at;
+            if (element.equals("activity-alias")) activity = -1;
+            if (element.equals("intent-filter")) { filter = at; main = home = false; }
+            if (element.equals("action")) main |= value.equals("android.intent.action.MAIN");
+            if (element.equals("category")) home |= value.equals("android.intent.category.LAUNCHER");
+            if (xml.getShort(at) != 0x103) continue;
+            String closed = pool.get(xml.getInt(at + 20));
+            int next = at + xml.getInt(at + 4);
+            if (closed.equals("intent-filter") && main && home) {
+                if (launcher >= 0 || activity < 0) throw new IOException("the start screen needs one launcher activity");
+                launcher = activity; filterStart = filter; filterEnd = next;
+                main = home = false;
+            }
+            if (closed.equals("activity") && launcher >= 0 && launcherEnd < 0) launcherEnd = at;
+        }
+        if (nameId < 0 || application < 0 || launcherEnd < 0)
+            throw new IOException("the start screen needs one launcher activity");
+        if (attribute(xml, application, nameId) >= 0)
+            throw new IOException("the start screen cannot replace the app's own application class");
+        gameActivity = string(pool, xml, attribute(xml, launcher, nameId));
+        if (!gameActivity.contains(".")) gameActivity = "." + gameActivity;
+        if (gameActivity.startsWith(".")) gameActivity = packageName + gameActivity;
+
+        String[] added = {"org.armport.start.StartScreen", "org.armport.start.StartSettings"};
+        ByteArrayOutputStream strings = new ByteArrayOutputStream();
+        strings.write(slice(bytes, data, poolEnd));
+        ByteBuffer offsets = little(new byte[4 * (count + added.length)]);
+        for (int i = 0; i < count; i++) offsets.putInt(xml.getInt(8 + xml.getShort(10) + 4 * i));
+        for (String text : added) {
+            offsets.putInt(strings.size());
+            strings.write(text.length());
+            strings.write(utf8 ? text.length() : 0);
+            strings.write(text.getBytes(utf8 ? StandardCharsets.UTF_8 : StandardCharsets.UTF_16LE));
+            strings.write(new byte[utf8 ? 1 : 2]);
+        }
+        while (strings.size() % 4 != 0) strings.write(0);
+        ByteBuffer pooled = little(new byte[28]);
+        pooled.put(bytes, 8, 28).putInt(4, 28 + offsets.capacity() + strings.size())
+            .putInt(8, count + added.length).putInt(20, 28 + offsets.capacity());
+
+        // The application element with a name attribute; attributes stay sorted by resource id.
+        int size = xml.getInt(application + 4), first = application + 16 + xml.getShort(application + 24);
+        int attributes = xml.getShort(application + 28), at = 0, resources = poolEnd + 8;
+        while (at < attributes && xml.getInt(first + 20 * at + 4) < (xml.getInt(poolEnd + 4) - 8) / 4 &&
+               xml.getInt(resources + 4 * xml.getInt(first + 20 * at + 4)) < 0x01010003) at++;
+        ByteArrayOutputStream named = new ByteArrayOutputStream();
+        named.write(slice(bytes, application, first + 20 * at));
+        named.write(little(new byte[20]).putInt(xml.getInt(attribute(xml, launcher, nameId))).putInt(nameId)
+            .putInt(count + 1).putInt(0x03000008).putInt(count + 1).array());
+        named.write(slice(bytes, first + 20 * at, application + size));
+        byte[] applicationTag = named.toByteArray();
+        little(applicationTag).putInt(4, size + 20).putShort(28, (short) (attributes + 1));
+
+        byte[] startTag = slice(bytes, launcher, launcher + xml.getInt(launcher + 4));
+        int name = attribute(xml, launcher, nameId) - launcher;
+        little(startTag).putInt(name + 8, count).putInt(name + 16, count);
+        for (int k = 0; k < xml.getShort(launcher + 28); k++) {
+            int row = 16 + xml.getShort(launcher + 24) + 20 * k, id = xml.getInt(launcher + row + 4);
+            if (id < 0 || id >= (xml.getInt(poolEnd + 4) - 8) / 4) continue;
+            id = xml.getInt(resources + 4 * id);
+            if (id == 0x01010000) little(startTag).putInt(row + 16, 0x01030010);  // Theme.Translucent.NoTitleBar
+            if (id == 0x0101001e) little(startTag).putInt(row + 16, -1);  // screenOrientation unspecified
+        }
+        int activityEnd = launcherEnd + xml.getInt(launcherEnd + 4);
+        ByteArrayOutputStream result = new ByteArrayOutputStream();
+        byte[][] activities = START_POPUP
+            ? new byte[][] {slice(bytes, application + size, filterStart), slice(bytes, filterEnd, activityEnd), startTag,
+                            slice(bytes, filterStart, filterEnd), slice(bytes, launcherEnd, bytes.length)}
+            : new byte[][] {slice(bytes, application + size, bytes.length)};
+        for (byte[] part : new byte[][] {slice(bytes, 0, 8), pooled.array(), offsets.array(), strings.toByteArray(),
+                slice(bytes, poolEnd, application), applicationTag}) result.write(part);
+        for (byte[] part : activities) result.write(part);
+        byte[] manifest = result.toByteArray();
+        little(manifest).putInt(4, manifest.length);
+        return manifest;
+    }
+
+    /** Entries the start screen adds: its code as the next dex file, and its options. */
+    static Map<String, byte[]> startEntries(Set<String> source) throws IOException {
+        Map<String, byte[]> result = new TreeMap<>();
+        if (START_DIR.isEmpty()) return result;
+        int number = 2;
+        while (source.contains("classes" + number + ".dex")) number++;
+        String options = Files.readString(Paths.get(START_DIR, "start-screen.json")).trim();
+        result.put("classes" + number + ".dex", Files.readAllBytes(Paths.get(START_DIR, "classes.dex")));
+        result.put(START_OPTIONS, ("{\"activity\":\"" + gameActivity + "\"," + options.substring(1))
+            .getBytes(StandardCharsets.UTF_8));
+        if (source.contains(START_OPTIONS)) throw new IOException("the APK already has a start screen");
+        return result;
+    }
+
     static boolean arm32(String name) {
         return name.startsWith("lib/armeabi/") || name.startsWith("lib/armeabi-v7a/");
     }
@@ -72,9 +277,11 @@ class SrApkPackage {
                         if (signature(name) || libraries.containsKey(name) ||
                             (dropArm32 && arm32(name))) continue;
                         try (InputStream input = original.getInputStream(entry)) {
-                            put(output, name, input.readAllBytes(), entry.getMethod());
+                            put(output, name, payload(name, input.readAllBytes()), entry.getMethod());
                         }
                     }
+                    for (Map.Entry<String, byte[]> entry : startEntries(source.keySet()).entrySet())
+                        put(output, entry.getKey(), entry.getValue(), ZipEntry.DEFLATED);
                     for (Map.Entry<String, Path> lib : libraries.entrySet())
                         put(output, lib.getKey(), Files.readAllBytes(lib.getValue()), method);
                 }
@@ -83,6 +290,7 @@ class SrApkPackage {
                 Map<String, ZipEntry> actual = entries(result);
                 Set<String> expected = new TreeSet<>(libraries.keySet());
                 int preserved = 0, dropped = 0;
+                depthLists = 0;
                 for (ZipEntry entry : source.values()) {
                     String name = entry.getName();
                     if (signature(name) || libraries.containsKey(name)) continue;
@@ -91,10 +299,18 @@ class SrApkPackage {
                     if (!actual.containsKey(name)) throw new IOException("missing original entry: " + name);
                     try (InputStream a = original.getInputStream(entry);
                          InputStream b = result.getInputStream(actual.get(name))) {
-                        if (!Arrays.equals(a.readAllBytes(), b.readAllBytes()))
+                        if (!Arrays.equals(payload(name, a.readAllBytes()), b.readAllBytes()))
                             throw new IOException("original payload changed: " + name);
                     }
                     preserved++;
+                }
+                for (Map.Entry<String, byte[]> added : startEntries(source.keySet()).entrySet()) {
+                    expected.add(added.getKey());
+                    if (!actual.containsKey(added.getKey())) throw new IOException("missing start screen");
+                    try (InputStream input = result.getInputStream(actual.get(added.getKey()))) {
+                        if (!Arrays.equals(input.readAllBytes(), added.getValue()))
+                            throw new IOException("packaged start screen differs");
+                    }
                 }
                 for (Map.Entry<String, Path> lib : libraries.entrySet()) {
                     ZipEntry entry = actual.get(lib.getKey());
@@ -105,11 +321,14 @@ class SrApkPackage {
                             throw new IOException("packaged library differs");
                     }
                 }
+                if (DEPTH_BITS != 0 && depthLists == 0)
+                    throw new IOException("no EGL attribute list asks for less than " + DEPTH_BITS + " depth bits");
                 actual.keySet().removeIf(SrApkPackage::signature);
                 if (!actual.keySet().equals(expected)) throw new IOException("unexpected APK payload");
                 System.out.println("sr-apk-payload=PASS preserved_entries=" + preserved +
                     " arm64_libraries=" + libraries.size() + " arm64_method=" + args[4] +
-                    " dropped_arm32_entries=" + dropped);
+                    " dropped_arm32_entries=" + dropped + " raised_depth_lists=" + depthLists +
+                    " start_screen=" + (START_DIR.isEmpty() ? "none" : gameActivity));
             }
         }
     }

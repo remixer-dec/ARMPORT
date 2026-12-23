@@ -17,7 +17,7 @@ from armport.sr_module import (_g2g_requires_dispatch, audit_product_link,
                                build_product_link_kit, load_product_module_inputs)
 from armport.sr_product import (image_guest_code, load_product_profile, product_link_order, profile_from_manifest,
                                 render_android_product_config, render_product_version_script,
-                                safe_library_name, validate_product_profile)
+                                safe_library_name, validate_product_profile, with_device_settings)
 from armport.sr_thunkgen import ThunkDataInputs, audit_prebuilt_linkage, generate_thunk_kit, marshal_overlay_assembly
 from armport.sr_marshal import generate_marshal_kit
 from armport.sr_wide import _hostcall_body, audit_w0_android, check_w0_boundary
@@ -114,6 +114,33 @@ class SrProductProfileTests(unittest.TestCase):
         subprocess.run(["sh", "-n"], input=config, text=True, check=True)
         profile["gl_hidden_extensions"] = ["GL_EXT_one", "GL_EXT_two"]
         self.assertIn("sr_gl_hidden_extensions=GL_EXT_one,GL_EXT_two\n", render_android_product_config(profile))
+        self.assertIn("sr_gl_hidden_vendors=''\nsr_gl_depth_offset_bits=0\n", config)
+        profile.update(gl_hidden_vendors=["Old Vendor", "Other"], gl_depth_offset_bits=16)
+        config = render_android_product_config(profile)
+        self.assertIn("sr_gl_hidden_vendors='Old Vendor,Other'\nsr_gl_depth_offset_bits=16\n", config)
+        subprocess.run(["sh", "-n"], input=config, text=True, check=True)
+
+    def test_start_screen_is_a_device_setting_with_a_resolved_buffer(self) -> None:
+        linked, current = product(), product()
+        current["start_screen"] = {"text": {"image": current["images"][0]["name"], "symbol": "line", "char_bytes": 4},
+                                   "choices": [{"name": "Profile", "options": [
+                                       {"name": "Auto", "build": {"MANUFACTURER": "a"}, "build_unless": {"MANUFACTURER": ["b"]}},
+                                       {"name": "Full", "text": "-x=1"}]}]}
+        self.assertEqual(with_device_settings(linked, current), current)
+        config = render_android_product_config(current, start_text=(0x10020, 64, 4))
+        self.assertIn("sr_start_text='-DSR_START_TEXT_ADDRESS=0x10020u -DSR_START_TEXT_SIZE=64u -DSR_START_TEXT_CHAR=4u'\n", config)
+        self.assertNotIn("sr_start_text", render_android_product_config(linked))
+        del current["start_screen"]["text"]
+        with self.assertRaisesRegex(InputError, "option text"):
+            validate_product_profile(current)
+
+    def test_linked_product_accepts_only_new_device_settings(self) -> None:
+        linked, current = product(), product()
+        current.update(egl_depth_bits=24, gl_hidden_vendors=["Vendor"])
+        self.assertEqual(with_device_settings(linked, current), current)
+        current["mod_support"] = False
+        with self.assertRaisesRegex(InputError, "need a new link: mod_support"):
+            with_device_settings(linked, current)
 
     def test_without_mod_support_only_linked_libraries_export_translated_entries(self) -> None:
         profile = product()
@@ -152,6 +179,10 @@ class SrProductProfileTests(unittest.TestCase):
             (lambda p: p["gl_uploads"].update({"libunknown.so": []}), "GL importer"),
             (lambda p: p.update(mod_support="no"), "mod_support"),
             (lambda p: p.update(gl_hidden_extensions=["GL_EXT_one; touch injected"]), "hidden GL"),
+            (lambda p: p.update(gl_hidden_vendors=["a\"b"]), "hidden GL vendors"),
+            (lambda p: p.update(egl_depth_bits=20), "egl_depth_bits"),
+            (lambda p: p.update(gl_depth_offset_bits=32), "gl_depth_offset_bits"),
+            (lambda p: p.update(start_screen={"choices": [{"name": "a", "options": []}]}), "start_screen options"),
         ]
         for mutate, reason in mutations:
             with self.subTest(reason=reason):

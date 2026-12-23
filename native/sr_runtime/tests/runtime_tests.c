@@ -1362,6 +1362,20 @@ static int test_lazy_status_return(void) {
     return 0;
 }
 
+static int test_start_text(void) {
+    const uint32_t buffer = IMAGE2_BASE + IMAGE_BYTES - 64U;
+    CHECK(setup_runtime(false, false, false) == 0);
+    uint8_t *bytes = (uint8_t *)sr_window_base() + buffer;
+    memset(bytes - 1, 7, 34);
+    CHECK(sr_rt_start_text(&tables, NULL, buffer, 32, 4) == 0 && bytes[0] == 7);
+    CHECK(sr_rt_start_text(&tables, "-a", 0x40000000, 32, 4) == 0 && bytes[0] == 7);
+    CHECK(sr_rt_start_text(&tables, "12345678", buffer, 32, 4) == E2BIG && bytes[0] == 7);
+    CHECK(sr_rt_start_text(&tables, "-a", buffer, 32, 4) == 0);
+    static const uint8_t expected[32] = {'-', 0, 0, 0, 'a'};
+    CHECK(memcmp(bytes, expected, 32) == 0 && bytes[-1] == 7 && bytes[32] == 7);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
     if (strcmp(argv[1], "compact_dispatch")==0) { compact_map_test=true; return test_dispatch(); }
@@ -1370,6 +1384,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "trap_native_thunk_ambiguous") == 0) return test_native_thunk_trap(true);
     if (strcmp(argv[1], "native_image_bad_anchor") == 0) return test_native_image_bad_anchor();
     if (strcmp(argv[1], "window") == 0) return test_window();
+    if (strcmp(argv[1], "start_text") == 0) return test_start_text();
     if (strcmp(argv[1], "heap_basic") == 0) return test_heap_basic();
     if (strcmp(argv[1], "heap_stress") == 0) return test_heap_stress();
     if (strcmp(argv[1], "heap_threads") == 0) return test_heap_threads();

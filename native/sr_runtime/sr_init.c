@@ -340,6 +340,22 @@ int sr_rt_register(const struct sr_runtime_tables *tables) {
     return 0;
 }
 
+int sr_rt_start_text(const struct sr_runtime_tables *tables, const char *text,
+                     uint32_t address, uint32_t size, uint32_t char_bytes) {
+    if (text == NULL || *text == 0) return 0;
+    for (uint32_t index = 0; index < tables->image_count; ++index) {
+        const struct sr_image_descriptor *image = &tables->images[index];
+        if (address - image->guest_base >= image->span) continue;
+        const size_t length = strlen(text);
+        if (length >= size / char_bytes) return E2BIG;
+        if (!sr_window_writable(address, size)) return EFAULT;
+        uint8_t *out = sr_guest_pointer(address);
+        memset(out, 0, size);
+        for (size_t at = 0; at < length; ++at) out[at * char_bytes] = (uint8_t)text[at];
+    }
+    return 0;
+}
+
 static int sr_run_one_initializer(uint32_t target) {
     if (target == 0 || target == UINT32_MAX) return 0;
 #ifdef SR_M0_DIAGNOSTIC
