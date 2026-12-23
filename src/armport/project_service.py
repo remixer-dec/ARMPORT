@@ -40,6 +40,8 @@ WORKSPACE_DIRECTORIES = ("inputs", "configs", "runs", "keys")
 _INPUT_UPLOAD_SUFFIXES = {".apk", ".so"}
 _CONFIG_UPLOAD_SUFFIXES = {".json"}
 _MAX_INPUT_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
+_MAX_APK_UPLOAD_BYTES = 1024 * 1024 * 1024  # Held in memory; larger APKs are opened by path.
+_MAX_TRANSLATION_BODY_BYTES = 32 * 1024 * 1024  # A new pipeline, with its game's translations.
 _MAX_CONFIG_UPLOAD_BYTES = 4 * 1024 * 1024
 _AOSP_TESTKEY_REVISION = "997b896"
 _AOSP_TESTKEY_FILES = {
@@ -1096,7 +1098,16 @@ class ProjectHTTPServer(ThreadingHTTPServer):
         self.workspace = workspace
         self.static_root = static_root.resolve()
         self.jobs = jobs
+        # The New pipeline page's single upload slot; a new upload replaces it.
+        self.apk_upload: sr_pipeline_create.ApkUpload | None = None
+        self.apk_upload_lock = threading.Lock()
         super().__init__(address, ProjectRequestHandler)
+
+    def drop_apk_upload(self) -> None:
+        """Free the slot; the caller holds ``apk_upload_lock``."""
+        if self.apk_upload is not None:
+            self.apk_upload.close()
+            self.apk_upload = None
 
     def server_close(self) -> None:
         self.jobs.shutdown()
@@ -1137,7 +1148,10 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
                 uploaded = self._upload_file(kind, parse_qs(parsed.query))
                 self._json(uploaded, status=HTTPStatus.CREATED)
                 return
-            body = self._json_body()
+            if parsed.path == "/api/v1/uploads/apk":
+                self._json(self._upload_apk(parse_qs(parsed.query)), status=HTTPStatus.CREATED)
+                return
+            body = self._json_body(_MAX_TRANSLATION_BODY_BYTES if parsed.path == "/api/v1/sr-new/create" else 64 * 1024)
             if parsed.path == "/api/v1/jobs":
                 job = self.server.jobs.start(
                     input_path=_body_text(body, "input"),
@@ -1194,12 +1208,13 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
     def _sr_new(self, action: str, body: dict[str, Any]) -> None:
         """New SR pipeline: inspect an APK, re-propose a selection, create."""
         root = self.server.workspace.pipelines_root
-        apk = body.get("apk")
-        if isinstance(apk, str) and not Path(apk).is_absolute() and (self.server.workspace.root / apk).is_file():
-            body = {**body, "apk": str((self.server.workspace.root / apk).resolve())}  # An upload.
         try:
             if action == "inspect":
-                result = sr_pipeline_create.inspect_apk(root, _body_text(body, "apk"))
+                with self.server.apk_upload_lock:
+                    result = sr_pipeline_create.inspect_apk(root, _body_text(body, "apk"), self.server.apk_upload)
+            elif action == "text":
+                with self.server.apk_upload_lock:
+                    result = sr_pipeline_create.game_text(root, _body_text(body, "apk"), self.server.apk_upload)
             elif action == "propose":
                 libraries, selected = body.get("libraries"), body.get("selected")
                 if not isinstance(libraries, list) or not isinstance(selected, list):
@@ -1209,8 +1224,13 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
                 proposal = body.get("proposal")
                 if not isinstance(proposal, dict):
                     raise ValueError("proposal must be an object")
-                result = sr_pipeline_create.create_pipeline(
-                    root, _body_text(body, "apk"), proposal, start=body.get("start") is True)
+                apk = _body_text(body, "apk")
+                with self.server.apk_upload_lock:
+                    upload = self.server.apk_upload
+                    result = sr_pipeline_create.create_pipeline(
+                        root, apk, proposal, start=body.get("start") is True, upload=upload)
+                    if upload is not None and apk == upload.token:
+                        self.server.drop_apk_upload()  # The project has its own copy now.
             else:
                 raise KeyError(action)
         except InputError as error:
@@ -1241,7 +1261,7 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/sr-new/options":
             self._json(workspace._pipeline_view(
-                sr_pipeline_create.options(workspace.pipelines_root, workspace.root / "inputs")))
+                sr_pipeline_create.options(workspace.pipelines_root)))
             return
         if path == "/api/v1/sr-runs":
             self._json(workspace.sr_runs())
@@ -1421,7 +1441,7 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
                 "ORIGIN_MISMATCH", "mutating requests must be same-origin"
             )
 
-    def _json_body(self) -> dict[str, Any]:
+    def _json_body(self, limit: int = 64 * 1024) -> dict[str, Any]:
         content_type = self.headers.get("Content-Type", "").split(";", 1)[0]
         if content_type != "application/json":
             raise ValueError("Content-Type must be application/json")
@@ -1429,12 +1449,40 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as error:
             raise ValueError("Content-Length must be an integer") from error
-        if length <= 0 or length > 64 * 1024:
-            raise ValueError("JSON request body must be between 1 and 65536 bytes")
+        if length <= 0 or length > limit:
+            raise ValueError(f"JSON request body must be between 1 and {limit} bytes")
         value = json.loads(self.rfile.read(length))
         if not isinstance(value, dict):
             raise ValueError("JSON request body must be an object")
         return value
+
+    def _upload_apk(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        """Receive an APK into the in-memory slot; nothing is written to disk."""
+        filename = _safe_upload_name(_query_text(query, "filename") or "")
+        if Path(filename).suffix.casefold() != ".apk":
+            raise ValueError("upload must be an .apk file")
+        remaining = int(self.headers.get("Content-Length", "0"))
+        if not 0 < remaining <= _MAX_APK_UPLOAD_BYTES:
+            raise ValueError("uploads are limited to 1 GiB; enter the path of a larger APK instead")
+        with self.server.apk_upload_lock:
+            self.server.drop_apk_upload()
+            upload = sr_pipeline_create.ApkUpload(filename)
+            try:
+                digest = hashlib.sha256()
+                with upload.path.open("wb") as handle:
+                    while remaining:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ValueError("upload body ended before Content-Length")
+                        handle.write(chunk)
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+            except BaseException:
+                upload.close()
+                raise
+            upload.finish(digest.hexdigest())
+            self.server.apk_upload = upload
+            return {"schema_version": PROJECT_SERVICE_SCHEMA_VERSION, "status": "uploaded", "path": upload.token}
 
     def _upload_file(
         self, kind: str, query: dict[str, list[str]]

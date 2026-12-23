@@ -6,6 +6,7 @@ run. The image itself lists most of its functions: its symbols and the code
 pointers its relocations store. The emitter knows the rest: direct branches
 that found no translated target.
 """
+from bisect import bisect_right
 from pathlib import Path
 import struct
 from typing import Any, Iterable
@@ -13,12 +14,16 @@ from typing import Any, Iterable
 from elftools.elf.elffile import ELFFile
 
 from .errors import InputError
+from .extract_elf import marked_data_ranges
 
 _R_ARM_ABS32, _R_ARM_GLOB_DAT, _R_ARM_JUMP_SLOT, _R_ARM_RELATIVE = 2, 21, 22, 23
 
 
 def named_code(source: Path) -> dict[int, str]:
-    """{address: name} of each function symbol and stored pointer into the code."""
+    """{address: name} of each function symbol and stored pointer into the code.
+
+    A pointer to what the image marks as data names a table, not a function.
+    """
 
     with source.open("rb") as handle:
         elf = ELFFile(handle)
@@ -36,6 +41,13 @@ def named_code(source: Path) -> dict[int, str]:
             return 0
 
         found: dict[int, str] = {}
+        data = sorted(item for ranges in marked_data_ranges(elf).values() for item in ranges)
+        starts = [start for start, _ in data]
+
+        def add_pointer(value: int, name: str) -> None:
+            index = bisect_right(starts, value & ~1) - 1
+            if index < 0 or data[index][1] <= value & ~1:
+                add(value, name)
 
         def add(value: int, name: str) -> None:
             address = value & ~1
@@ -56,12 +68,12 @@ def named_code(source: Path) -> dict[int, str]:
                 kind, slot = item["r_info_type"], int(item["r_offset"])
                 name = f"code pointer at 0x{slot:x}"
                 if kind == _R_ARM_RELATIVE:
-                    add(stored(slot), name)
+                    add_pointer(stored(slot), name)
                 elif kind in (_R_ARM_ABS32, _R_ARM_GLOB_DAT, _R_ARM_JUMP_SLOT):
                     target = symbols.get_symbol(item["r_info_sym"])
                     if target["st_shndx"] == "SHN_UNDEF" or target["st_info"]["type"] != "STT_FUNC":
                         continue
-                    add(int(target["st_value"]) + (stored(slot) if kind == _R_ARM_ABS32 else 0), name)
+                    add_pointer(int(target["st_value"]) + (stored(slot) if kind == _R_ARM_ABS32 else 0), name)
         return found
 
 

@@ -1223,6 +1223,39 @@ class ExtractDiscoveryEvidenceTests(unittest.TestCase):
             self._thumb_relative_switch(unknown_register_access=True)
         )
 
+    def _spilled_base_switch(self, middle, roots=()):
+        start = 0x1000
+        body = bytes.fromhex(
+            "84b0"      # sub sp,#16
+            "074c"      # ldr r4,[pc,#28] -> literal at 0x1020
+            "7c44"      # add r4,pc
+            "0294"      # str r4,[sp,#8]
+            + middle +  # one instruction
+            "0128"      # cmp r0,#1
+            "06d8"      # bhi default
+            "029c"      # ldr r4,[sp,#8]
+            "8000"      # lsls r0,r0,#2
+            "0359"      # ldr r3,[r0,r4]
+            "1b19"      # adds r3,r3,r4
+            "9f46"      # mov pc,r3
+        )
+        decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_LITTLE_ENDIAN)
+        decoder.detail = True
+        entries = [_Entry(address=item.address, size=item.size, kind="instruction", mode="thumb", instruction=item)
+                   for item in decoder.disasm(body, start)]
+        self.assertEqual(len(entries), 12)
+        memory = {0x1020: 0x2000 - 0x1008, 0x2000: 0x1018 - 0x2000 & 0xFFFFFFFF, 0x2004: 0x101A - 0x2000 & 0xFFFFFFFF}
+        return thumb_relative_switch(entries, body + bytes(12), start, start + 0x24, capstone, arm_const, memory.get,
+                                     {start, *roots})
+
+    def test_thumb_relative_switch_reads_its_base_back_from_the_stack(self):
+        table = self._spilled_base_switch("00bf")  # nop
+        self.assertEqual((table["table_address"], table["target_offsets"], table["base_stack_slots"]),
+                         (0x2000, [24, 26], [8]))
+        self.assertIsNone(self._spilled_base_switch("0291"))  # str r1,[sp,#8]
+        self.assertIsNone(self._spilled_base_switch("01b0"))  # add sp,#4
+        self.assertIsNone(self._spilled_base_switch("00bf", roots={0x1008}))  # An entry after the store.
+
     def test_thumb_relative_switch_records_equivalent_loop_guard(self):
         start = 0x1000
         body = bytes.fromhex(

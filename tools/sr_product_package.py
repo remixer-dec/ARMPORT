@@ -4,9 +4,12 @@
 The product's ARM64 libraries replace the original 32-bit ones, which a 64-bit
 device never loads once an APK has ARM64 libraries; every other entry keeps its
 bytes and only signatures change. The product setting ``egl_depth_bits`` also
-raises the depth size the app's Java code asks EGL for, and ``start_screen``
-applies its start options, with a popup first if any choice has several. Libraries are compressed unless the manifest
-has Android map them from the APK. Without mod support they ship without
+raises the depth size the app's Java code asks EGL for, ``start_screen``
+applies its start options, with a popup first if any choice has several,
+``display`` sets up fullscreen and the refresh rate, and ``thread_booster`` adds
+libthreadbooster.so. ``game_text`` replaces a Unity game's texts with one column
+of its translations file. Libraries are compressed unless the manifest has Android
+map them from the APK. Without mod support they ship without
 function names; the build's ``named-libraries`` resolve crash addresses, since
 stripping changes no loaded byte. The signed APK is published into the
 builder's handoff directory as ``<name>.apk``, replacing the product's previous
@@ -26,11 +29,11 @@ import tempfile
 from pathlib import Path
 
 from armport.errors import InputError
-from armport.io import read_json, required_setting, write_json
+from armport.io import read_json, required_setting, sha256_file, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
 from armport.sr_guest_symbols import write_unnamed_library
-from armport.sr_product import mod_support, validate_product_profile
+from armport.sr_product import PACKAGE_SETTINGS, THREAD_BOOSTER, mod_support, start_options, validate_product_profile
 
 
 def _packaging_profile(built: dict, profile: dict) -> dict:
@@ -38,7 +41,7 @@ def _packaging_profile(built: dict, profile: dict) -> dict:
     validate_product_profile(profile)
 
     def compiled(item: dict) -> dict:
-        rest = {key: value for key, value in item.items() if key not in ("egl_depth_bits", "start_screen")}
+        rest = {key: value for key, value in item.items() if key not in PACKAGE_SETTINGS}
         # The native build adds the runtime's own system libraries.
         libraries = [{**library, "android_libraries": None} for library in item["libraries"]]
         return {**rest, "libraries": libraries, "start_text": item.get("start_screen", {}).get("text")}
@@ -56,7 +59,7 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, required=True, help="native product manifest.json")
     parser.add_argument("--apk", type=Path, required=True, help="original APK")
     parser.add_argument("--product-profile", type=Path,
-                        help="take the packaging settings (egl_depth_bits, start_screen choices) from this profile")
+                        help="take the packaging settings (egl_depth_bits, start_screen choices, display, thread_booster, game_text) from this profile")
     parser.add_argument("--keep-arm32", action="store_true",
                         help="keep the original 32-bit libraries, so 32-bit-only devices can install the APK")
     parser.add_argument("--function-names", action="store_true",
@@ -91,8 +94,9 @@ def main() -> int:
         product = manifest.get("product") or {}
         if args.product_profile:
             product = _packaging_profile(product, read_json(args.product_profile))
-        screen = product.get("start_screen")
-        popup = bool(screen) and any(len(choice["options"]) > 1 for choice in screen["choices"])
+        start, popup = start_options(product)
+        booster = product.get("thread_booster", False)
+        ndk = required_setting("ARMPORT_WORKER_NDK_ROOT") if booster else ""
         names = sorted(manifest["libraries"])
         libraries = args.build / "libraries"
         if sorted(path.name for path in libraries.glob("*.so")) != names:
@@ -117,16 +121,26 @@ def main() -> int:
                 for name in names:
                     shipped[name] = Path(stripped) / name
                     write_unnamed_library(libraries / name, shipped[name])
+            apk, text = args.apk, None
+            if "game_text" in product:
+                from armport.unity_text import translate_apk
+                apk = Path(stripped) / "translated.apk"
+                source = repo / product["game_text"]["file"]
+                text = {"file": product["game_text"]["file"], "sha256": sha256_file(source), **translate_apk(
+                    args.apk, source, product["game_text"]["language"], apk)}
             library_bytes = {name: path.stat().st_size for name, path in shipped.items()}
             with tarfile.open(fileobj=buffer, mode="w") as archive:
-                archive.add(args.apk, arcname="original.apk")
+                archive.add(apk, arcname="original.apk")
                 for name in names:
                     archive.add(shipped[name], arcname=f"libraries/{name}")
                 for name in ("package-android.sh", "SrApkPackage.java"):
                     archive.add(repo / "native/sr_module" / name, arcname=f"tools/{name}")
-                if screen:
+                if booster:
+                    for name in ("sr_tls/build-android.sh", "sr_tls/sr_tls29.c", "sr_runtime/sr_tls29.h"):
+                        archive.add(repo / "native" / name, arcname=f"tools/native/{name}")
+                if start:
                     archive.add(repo / "native/sr_module/start", arcname="tools/start")
-                    options = json.dumps({"choices": screen["choices"]}).encode()
+                    options = json.dumps(start).encode()
                     record = tarfile.TarInfo("tools/start-screen.json")
                     record.size = len(options)
                     archive.addfile(record, io.BytesIO(options))
@@ -138,6 +152,8 @@ def main() -> int:
         result = remote.run(f"cd {quoted} && {android_tool_env()}"
                             f"SR_KEEP_ARM32={int(args.keep_arm32)} "
                             f"SR_START_POPUP={int(popup)} "
+                            f"SR_FULL_ASPECT={int('immersive' in product.get('display', {}))} "
+                            f"SR_THREAD_BOOSTER_NDK={shlex.quote(ndk)} "
                             f"SR_EGL_DEPTH_BITS={product.get('egl_depth_bits', 0)} bash tools/package-android.sh original.apk libraries work "
                             f"packaged.apk {shlex.quote(' '.join(names))}")
         lines = result.decode("utf-8", "replace").strip().splitlines()
@@ -146,16 +162,16 @@ def main() -> int:
         line = lines[-1].strip()
         remote.run(f"mv -f {quoted}/packaged.apk {shlex.quote(published)}")
         progress("complete", 100.0)
-    except (InputError, OSError, KeyError) as failure:
+    except (InputError, OSError, KeyError, ValueError) as failure:
         print(f"sr-product-package=FAIL reason={failure}", file=sys.stderr)
         return 2
     args.output.mkdir(parents=True)
     write_json(args.output / "package.json", {
         "schema": "armport_sr_product_package_v1", "decision": "PASS", "build_id": args.build_id,
-        "libraries": names, "library_bytes": library_bytes,
+        "libraries": names + [THREAD_BOOSTER] * booster, "library_bytes": library_bytes,
         "guest_symbols": [] if strip else sorted(name for name, path in sources.items()
                                                  if path.parent == named),
-        "original_apk": args.apk.name, "builder_apk": published,
+        "original_apk": args.apk.name, "game_text": text, "builder_apk": published,
         "remote_work": remote_dir, "installation": "NOT_RUN", "detail": line})
     print(f"sr-product-package=PASS libraries={len(names)} builder_apk={published}")
     return 0

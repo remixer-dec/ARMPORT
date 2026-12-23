@@ -227,24 +227,31 @@ static size_t describe_guest_cpu(char *out, size_t capacity) {
 
 /* A read-only regular fd preserves read/seek/dup/close semantics. Some Android
  * app sandboxes deny memfd creation or /proc/self/fd reopening; use an unlinked
- * app-private snapshot there. Never fall back to the host's description.
+ * app-private snapshot there, or the sealed memfd itself when the app has no
+ * private directory. Never fall back to the host's description.
  */
 static int open_guest_description(int flags, const char *description, size_t size) {
     if ((flags & O_ACCMODE) != O_RDONLY || open_needs_mode(flags) || (flags & O_TRUNC)) {
         errno = EACCES; return -1;
     }
     if (flags & O_DIRECTORY) { errno = ENOTDIR; return -1; }
+    int sealed = -1;
 #ifdef SYS_memfd_create
-    int backing = (int)syscall(SYS_memfd_create, "sr-guest-cpu", 1U);
+    int backing = (int)syscall(SYS_memfd_create, "sr-guest-cpu", 3U); /* CLOEXEC, ALLOW_SEALING */
     if (backing>=0) {
         int result=-1;
         if (write_snapshot(backing,description,size)>=0) {
             char path[64];
             snprintf(path, sizeof(path), "/proc/self/fd/%d", backing);
             result = open(path, flags);
+            int saved = errno;
+            if (result<0 && lseek(backing,0,SEEK_SET)==0 &&
+                fcntl(backing,1033 /* F_ADD_SEALS */,0xf /* SEAL, SHRINK, GROW, WRITE */)==0 &&
+                fcntl(backing,F_SETFD,(flags&O_CLOEXEC) ? FD_CLOEXEC : 0)==0) sealed=backing;
+            errno = saved;
         }
         int saved = errno;
-        close(backing);
+        if (sealed<0) close(backing);
         errno = saved;
         if (result>=0) return result;
     }
@@ -252,10 +259,14 @@ static int open_guest_description(int flags, const char *description, size_t siz
     errno=ENOSYS;
 #endif
     int original_error=errno;
-    if (original_error!=EACCES && original_error!=EPERM && original_error!=ENOSYS &&
-        original_error!=ENOTSUP && original_error!=ENOENT && original_error!=ELOOP) return -1;
-    int result=open_private_snapshot(flags,description,size);
-    if (result<0 && errno==ENOTSUP) errno=original_error;
+    int result=-1;
+    if (original_error==EACCES || original_error==EPERM || original_error==ENOSYS ||
+        original_error==ENOTSUP || original_error==ENOENT || original_error==ELOOP) {
+        result=open_private_snapshot(flags,description,size);
+        if (result<0 && errno==ENOTSUP) errno=original_error;
+    }
+    if (result<0) return sealed;
+    if (sealed>=0) close(sealed);
     return result;
 }
 

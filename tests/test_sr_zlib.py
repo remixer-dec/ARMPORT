@@ -79,3 +79,11 @@ class SrZlibTests(unittest.TestCase):
         self.assertEqual(result['decision'],'PASS')
         self.assertIn('ZLIB_DEFAULT decision=PASS cases=10 empty_registry=REJECTED',
             (output/'contract-native.log').read_text())
+
+    @unittest.skipUnless(platform.machine()=='aarch64','native AArch64 guest PCS')
+    def test_04_compressing_streams_round_trip_and_reset(self):
+        entries=[e for e in self.entries if e['symbol'] in ZLIB_STREAMS]
+        output=self.output/'deflate'
+        run_sr_marshal_linux_gate(output,contract_entries=entries,
+            contract_fixture=ROOT/'native/sr_marshal/tests/zlib_deflate_tests.c')
+        self.assertIn('ZLIB_DEFLATE decision=PASS',(output/'contract-native.log').read_text())

@@ -16,10 +16,11 @@ def int_array(*values):
     return struct.pack("<HHI", 0x300, 4, len(values)) + struct.pack(f"<{len(values)}i", *values)
 
 
-def manifest(launcher="Game"):
+def manifest(launcher="Game", application=()):
     """A small binary manifest: application (label), one launcher activity (name)."""
     strings = ["label", "name", "package", "android", "manifest", "application", "activity", "intent-filter", "action",
-               "category", "com.game", launcher, "android.intent.action.MAIN", "android.intent.category.LAUNCHER"]
+               "category", "com.game", launcher, "android.intent.action.MAIN", "android.intent.category.LAUNCHER",
+               *(value for _, value in application)]
     data, offsets = b"", []
     for text in strings:
         offsets.append(len(data))
@@ -39,9 +40,9 @@ def manifest(launcher="Game"):
     def end(tag):
         return struct.pack("<HHIiiii", 0x103, 16, 24, 1, -1, -1, strings.index(tag))
 
-    body += (begin("manifest", ("package", "com.game")) + begin("application", ("label", "label")) +
+    body += (begin("manifest", ("package", "com.game")) + begin("application", ("label", "label"), *application) +
              begin("activity", ("name", launcher)) + begin("intent-filter") +
-             begin("action", ("name", strings[-2])) + end("action") + begin("category", ("name", strings[-1])) +
+             begin("action", ("name", strings[12])) + end("action") + begin("category", ("name", strings[13])) +
              end("category") + end("intent-filter") + end("activity") + end("application") + end("manifest"))
     return struct.pack("<HHI", 3, 8, 8 + len(body)) + body
 
@@ -96,6 +97,48 @@ class ApkPackageTests(unittest.TestCase):
             self.assertEqual(changed[12:32], hashlib.sha1(changed[32:]).digest())
             self.assertEqual(struct.unpack_from("<I", changed, 8)[0], zlib.adler32(changed[12:]))
 
+    def test_cpu_checks_for_arm32_features_pass(self) -> None:
+        strings = [b"/proc/cpuinfo", b"Ljava/lang/String;", b"contains", b"other", b"vfp"]
+        data = 112 + 4 * len(strings) + 4 + 8
+        offsets, blob = [], b""
+        for text in strings:
+            offsets.append(data + len(blob))
+            blob += bytes([len(text)]) + text + b"\0"
+        blob += bytes(-len(blob) % 4)
+
+        def test(string, method=0, register=0):
+            return struct.pack("<BBHHHHBB", 0x1a, register, string, 0x206e, method, 0x0001, 0x0a, 2)
+
+        kept = test(3) + test(4, method=7) + test(4, register=5)
+        head = bytearray(b"dex\n035\0" + bytes(104))
+        for at, value in ((56, len(strings)), (60, 112), (68, 112 + 4 * len(strings)), (88, 1),
+                          (92, 116 + 4 * len(strings)), (108, data)):
+            struct.pack_into("<I", head, at, value)
+        dex = bytes(head) + struct.pack("<5I", *offsets) + struct.pack("<I", 1) + struct.pack("<HHI", 0, 0, 2) + blob
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result = self.package(root, dex + test(4) + kept, 0)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("cpu_feature_checks=1 ", result.stdout)
+            with zipfile.ZipFile(root / "out.apk") as archive:
+                changed = archive.read("classes.dex")
+        self.assertEqual(changed[32:], dex[32:] + struct.pack("<BBHBBHI", 0x1a, 0, 4, 0x13, 2, 1, 0) + kept)
+        self.assertEqual(changed[12:32], hashlib.sha1(changed[32:]).digest())
+
+    def test_replaced_libraries_leave_the_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "libs").mkdir()
+            (root / "libs/libone.so").write_bytes(b"library")
+            names = ["assets/libs/armeabi-v7a/libone.so", "assets/libs/armeabi-v7a/libtwo.so", "assets/libone.so"]
+            with zipfile.ZipFile(root / "in.apk", "w") as archive:
+                for name in names:
+                    archive.writestr(name, b"old")
+            subprocess.run(["java", str(SOURCE), "pack", str(root / "in.apk"), str(root / "out.apk"),
+                            str(root / "libs"), "compressed", "drop-arm32", "libone.so"], check=True, capture_output=True)
+            with zipfile.ZipFile(root / "out.apk") as archive:
+                self.assertEqual(set(archive.namelist()), {*names[1:], "lib/arm64-v8a/libone.so"})
+
     def test_start_screen_takes_over_the_launcher(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -129,6 +172,42 @@ class ApkPackageTests(unittest.TestCase):
                     "manifest com.game", "  application label org.armport.start.StartSettings", "    activity Game",
                     "      intent-filter", "        action android.intent.action.MAIN",
                     "        category android.intent.category.LAUNCHER"])
+
+    def test_own_application_class_and_full_aspect(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("libs", "start"):
+                (root / name).mkdir()
+            (root / "libs/libone.so").write_bytes(b"library")
+            (root / "start/classes.dex").write_bytes(b"start")
+            (root / "start/start-screen.json").write_text('{"choices": []}')
+            strings = [b"Lcom/game/App;"]
+            for final in (False, True):
+                header = bytearray(112)
+                struct.pack_into("<I", header, 60, 112)  # One string, its type, and the class that uses it.
+                struct.pack_into("<I", header, 68, 116)
+                struct.pack_into("<II", header, 96, 1, 120)
+                dex = bytes(header) + struct.pack("<III7I", 152, 0, 0, 0x10 * final | 1, *[0] * 6)[:40]
+                dex += bytes([len(strings[0])]) + strings[0] + b"\0"
+                with zipfile.ZipFile(root / "in.apk", "w") as archive:
+                    archive.writestr("AndroidManifest.xml", manifest(application=[("name", ".App")]))
+                    archive.writestr("classes.dex", dex)
+                result = subprocess.run(["java", str(SOURCE), "application", str(root / "in.apk")],
+                                        capture_output=True, text=True)
+                if final:
+                    self.assertIn("application class is final: com.game.App", result.stderr)
+                else:
+                    self.assertEqual(result.stdout, "com.game.App\n", result.stderr)
+            result = subprocess.run(["java", f"-Dsr.start.dir={root}/start", "-Dsr.start.popup=0", "-Dsr.full.aspect=true",
+                                     str(SOURCE), "pack", str(root / "in.apk"), str(root / "out.apk"), str(root / "libs"),
+                                     "compressed", "drop-arm32", "libone.so"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with zipfile.ZipFile(root / "out.apk") as archive:
+                xml = archive.read("AndroidManifest.xml")
+            lines = outline(xml)
+            self.assertEqual(lines[1], "  application label org.armport.start.StartSettings")
+            self.assertTrue(lines[-1].startswith("    meta-data android.max_aspect"))
+            self.assertIn(struct.pack("<If", 0x04000008, 100.0), xml)
 
     def test_setting_without_a_matching_request_fails(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

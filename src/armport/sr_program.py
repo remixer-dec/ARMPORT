@@ -22,13 +22,15 @@ from typing import Any, Final
 
 from .errors import InputError
 from .extract_elf import collect_plt_symbols
+from .extract_mono_aot import exception_handlers
 from .io import read_json, read_jsonl
 from .sr_compact_index import indexed_raw_records, published_index_binding, read_published_jsonl
 from .sr_decode import Decoded, UnsupportedEncoding, decode
 from .sr_decode_records import share_decoded
-from .sr_eh import analyze_exception_tables, bind_landing_pads
+from .sr_eh import EhAnalysis, EhFunction, analyze_exception_tables, bind_landing_pads
 from .sr_forms import _CONDITION_NAMES, _next_it_state
 from .sr_template_core import TemplateInstance
+from .worker_process import exit_with_parent
 
 
 _DECODE_REPORT_INTERVAL: Final = 262144
@@ -125,6 +127,12 @@ def _prepare_decodes(functions: Sequence[_Function], image_base: int, *,
 _relocatable_fields = attrgetter(*(item.name for item in dataclass_fields(Decoded)[2:]))
 
 
+# Calls that set LR themselves and then load PC. The second one leaves LR behind
+# a zero word, which the translated caller runs as the instruction it encodes.
+INDIRECT_CALL_KINDS = frozenset({"a32_mov_lr_pc_indirect_load_call", "a32_inline_word_indirect_load_call",
+                                 "a32_mov_lr_pc_register_call"})
+
+
 @dataclass(slots=True)
 class _Function:
     ordinal: int
@@ -140,7 +148,7 @@ class _Function:
     jump_tables: dict[int, tuple[int, ...]] = field(default_factory=dict)
     tail_edges: dict[int, str] = field(default_factory=dict)
     terminal_indirect: dict[int, str] = field(default_factory=dict)
-    # SR-C4 landing pads: rva -> "lsda" | "setjmp".
+    # SR-C4 landing pads: rva -> "lsda" | "mono" | "setjmp".
     catch_pads: dict[int, str] = field(default_factory=dict)
     terminal_boundary: bool = False
 
@@ -160,6 +168,7 @@ def _init_load_packet_worker(sections, packet_path):
     run concurrently without contending on a process-global lock.
     """
     global _LOAD_PACKET_SECTIONS
+    exit_with_parent()
     _LOAD_PACKET_SECTIONS = (sections, packet_path)
 
 
@@ -255,7 +264,7 @@ def _decode_packet_rows(rows, context):
             branch = start + int(idiom["branch_instruction_offset"])
             if idiom["kind"] in {"a32_mov_lr_pc_branch_call", "a32_pc_to_lr_branch_call"}:
                 function.call_branches.add(branch)
-            elif idiom["kind"] == "a32_mov_lr_pc_indirect_load_call":
+            elif idiom["kind"] in INDIRECT_CALL_KINDS:
                 function.indirect_call_idioms.add(branch)
             else:
                 raise InputError(f"SR_EMIT_IDIOM: unknown call idiom {idiom['kind']!r}")
@@ -604,7 +613,7 @@ def thunk_symbol(name: str) -> str:
 
 
 def attach_landing_pads(library: EmitLibrary, functions: Sequence[_Function]):
-    """Bind the LSDA landing pads of one library to its packets (SR-C4)."""
+    """Bind the landing pads and C# catch handlers of one library to its packets (SR-C4)."""
 
     analysis = analyze_exception_tables(library.source)
     for ordinal, pads in bind_landing_pads(analysis, functions).items():
@@ -612,4 +621,10 @@ def attach_landing_pads(library: EmitLibrary, functions: Sequence[_Function]):
         if function.ordinal != ordinal:
             raise InputError("SR_EMIT_PAD: packet ordinals are not positional")
         function.catch_pads.update({pad: "lsda" for pad in pads})
+    with library.source.open("rb") as stream:
+        handlers = exception_handlers(ELFFile(stream))
+    managed = EhAnalysis(functions={start: EhFunction(start, 0, found.catches)
+                                    for start, found in handlers.items() if found.catches})
+    for ordinal, pads in bind_landing_pads(managed, functions).items():
+        functions[ordinal].catch_pads.update({pad: "mono" for pad in pads})
     return analysis

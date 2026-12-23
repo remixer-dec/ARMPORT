@@ -31,6 +31,7 @@ public final class StartScreen extends Activity {
         page.setOrientation(LinearLayout.VERTICAL);
         int space = Math.round(24 * getResources().getDisplayMetrics().density);
         page.setPadding(space, space, space, space);
+        boolean choice = false;
         try {
             JSONArray choices = StartSettings.config.getJSONArray("choices");
             int[] saved = StartSettings.saved();
@@ -41,6 +42,7 @@ public final class StartScreen extends Activity {
                 page.addView(title);
                 JSONArray options = choices.getJSONObject(i).getJSONArray("options");
                 String[] names = new String[options.length()];
+                choice |= names.length > 1;
                 for (int k = 0; k < names.length; k++) names[k] = options.getJSONObject(k).getString("name");
                 ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, names);
                 adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
@@ -51,6 +53,10 @@ public final class StartScreen extends Activity {
             }
         } catch (Exception failure) {
             throw new IllegalStateException("start screen", failure);
+        }
+        if (!choice) {  // Such as a screen with one refresh rate.
+            start(false);
+            return;
         }
         ScrollView scroll = new ScrollView(this);
         scroll.addView(page);

@@ -20,7 +20,13 @@ struct sr_z_api {
     int (*init_fn)(z_streamp, int, const char *, int);
     int (*inflate_fn)(z_streamp, int);
     int (*end_fn)(z_streamp);
+    int (*reset_fn)(z_streamp);
+    int (*deflate_init_fn)(z_streamp, int, int, int, int, int, const char *, int);
+    int (*deflate_fn)(z_streamp, int);
+    int (*deflate_reset_fn)(z_streamp);
+    int (*deflate_end_fn)(z_streamp);
 };
+enum { SR_Z_INFLATE = 1, SR_Z_GZIP = 2, SR_Z_DEFLATE = 3 };
 static struct sr_z_api sr_z_api;
 static pthread_once_t sr_z_once = PTHREAD_ONCE_INIT;
 static void sr_z_load(void) {
@@ -35,6 +41,9 @@ static void sr_z_load(void) {
     SR_Z_LOAD(crc_fn,"crc32"); SR_Z_LOAD(table_fn,"get_crc_table");
     SR_Z_LOAD(open_fn,"gzopen"); SR_Z_LOAD(gets_fn,"gzgets"); SR_Z_LOAD(close_fn,"gzclose");
     SR_Z_LOAD(init_fn,"inflateInit2_"); SR_Z_LOAD(inflate_fn,"inflate"); SR_Z_LOAD(end_fn,"inflateEnd");
+    SR_Z_LOAD(reset_fn,"inflateReset"); SR_Z_LOAD(deflate_init_fn,"deflateInit2_");
+    SR_Z_LOAD(deflate_fn,"deflate"); SR_Z_LOAD(deflate_reset_fn,"deflateReset");
+    SR_Z_LOAD(deflate_end_fn,"deflateEnd");
 #undef SR_Z_LOAD
 }
 struct sr_z_allocation { struct sr_z_allocation *next; void *host; uint32_t guest, bytes; };
@@ -165,6 +174,10 @@ static void sr_z_release(voidpf opaque, voidpf host) {
     else if (!o->alloc) sr_rt_heap_free(a->guest); /* quiescent window teardown */
     free(a->host);free(a);
 }
+static void sr_z_end_stream(struct sr_z_owner *o) {
+    int (*end)(z_streamp)=o->kind==SR_Z_DEFLATE ? sr_z_api.deflate_end_fn : sr_z_api.end_fn;
+    if(o->stream.state && end) (void)end(&o->stream);
+}
 /* Called only at runtime reset/quiescence, never on ordinary entry/TLS paths. */
 void sr_marshal_zlib_reset(void) {
     int saved=errno;
@@ -172,7 +185,7 @@ void sr_marshal_zlib_reset(void) {
         struct sr_z_owner *o=sr_z_slots[i].owner;
         if(!o) continue;
         if(o->file && sr_z_api.close_fn) (void)sr_z_api.close_fn(o->file);
-        if(o->stream.state && sr_z_api.end_fn) (void)sr_z_api.end_fn(&o->stream);
+        sr_z_end_stream(o);
         while(o->allocations) sr_z_release(o,o->allocations->host);
         sr_z_forget(o);
     }
@@ -263,13 +276,13 @@ static void sr_z_gzip(struct sr_marshal_frame *f,unsigned op) {
         error=sr_printf_string(f,f->core[0],-1,1,&budget,(void **)&path);
         if(!error) error=sr_printf_string(f,f->core[1],-1,1,&budget,(void **)&mode);
         if(error) {fail(f,SR_TRAP_WINDOW_RANGE);goto done;}
-        o=sr_z_reserve(f,2,0);if(!o){result_errno=ENOMEM;goto done;}
+        o=sr_z_reserve(f,SR_Z_GZIP,0);if(!o){result_errno=ENOMEM;goto done;}
         gzFile (*provider)(const char *,const char *)=sr_hle_import_target("gzopen",(void *)sr_z_api.open_fn);
         if(!provider || !sr_z_api.close_fn) {fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
         errno=seed;o->file=provider(path,mode);result_errno=errno;
         if(o->file && sr_z_window(f,window)) f->result[0]=o->token;
     } else {
-        o=sr_z_claim(f,f->core[0],2,0);if(!o) goto done;
+        o=sr_z_claim(f,f->core[0],SR_Z_GZIP,0);if(!o) goto done;
         if(op==SR_MARSHAL_OP_GZCLOSE) {
             int (*provider)(gzFile)=sr_hle_import_target("gzclose",(void *)sr_z_api.close_fn);
             if(!provider) {fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
@@ -346,10 +359,16 @@ static void sr_z_publish(struct sr_marshal_frame *f,struct sr_z_owner *o,uint8_t
 static void sr_z_stream(struct sr_marshal_frame *f,unsigned op) {
     uint32_t address=f->core[0];uint8_t bytes[56];uint8_t *window=f->window;
     char version[2]={0};
-    if(op==SR_MARSHAL_OP_INFLATE_INIT2) {
-        if(!f->core[2] || f->core[3]!=56) {f->result[0]=(uint32_t)Z_VERSION_ERROR;return;}
-        if(!sr_z_span(f,f->core[2],1,0)) return;
-        version[0]=(char)f->window[f->core[2]];
+    unsigned kind=op>=SR_MARSHAL_OP_DEFLATE_INIT2 && op<=SR_MARSHAL_OP_DEFLATE_END ? SR_Z_DEFLATE : SR_Z_INFLATE;
+    int starts=op==SR_MARSHAL_OP_INFLATE_INIT2 || op==SR_MARSHAL_OP_DEFLATE_INIT2;
+    uint32_t memory_level=0,strategy=0;
+    if(starts) {
+        uint32_t version_at=f->core[2],size=f->core[3];
+        if(kind==SR_Z_DEFLATE && (frame_stack_u32(f,0,&memory_level) || frame_stack_u32(f,1,&strategy) ||
+                                  frame_stack_u32(f,2,&version_at) || frame_stack_u32(f,3,&size))) return;
+        if(!version_at || size!=56) {f->result[0]=(uint32_t)Z_VERSION_ERROR;return;}
+        if(!sr_z_span(f,version_at,1,0)) return;
+        version[0]=(char)f->window[version_at];
         if(version[0]!=ZLIB_VERSION[0]) {f->result[0]=(uint32_t)Z_VERSION_ERROR;return;}
     }
     if(!address) {f->result[0]=(uint32_t)Z_STREAM_ERROR;return;}
@@ -358,27 +377,39 @@ static void sr_z_stream(struct sr_marshal_frame *f,unsigned op) {
     struct sr_z_owner *o=NULL;uint8_t *input=NULL,*output=NULL;uint32_t produced=0;
     uint32_t in=sr_z_word(bytes),in_size=sr_z_word(bytes+4),out=sr_z_word(bytes+12),out_size=sr_z_word(bytes+16);
     int result=Z_STREAM_ERROR;
-    if(op==SR_MARSHAL_OP_INFLATE_INIT2) {
-        o=sr_z_reserve(f,1,address);if(!o){result=Z_MEM_ERROR;goto done;}
+    if(starts) {
+        o=sr_z_reserve(f,kind,address);if(!o){result=Z_MEM_ERROR;goto done;}
         o->alloc=sr_z_word(bytes+32);o->release=sr_z_word(bytes+36);o->opaque=o->alloc ? sr_z_word(bytes+40) : 0;
         if((o->alloc&&!sr_rt_guest_entry(o->alloc)) || (o->release&&!sr_rt_guest_entry(o->release))) {
             fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;
         }
         sr_z_read_stream(o,bytes);
         if(o->alloc||o->release) {o->stream.zalloc=sr_z_allocate;o->stream.zfree=sr_z_release;o->stream.opaque=o;}
-        int (*provider)(z_streamp,int,const char *,int)=sr_hle_import_target("inflateInit2_",(void *)sr_z_api.init_fn);
-        if(!provider || !sr_z_api.end_fn) {fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
-        o->active=f;result=provider(&o->stream,(int32_t)f->core[1],version,sizeof(z_stream));o->active=NULL;
+        if(kind==SR_Z_DEFLATE) {
+            int (*provider)(z_streamp,int,int,int,int,int,const char *,int)=
+                sr_hle_import_target("deflateInit2_",(void *)sr_z_api.deflate_init_fn);
+            if(!provider || !sr_z_api.deflate_end_fn) {fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
+            o->active=f;result=provider(&o->stream,(int32_t)f->core[1],(int32_t)f->core[2],(int32_t)f->core[3],
+                (int32_t)memory_level,(int32_t)strategy,version,sizeof(z_stream));o->active=NULL;
+        } else {
+            int (*provider)(z_streamp,int,const char *,int)=sr_hle_import_target("inflateInit2_",(void *)sr_z_api.init_fn);
+            if(!provider || !sr_z_api.end_fn) {fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
+            o->active=f;result=provider(&o->stream,(int32_t)f->core[1],version,sizeof(z_stream));o->active=NULL;
+        }
     } else {
         uint32_t token=sr_z_word(bytes+28);
         if(!token){f->result[0]=(uint32_t)Z_STREAM_ERROR;return;}
-        o=sr_z_claim(f,token,1,address);if(!o) return;
+        o=sr_z_claim(f,token,kind,address);if(!o) return;
         if(sr_z_word(bytes+32)!=o->alloc || sr_z_word(bytes+36)!=o->release || sr_z_word(bytes+40)!=o->opaque) {
             fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;
         }
-        if(op==SR_MARSHAL_OP_INFLATE_END) {
+        if(op!=SR_MARSHAL_OP_INFLATE && op!=SR_MARSHAL_OP_DEFLATE) {
             sr_z_read_stream(o,bytes);
-            int (*provider)(z_streamp)=sr_hle_import_target("inflateEnd",(void *)sr_z_api.end_fn);
+            int (*provider)(z_streamp)=
+                op==SR_MARSHAL_OP_INFLATE_END ? sr_hle_import_target("inflateEnd",(void *)sr_z_api.end_fn) :
+                op==SR_MARSHAL_OP_INFLATE_RESET ? sr_hle_import_target("inflateReset",(void *)sr_z_api.reset_fn) :
+                op==SR_MARSHAL_OP_DEFLATE_END ? sr_hle_import_target("deflateEnd",(void *)sr_z_api.deflate_end_fn) :
+                sr_hle_import_target("deflateReset",(void *)sr_z_api.deflate_reset_fn);
             if(!provider){fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
             o->active=f;result=provider(&o->stream);o->active=NULL;
         } else {
@@ -390,7 +421,9 @@ static void sr_z_stream(struct sr_marshal_frame *f,unsigned op) {
             input=in ? window+in : NULL;output=out ? malloc(out_size ? out_size : 1) : NULL;
             if(out&&!output){result=Z_MEM_ERROR;goto done;}
             sr_z_read_stream(o,bytes);o->stream.next_in=input;o->stream.next_out=output;
-            int (*provider)(z_streamp,int)=sr_hle_import_target("inflate",(void *)sr_z_api.inflate_fn);
+            int (*provider)(z_streamp,int)=kind==SR_Z_DEFLATE ?
+                sr_hle_import_target("deflate",(void *)sr_z_api.deflate_fn) :
+                sr_hle_import_target("inflate",(void *)sr_z_api.inflate_fn);
             if(!provider){fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
             o->active=f;result=provider(&o->stream,(int32_t)f->core[1]);o->active=NULL;
             if(o->stream.avail_in>in_size || o->stream.avail_out>out_size ||
@@ -412,8 +445,8 @@ static void sr_z_stream(struct sr_marshal_frame *f,unsigned op) {
     free(output);
     if(o) {
         o->stream.next_in=NULL;o->stream.next_out=NULL;
-        if((op==SR_MARSHAL_OP_INFLATE_INIT2 && (result!=Z_OK || f->status)) || !o->stream.state) {
-            if(o->stream.state && sr_z_api.end_fn) {o->active=f;(void)sr_z_api.end_fn(&o->stream);o->active=NULL;}
+        if((starts && (result!=Z_OK || f->status)) || !o->stream.state) {
+            o->active=f;sr_z_end_stream(o);o->active=NULL;
             while(o->allocations) {o->active=f;sr_z_release(o,o->allocations->host);o->active=NULL;}
             sr_z_forget(o);
         } else sr_z_unclaim(o);

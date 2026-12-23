@@ -18,6 +18,11 @@ from .sr_program import _Function, _Pc, _Resolver, continuation_symbol, entry_sy
 from .sr_template_core import TemplateResult, trap_immediate
 from .sr_templates_ctl import ControlTemplate, bind_control
 
+# Extraction proofs with a lowering of their own.
+RESTORE_PROOFS: Final = frozenset({"exact_libgcc_a32_restore_core_regs_v1", "exact_mono_a32_restore_context_v1"})
+LINKED_JUMP: Final = "terminal_a32_linked_jump_with_inline_argument"
+CONTEXT_RETURN: Final = "terminal_a32_caller_context_return"
+
 FRAME_LINES: Final = (
     "nop",
     "stp x29, x30, [sp, #-32]!",
@@ -314,6 +319,12 @@ class ControlTransfers:
 
     def dynamic_transfer(self, pc: _Pc, guest: int, template: ControlTemplate) -> tuple[tuple[str, ...], str]:
         function = self.function
+        proof = function.terminal_indirect.get(pc.rva)
+        if proof == LINKED_JUMP:
+            return self.leave("b sr_dispatch_jump"), "dispatch_jump"
+        if proof == CONTEXT_RETURN:
+            # LR is the interrupted caller's; the activation's own link was an argument.
+            return self.leave("ret"), "return"
         if template.links or pc.rva in function.indirect_call_idioms:
             image_call = self.image_call(pc)
             if image_call is not None:
@@ -343,8 +354,7 @@ class ControlTransfers:
             ), "return"
         if pc.rva in function.jump_tables:
             return self.jump_table(pc, guest, function.jump_tables[pc.rva]), "jump_table"
-        proof = function.terminal_indirect.get(pc.rva)
-        if proof == "exact_libgcc_a32_restore_core_regs_v1":
+        if proof in RESTORE_PROOFS:
             return ("b sr_resume",), "resume"
         # A coalesced packet or a cross-owner continuation can contain an
         # epilogue absent from the primary entry's static return facts. The

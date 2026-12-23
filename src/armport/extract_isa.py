@@ -213,6 +213,8 @@ def _mode_evidence_sources(
             sources.add("direct_interworking_edge")
         elif source == "a32_state_preserving_branch_stub":
             sources.add("state_preserving_direct_branch_stub")
+        elif source == "arm_only_build_attributes":
+            sources.add("arm_only_build_attributes")
         elif source == "pc_relative_control_target_consensus":
             sources.add("pc_relative_control_target_consensus")
         elif source == "ehabi_thumb_frame_correspondence":
@@ -313,6 +315,7 @@ def _entry_mode_proof(
         "ehabi_a32_stack_frame_correspondence",
         "ehabi_a32_leaf_correspondence",
         "a32_pc_relative_literal_tail_stub",
+        "arm_only_build_attributes",
     }
     selected = (
         entries[0]["mode"]

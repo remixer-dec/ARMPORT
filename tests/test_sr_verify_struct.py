@@ -1284,6 +1284,7 @@ bl sr_dispatch_call
                                      encoding=raw, it_cond=None)],
                 call_branches={rva}, returns=set(), jump_tables={},
                 tail_edges={rva: 'cold_or_shared_fragment'}, catch_owner=False,
+                terminal_indirect={},
             )
             record = dict(rva=rva, guest_pc=base+rva, transfer='call')
             symbol = f'sr_f_{base+target:08x}'

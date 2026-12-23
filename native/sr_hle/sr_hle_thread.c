@@ -35,6 +35,7 @@ struct side_object {
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     pthread_attr_t attr;
+    uint32_t stack_low, stack_size;
     pthread_mutexattr_t mutexattr;
     pthread_once_t once;
 };
@@ -477,6 +478,31 @@ int sr_hle_attr_setstacksize(uint32_t guest_object, uint32_t stack_size) {
     return status;
 }
 
+int sr_hle_attr_getdetachstate(uint32_t guest_object, int *state) {
+    int status;
+    struct side_object *item = side_get(guest_object, SIDE_ATTR, 0, &status);
+    if (!item) return status;
+    status = SR_HOST_CALL(pthread_attr_getdetachstate)(&item->attr, state);
+    side_release(item);
+    return status;
+}
+
+/* The stack is the guest's own. The host stack of the same thread is outside
+ * the ARM32 address space and holds no game frames. */
+int sr_hle_attr_getstack(uint32_t guest_object, uint32_t *low, uint32_t *size) {
+    int status;
+    struct side_object *item = side_get(guest_object, SIDE_ATTR, 0, &status);
+    if (!item) return status;
+    *low = item->stack_low;
+    *size = item->stack_size;
+    if (*size == 0) {
+        *size = __atomic_load_n(&item->state, __ATOMIC_ACQUIRE);
+        if (*size == 0) *size = SR_THREAD_STACK_DEFAULT;
+    }
+    side_release(item);
+    return 0;
+}
+
 int sr_hle_attr_destroy(uint32_t guest_object) {
     return side_destroy(guest_object, SIDE_ATTR);
 }
@@ -835,6 +861,27 @@ void sr_hle_pthread_create(struct sr_hle_frame *frame) {
     sr_hle_finish(frame, (uint32_t)status);
 }
 
+/* Only the calling thread can be described: another thread may exit, and its
+ * stack be reused, before the caller looks at the answer. */
+int sr_hle_getattr_np(uint32_t guest_thread, uint32_t guest_object) {
+    const struct sr_thread_context *context = sr_rt_thread_context_current();
+    if (context == NULL || guest_thread != sr_rt_hle_pthread_self()) return ESRCH;
+    pthread_mutex_lock(&thread_lock);
+    const struct thread_record *record = thread_find(guest_thread);
+    const int state = record && record->detached ? PTHREAD_CREATE_DETACHED : PTHREAD_CREATE_JOINABLE;
+    pthread_mutex_unlock(&thread_lock);
+    int status = side_init(guest_object, SIDE_ATTR, 0);
+    if (status) return status;
+    struct side_object *item = side_get(guest_object, SIDE_ATTR, 0, &status);
+    if (!item) return status;
+    status = pthread_attr_setdetachstate(&item->attr, state);
+    item->stack_low = context->stack_low;
+    item->stack_size = context->stack_high - context->stack_low;
+    __atomic_store_n(&item->state, item->stack_size, __ATOMIC_RELEASE);
+    side_release(item);
+    return status;
+}
+
 static void thread_join_cancel(void *opaque) {
     uint32_t token = *(uint32_t *)opaque;
     pthread_mutex_lock(&thread_lock);
@@ -1057,6 +1104,28 @@ int sr_hle_sem_destroy(uint32_t guest_object) {
     return status;
 }
 
+static sem_t *sem_host(uint32_t guest_object) {
+    pthread_mutex_lock(&semaphore_lock);
+    struct sem_record *item = sem_find(guest_object);
+    pthread_mutex_unlock(&semaphore_lock);
+    return item == NULL ? NULL : &item->host;
+}
+
+int sr_hle_sem_getvalue(uint32_t guest_object, int *value) {
+    sem_t *host = sem_host(guest_object);
+    return host == NULL ? EINVAL : SR_HOST_CALL(sem_getvalue)(host, value) == 0 ? 0 : errno;
+}
+
+int sr_hle_sem_trywait(uint32_t guest_object) {
+    sem_t *host = sem_host(guest_object);
+    return host == NULL ? EINVAL : SR_HOST_CALL(sem_trywait)(host) == 0 ? 0 : errno;
+}
+
+int sr_hle_sem_timedwait(uint32_t guest_object, const struct timespec *deadline) {
+    sem_t *host = sem_host(guest_object);
+    return host == NULL ? EINVAL : SR_HOST_CALL(sem_timedwait)(host, deadline) == 0 ? 0 : errno;
+}
+
 /* The Android armeabi-v7a userspace struct sigaction: one-word sa_mask
  * (signals 1..32) before sa_flags; not the kernel rt_sigaction layout. */
 struct sigaction32 {
@@ -1101,6 +1170,45 @@ static uint32_t guest_signal_base(const struct sr_thread_context *context, const
     return sp - context->stack_low > SR_SIGNAL_RED_ZONE + 256U ? sp - SR_SIGNAL_RED_ZONE : sp;
 }
 
+/* On ARM32 the kernel stores the interrupted registers on the stack the
+   handler runs on, and a garbage collector that stops threads with a signal
+   scans them there. The same values live here in host registers, or in the
+   native frames between translated code and the interrupted instruction.
+   Stores the ones that may be heap pointers below base; returns the new base. */
+#define SR_SIGNAL_SAVED_WORDS 1024U
+#define SR_SIGNAL_NATIVE_BYTES 65536U
+
+static uint32_t guest_signal_registers(const struct sr_thread_context *context,
+                                       const ucontext_t *frame, uint32_t base) {
+    const uint32_t bytes = SR_SIGNAL_SAVED_WORDS * 4U;
+    if (base < context->stack_low || base - context->stack_low < 4U * bytes) return base;
+    const uint32_t bottom = ((base & ~UINT32_C(7)) - bytes);
+    if (!sr_rt_window_writable(bottom, bytes)) return base;
+    uint32_t *saved = (uint32_t *)((uint8_t *)sr_rt_window_base() + bottom);
+    memset(saved, 0, bytes);
+    unsigned count = 0;
+    for (unsigned i = 0; i <= 26; ++i) {
+        const uint64_t value = frame->uc_mcontext.regs[i];
+        if (value >= SR_GUEST_HEAP_LO && value < SR_GUEST_HEAP_HI) saved[count++] = (uint32_t)value;
+    }
+    /* Records lie on this thread's native stack, newest lowest: every frame
+       below the oldest one belongs to a call made from translated code. */
+    const uintptr_t low = ((uintptr_t)frame->uc_mcontext.sp + 7U) & ~(uintptr_t)7;
+    uintptr_t high = low;
+    const struct sr_shadow_record *record =
+        (const struct sr_shadow_record *)(uintptr_t)context->shadow_stack_pointer;
+    while (record != NULL && (uintptr_t)record > high &&
+           (uintptr_t)record - low <= SR_SIGNAL_NATIVE_BYTES) {
+        high = (uintptr_t)record;
+        record = record->link;
+    }
+    for (uintptr_t at = low; at < high && count < SR_SIGNAL_SAVED_WORDS; at += 8) {
+        const uint64_t value = *(const volatile uint64_t *)at;
+        if (value >= SR_GUEST_HEAP_LO && value < SR_GUEST_HEAP_HI) saved[count++] = (uint32_t)value;
+    }
+    return bottom;
+}
+
 static void guest_signal_dispatch(uint32_t target, int signal_number,
                                   siginfo_t *info, void *opaque, bool strict, uint32_t interrupted, uint32_t native_fpsr) {
     int saved_errno = errno;
@@ -1118,7 +1226,10 @@ static void guest_signal_dispatch(uint32_t target, int signal_number,
             context->fpscr_image = interrupted_fpscr;
             context->reserved0 &= ~(SR_FP_STATUS_LAZY | SR_FP_LANES_CACHED);
         }
-        const uint32_t base = context != NULL ? guest_signal_base(context, opaque, interrupted) : 0;
+        uint32_t base = context != NULL ? guest_signal_base(context, opaque, interrupted) : 0;
+        if (base != 0 && opaque != NULL && signal_number != SIGSEGV && signal_number != SIGBUS &&
+            signal_number != SIGILL && signal_number != SIGFPE)
+            base = guest_signal_registers(context, opaque, base);
         if (context != NULL && base >= context->stack_low + 128) {
             guest_info = (base - 128U) & ~UINT32_C(7);
             if (sr_rt_window_writable(guest_info, 128)) {
@@ -1280,6 +1391,18 @@ static uint32_t host_mask_to_guest(const sigset_t *host) {
     for (int signal_number = 1; signal_number <= 32; ++signal_number)
         if (sigismember(host, signal_number) == 1) guest |= UINT32_C(1) << (signal_number - 1);
     return guest;
+}
+
+/* Signals 33 and up belong to the platform: they keep the mask they have. */
+int sr_hle_sigsuspend(uint32_t guest_mask) {
+    sigset_t mask;
+    int status = pthread_sigmask(SIG_SETMASK, NULL, &mask);
+    if (status) return status;
+    for (int signal_number = 1; signal_number <= 32; ++signal_number) {
+        if (guest_mask & (UINT32_C(1) << (signal_number - 1))) sigaddset(&mask, signal_number);
+        else sigdelset(&mask, signal_number);
+    }
+    return SR_HOST_CALL(sigsuspend)(&mask) == 0 ? 0 : errno;
 }
 
 void sr_hle_sigaction(struct sr_hle_frame *frame) {

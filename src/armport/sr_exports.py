@@ -21,6 +21,7 @@ from typing import Any, Final
 
 from elftools.elf.elffile import ELFFile
 
+from .apk_libraries import armv7_library_entries
 from .errors import InputError, ToolchainError
 from .io import read_json, stable_digest, write_json
 from .sr_boundary import load_boundary_ledger
@@ -212,10 +213,13 @@ def _scan_code_loads(data: bytes, code_offset: int, strings: Sequence[str],
                 else:
                     count = (word >> 8) & 0xff
                     registers = list(range(operands[1], operands[1] + count))
-                if count != 1 or registers[0] not in constants:
-                    raise InputError(
-                        f"SR_D5_DEX_LOAD: unresolved System.loadLibrary argument in {caller}"
-                    )
+                if count != 1:
+                    raise InputError(f"SR_D5_DEX_LOAD: malformed System.loadLibrary call in {caller}")
+                if registers[0] not in constants:
+                    # A helper given the name at run time, such as Unity's plugin loader.
+                    result.append({"caller": caller, "code_unit": pc, "name": None})
+                    pc += width
+                    continue
                 name = constants[registers[0]]
                 if not _LIBRARY_NAME.fullmatch(name) or "/" in name:
                     raise InputError(f"SR_D5_DEX_LOAD: invalid library name in {caller}")
@@ -305,7 +309,7 @@ def scan_apk_dex(apk: Path) -> dict[str, Any]:
     if Path(apk).is_dir():
         # A from-scratch frontend has no original Java side: no DEX natives,
         # and the launcher loads every original library itself.
-        return {"dex_files": [], "native_methods": [],
+        return {"dex_files": [], "native_methods": [], "runtime_named_loads": [],
                 "load_library_calls": [{"name": name[3:-3], "dex": None}
                                        for name in sorted(_apk_libraries(apk))]}
     try:
@@ -321,7 +325,9 @@ def scan_apk_dex(apk: Path) -> dict[str, Any]:
               for item in file["native_methods"]]
     loads = [dict(item, dex=file["name"]) for file in files
              for item in file["load_library_calls"]]
-    return {"dex_files": names, "native_methods": native, "load_library_calls": loads}
+    return {"dex_files": names, "native_methods": native,
+            "load_library_calls": [item for item in loads if item["name"] is not None],
+            "runtime_named_loads": [item for item in loads if item["name"] is None]}
 
 
 def _jni_escape(value: str) -> str:
@@ -363,11 +369,8 @@ def _original_libraries(apk: Path):
             yield str(path), path.name, path.read_bytes()
         return
     with zipfile.ZipFile(apk) as archive:
-        for name in sorted(archive.namelist()):
-            prefix = "lib/armeabi-v7a/"
-            if not name.startswith(prefix) or "/" in name[len(prefix):] or not name.endswith(".so"):
-                continue
-            yield name, name[len(prefix):], archive.read(name)
+        for library, entry in armv7_library_entries(archive).items():
+            yield entry.filename, library, archive.read(entry)
 
 
 def _apk_libraries(apk: Path) -> dict[str, dict[str, Any]]:
@@ -408,6 +411,9 @@ def build_export_plan(apk: Path, ledger: Mapping[str, Any],
     if activity_jni_void and not (activity_jni and activity_jni_fields and activity_jni_arrays):
         raise InputError("SR_D5_PLAN: void JNI contract requires activity, field and array JNI")
     census = scan_apk_dex(apk)
+    if census["runtime_named_loads"]:
+        raise InputError("SR_D5_DEX_LOAD: unresolved System.loadLibrary argument in "
+                         + census["runtime_named_loads"][0]["caller"])
     libraries = _apk_libraries(apk)
     loaded_names = sorted({str(item["name"]) for item in census["load_library_calls"]})
     loaded_libraries = sorted(f"lib{name}.so" for name in loaded_names)
@@ -1007,6 +1013,9 @@ def build_jni_surface_plan(apk: Path, ledger: Mapping[str, Any],
     if set(loaded) - set(product):
         raise InputError("SR_D5_LOAD_LIBRARY: loaded library is not translated: " +
                          ", ".join(sorted(set(loaded) - set(product))))
+    if census["runtime_named_loads"]:
+        # The name is unknown here, so any translated library may be the one loaded.
+        loaded = sorted(set(loaded) | (set(product) & set(apk_libraries)))
     definitions: dict[str, list[tuple[str, int]]] = {}
     for library in loaded:
         for symbol, value in apk_libraries[library]["exports"].items():

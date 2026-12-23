@@ -709,9 +709,21 @@ def _internal_import_targets(prelink_dir: Path, image: str) -> dict[str, set[int
     return result
 
 
+def _reachable(library: str, dependencies: Mapping[str, Sequence[str]]) -> set[str]:
+    """``library`` and everything it depends on, directly or not."""
+    found, pending = {library}, [library]
+    while pending:
+        for name in dependencies.get(pending.pop(), ()):
+            if name not in found:
+                found.add(name)
+                pending.append(name)
+    return found
+
+
 def _address_taken_import_slots(
     prelink_dir: Path, image_owners: Mapping[str, str],
     bindings: Sequence[Mapping[str, Any]], trampolines: Sequence[Mapping[str, Any]],
+    dependencies: Mapping[str, Sequence[str]],
 ) -> dict[str, tuple[ModuleTrampoline, ...]]:
     """Dispatch rows for import addresses a guest image stores as data.
 
@@ -720,12 +732,14 @@ def _address_taken_import_slots(
     a word (libcurl's Curl_ccalloc = calloc, its default fwrite_func) dispatches
     at run time, so the slot routes to the importer's own thunk, where its PLT
     call goes.  JUMP_SLOT words are only read by PLT calls, bound statically.
+    When several libraries store the address, the one all the others depend on
+    serves it: it is loaded whenever any of them runs.
     """
     slots = {str(item["symbol"]): int(item["guest_address"])
              for item in bindings if item.get("class") == "IMPORT"}
     thunks = {(str(item["image"]), str(item["symbol"])): str(item["thunk_symbol"])
               for item in trampolines}
-    owners: dict[int, tuple[str, str]] = {}
+    owners: dict[int, dict[str, str]] = {}
     for image, library in sorted(image_owners.items()):
         path = prelink_dir / f"{image}.relocations.jsonl.gz"
         with gzip.open(path, "rt", encoding="utf-8") as handle:
@@ -740,11 +754,15 @@ def _address_taken_import_slots(
                 thunk = thunks.get((library, symbol))
                 if thunk is None:
                     raise InputError(f"SR_MODULE_IMPORT_ADDRESS: {library} has no {symbol} thunk")
-                if owners.setdefault(slots[symbol], (library, thunk)) != (library, thunk):
-                    raise InputError(f"SR_MODULE_IMPORT_ADDRESS: {symbol} escapes from two libraries")
+                owners.setdefault(slots[symbol], {})[library] = thunk
+    names = {address: symbol for symbol, address in slots.items()}
     result: dict[str, list[ModuleTrampoline]] = {}
-    for guest, (library, thunk) in sorted(owners.items()):
-        result.setdefault(library, []).append(ModuleTrampoline(guest, thunk))
+    for guest, thunks in sorted(owners.items()):
+        library = next((name for name in sorted(thunks)
+                        if all(name in _reachable(other, dependencies) for other in thunks)), None)
+        if library is None or len(set(thunks.values())) != 1:
+            raise InputError(f"SR_MODULE_IMPORT_ADDRESS: {names[guest]} escapes from two libraries")
+        result.setdefault(library, []).append(ModuleTrampoline(guest, thunks[library]))
     return {name: tuple(values) for name, values in result.items()}
 
 
@@ -771,14 +789,7 @@ def _g2g_requires_dispatch(importer: str, target: str, product: Mapping[str, Any
     target_owner = owners.get(target)
     if target_owner is None or importer not in dependencies:
         raise InputError(f"SR_MODULE_G2G: unsupported product edge {importer} -> {target}")
-    reachable = {importer}
-    pending = [importer]
-    while pending:
-        for owner in dependencies[pending.pop()]:
-            if owner not in reachable:
-                reachable.add(owner)
-                pending.append(owner)
-    return target_owner not in reachable
+    return target_owner not in _reachable(importer, dependencies)
 
 
 def _resolve_direct_import_thunks(
@@ -1021,6 +1032,7 @@ def build_product_link_kit(
     lent = _address_taken_import_slots(
         inputs.prelink_dir, {v["name"]: v["owner"] for v in product["images"]},
         ledger["bindings"], plan["trampolines"],
+        {v["name"]: v["dependencies"] for v in product["libraries"]},
     )
     for library, slots in lent.items():
         trampolines[library] += slots
@@ -1559,13 +1571,29 @@ _M0_HEAP_IMPORTS: Final[Mapping[str, str]] = {
     "calloc": "sr_rt_heap_calloc",
     "free": "sr_rt_heap_free",
     "malloc": "sr_rt_heap_malloc",
+    "memalign": "sr_rt_heap_memalign",
     "realloc": "sr_rt_heap_realloc",
+}
+# Pure memory and string functions: result, then arguments, "p" for a guest address.
+_M0_LIBC_IMPORTS: Final[Mapping[str, str]] = {
+    "memchr": "pp", "memcmp": "ipp", "memcpy": "ppp", "memmove": "ppp", "memset": "pp",
+    "strcasecmp": "ipp", "strcat": "ppp", "strchr": "pp", "strcmp": "ipp", "strcpy": "ppp",
+    "strlen": "ip", "strncat": "ppp", "strncmp": "ipp", "strncpy": "ppp", "strrchr": "pp",
+    "strstr": "ppp",
 }
 _M0_NORETURN_IMPORTS: Final = frozenset({"__assert2", "abort", "exit"})
 
 
 def _m0_stub_body(import_name: str) -> list[str]:
     runtime = _M0_HEAP_IMPORTS.get(import_name)
+    before, after = [], []
+    if (contract := _M0_LIBC_IMPORTS.get(import_name)) is not None:
+        runtime = import_name
+        # x28 is the start of the 32-bit address space.
+        before = [f"    add x{index}, x28, w{index}, uxtw"
+                  for index, kind in enumerate(contract[1:]) if kind == "p"]
+        if contract[0] == "p":
+            after = ["    sub x16, x0, x28", "    cmp x0, #0", "    csel x0, xzr, x16, eq"]
     if runtime is not None:
         # x10 is the guest LR, x15 the thread context, and q4-q7 contain the
         # guest's callee-saved d8-d15 lanes.  Preserve them across the native
@@ -1576,7 +1604,9 @@ def _m0_stub_body(import_name: str) -> list[str]:
             "    str x30, [sp, #16]",
             "    stp q4, q5, [sp, #32]",
             "    stp q6, q7, [sp, #64]",
+            *before,
             f"    bl {runtime}",
+            *after,
             "    ldp q6, q7, [sp, #64]",
             "    ldp q4, q5, [sp, #32]",
             "    ldr x30, [sp, #16]",

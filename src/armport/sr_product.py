@@ -28,8 +28,11 @@ GL_UPLOAD_SYMBOLS = ("glTexImage2D", "glCompressedTexImage2D", "glTexSubImage2D"
 
 # How the product treats the device. They reach only the runtime build and the
 # package, so a linked product accepts new values (see with_device_settings).
-DEVICE_SETTINGS = ("arm32_cpu_identity", "egl_depth_bits", "gl_depth_offset_bits", "gl_hidden_extensions",
-                   "gl_hidden_vendors", "start_screen")
+DEVICE_SETTINGS = ("arm32_cpu_identity", "display", "egl_depth_bits", "game_text", "gl_depth_offset_bits", "gl_hidden_extensions",
+                   "gl_hidden_vendors", "start_screen", "thread_booster")
+# Those that only the package uses, so they do not need a new native build either.
+PACKAGE_SETTINGS = ("display", "egl_depth_bits", "game_text", "start_screen", "thread_booster")
+THREAD_BOOSTER = "libthreadbooster.so"
 
 
 def safe_library_name(name: str) -> str:
@@ -90,6 +93,34 @@ def _start_screen_error(screen: Any, images: set[str]) -> str | None:
             if not isinstance(text, str) or not re.fullmatch(r"[ -~]*", text) or (text and buffer is None):
                 return "start_screen option text"
     return None
+
+
+def _display_error(display: Any) -> str | None:
+    """Why ``display`` is not a display setting, or None.
+
+    ``immersive`` fills the whole screen, cutout included. ``refresh_rate`` is
+    "choose" (the start popup lists what the screen supports), or a rate to
+    lock: "highest" or a number, for which the closest supported one is used.
+    """
+    if not isinstance(display, dict) or not display or set(display) - {"immersive", "refresh_rate"}:
+        return "display fields"
+    if display.get("immersive", True) is not True:
+        return "display immersive must be true or absent"
+    rate = display.get("refresh_rate", "choose")
+    if rate not in ("choose", "highest") and (type(rate) is not int or not 24 <= rate <= 480):
+        return "display refresh_rate must be choose, highest or 24 to 480"
+    return None
+
+
+def start_options(profile: Mapping[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+    """What the packaged start code reads, or None without any, and whether it shows a popup."""
+
+    choices = profile.get("start_screen", {}).get("choices", [])
+    display = profile.get("display", {})
+    if not choices and not display:
+        return None, False
+    popup = display.get("refresh_rate") == "choose" or any(len(choice["options"]) > 1 for choice in choices)
+    return {"choices": choices, **({"display": display} if display else {})}, popup
 
 
 def validate_product_profile(profile: Mapping[str, Any]) -> None:
@@ -186,6 +217,17 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
         fail("gl_depth_offset_bits must be 16 or 24")
     if "start_screen" in profile and (reason := _start_screen_error(profile["start_screen"], image_names)):
         fail(reason)
+    if "display" in profile and (reason := _display_error(profile["display"])):
+        fail(reason)
+    if not isinstance(profile.get("thread_booster", False), bool):
+        fail("thread_booster must be a boolean")
+    # A unity_text.py CSV file, relative to the repository, and its column to use.
+    text = profile.get("game_text", {"file": "a", "language": "a"})
+    if (not isinstance(text, dict) or set(text) != {"file", "language"}
+            or any(not isinstance(v, str) or not v for v in text.values())):
+        fail("game_text needs a file and a language")
+    if THREAD_BOOSTER in names:
+        fail(f"{THREAD_BOOSTER} is added by the package")
     product_link_order(profile)  # Cycles cannot become loader/linker ordering accidents.
     dependencies = {v["name"]: v["dependencies"] for v in libraries}
     for name in names:

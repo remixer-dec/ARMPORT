@@ -14,7 +14,7 @@
     <div class="page-intro">
       <p class="eyebrow">Static recompilation</p>
       <h1>New SR pipeline</h1>
-      <p class="muted">Pick an APK, choose its ARMv7 libraries and review the proposed product layout, device and stage settings. Creating writes the project inputs, a product profile and <code>pipelines/&lt;id&gt;/pipeline.json</code>; nothing existing is overwritten.</p>
+      <p class="muted">Pick an APK, check the suggested settings and create. Existing files are never overwritten.</p>
     </div>
     <main class="new-shell">
       <section class="panel new-step" id="step-apk">
@@ -28,51 +28,77 @@
           <button id="inspect" class="primary">Inspect</button>
         </div>
         <p id="apk-note" class="muted"></p>
+        <div id="game-text" hidden>
+          <h3>Game text</h3>
+          <p class="muted">Download the game's text as a CSV file, fill in the <b>translation</b> column and load it here. Rename that column or add more to keep several languages in one file; each build uses one.</p>
+          <div class="new-row">
+            <button id="text-download" type="button">Download text (CSV)</button>
+            <label class="new-field"><span>Translated CSV (optional)</span><input id="text-upload" type="file" accept=".csv"></label>
+            <label class="new-field" id="text-language-field" hidden><span>Language to build</span><select id="text-language"></select></label>
+          </div>
+          <p id="text-note" class="muted"></p>
+        </div>
       </section>
       <div id="steps" hidden>
         <section class="panel new-step">
-          <h2><span>2</span>Libraries to translate</h2>
-          <table class="new-table" id="libraries"></table>
+          <h2><span>2</span>Libraries</h2>
+          <p class="muted">Pick the libraries to translate. Under <b>Needs</b>, <i class="need-selected">green</i> is translated here, <i class="need-missing">amber</i> is missing, and the rest comes with Android.</p>
+          <div class="table-scroll"><table class="new-table" id="libraries"></table></div>
           <ul id="warnings" class="new-warnings"></ul>
         </section>
         <section class="panel new-step">
           <h2><span>3</span>Names</h2>
-          <div class="new-grid">
-            <label class="new-field"><span>Project</span><input id="project"></label>
-            <label class="new-field"><span>Pipeline id</span><input id="pipeline"></label>
-            <label class="new-field grow"><span>Title</span><input id="title"></label>
+          <div class="new-grid names-grid">
+            <label class="new-field"><span>Project</span><input id="project"><small>Folder name, and the name of the built APK.</small></label>
+            <label class="new-field"><span>Pipeline id</span><input id="pipeline"><small>Must be unique. A project can have several.</small></label>
+            <label class="new-field"><span>Title</span><input id="title"><small>Shown in the dashboard.</small></label>
           </div>
           <p id="names-note" class="muted"></p>
         </section>
         <section class="panel new-step">
-          <h2><span>4</span>Product layout</h2>
-          <p class="muted">Each library gets a fixed guest image base in the 0x10000000–0x18000000 region; the support image follows them. Every other library must link directly to the runtime owner.</p>
-          <table class="new-table" id="layout"></table>
-          <div class="new-grid">
-            <label class="new-field"><span>Runtime owner</span><select id="runtime"></select></label>
-            <label class="new-field"><span>Qualification runner</span><select id="runner"></select></label>
-            <label class="new-field"><span>Support image base</span><input id="support-base" class="mono"></label>
-            <label class="new-check"><input id="mod-support" type="checkbox"> Mod support (export translated entries for mods)</label>
+          <h2><span>4</span>Mods and memory layout</h2>
+          <label class="check-row"><input id="mod-support" type="checkbox"><span><b>Mod support</b><small>Lets mods find and replace game functions. Turn off for a smaller build without mods.</small></span></label>
+          <div id="lookup" class="sub-option"><span>Address helpers for mods in</span><span id="lookup-libraries"></span><small>Only if a mod asks for them.</small></div>
+          <details class="new-advanced">
+            <summary>Memory layout (set automatically)</summary>
+            <div class="table-scroll"><table class="new-table" id="layout"></table></div>
+          </details>
+          <div id="game-options" class="check-list">
+            <h3>Game options for <span id="engine"></span></h3>
+            <p id="game-options-off" class="muted">Turn mod support off to use these.</p>
+            <label class="check-row"><input id="immersive" type="checkbox"><span><b>Full screen on any phone</b><small>Hides the system bars, uses the area around the camera cutout and removes the black bars older games get on long screens.</small></span></label>
+            <label class="check-row"><input id="refresh" type="checkbox"><span><b>Screen refresh rate</b><small>Uses only rates the screen supports. The game may still limit its own frame rate.</small></span></label>
+            <div id="refresh-choice" class="sub-option">
+              <select id="refresh-rate" aria-label="Refresh rate">
+                <option value="choose">Player chooses in a start popup</option>
+                <option value="highest">Lock to the screen's highest</option>
+                <option value="60">Lock to 60 Hz</option>
+                <option value="90">Lock to 90 Hz</option>
+                <option value="120">Lock to 120 Hz</option>
+                <option value="144">Lock to 144 Hz</option>
+              </select>
+              <small>A locked rate the screen lacks becomes the closest one it has.</small>
+            </div>
+            <label class="check-row"><input id="booster" type="checkbox"><span><b>Thread booster</b><small>Adds libthreadbooster.so, which makes calls between Android and the game faster on Android 10 and newer. Older versions ignore it.</small></span></label>
           </div>
         </section>
         <section class="panel new-step">
-          <h2><span>5</span>Device and stages</h2>
-          <div class="new-grid">
-            <label class="new-field grow"><span>Device worker endpoint</span><input id="endpoint" class="mono" placeholder="http://HOST:49321"></label>
-            <label class="new-check"><input id="canaries" type="checkbox"> Instruction canaries before each A5–A8 campaign</label>
+          <h2><span>5</span>Device and builds</h2>
+          <label class="new-field"><span>Test device address</span><input id="endpoint" class="mono" placeholder="http://HOST:49321"><small>The ARM32 phone that checks translated code against the original. Required.</small></label>
+          <div class="check-list">
+            <label class="check-row"><input id="canaries" type="checkbox"><span><b>Quick device check first</b><small>Tests a small sample before each long test, so problems show up early.</small></span></label>
+            <div id="groups" class="check-list"></div>
           </div>
-          <div id="groups" class="new-groups"></div>
         </section>
         <section class="panel new-step">
-          <h2><span>6</span>Guest optimizations</h2>
-          <p class="muted">Pre-selected: the <code>sr-product</code> graph defaults. Options that limit or break mods, or need a pre-ARMv8.4 CPU, say so.</p>
-          <div id="optimizations" class="new-options"></div>
+          <h2><span>6</span>Optimizations</h2>
+          <p class="muted">The defaults suit most games. <b>Limited</b> means some mod patches are refused with a reason. <b>Can break</b> means a mod change or safety check may be lost without warning.</p>
+          <div id="optimizations" class="opt-list"></div>
         </section>
         <section class="panel new-step new-create">
-          <h2><span>7</span>Create</h2>
-          <label class="new-check"><input id="start" type="checkbox"> Start the pipeline right away</label>
-          <button id="create" class="primary">Create pipeline</button>
+          <label class="check-row"><input id="start" type="checkbox"><span><b>Start right away</b></span></label>
           <p id="result" class="muted"></p>
+          <button id="create" class="primary">Create pipeline</button>
         </section>
       </div>
     </main>

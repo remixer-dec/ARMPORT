@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
+from io import BytesIO
 import re
 from typing import Any, Iterable
 
+from elftools.elf.elffile import ELFFile
+
+from .extract_elf import marked_data_ranges
 from .io import stable_digest
 from .sr_contract import GUEST_TO_HOST_W
 
@@ -211,6 +216,7 @@ def build_executable_ownership(
                     "entries": [],
                 }
 
+    marked_data = marked_data_ranges(ELFFile(BytesIO(image))) if image is not None and image[:4] == b"\x7fELF" else {}
     section_records: list[dict[str, Any]] = []
     byte_counts: dict[str, int] = defaultdict(int)
     shared_groups: dict[str, dict[str, Any]] = {}
@@ -234,6 +240,11 @@ def build_executable_ownership(
                 claims=claims.get(section_index, []),
                 shared_groups=shared_groups,
             )
+            address = int(section.get("address", 0))
+            if section_index in marked_data:
+                regions = _classify_marked_data(
+                    regions, [(start - address, end - address) for start, end in marked_data[section_index]]
+                )
             if image is not None:
                 regions = _classify_bounded_a32_gaps(
                     regions=regions,
@@ -1177,6 +1188,41 @@ def _partition_section(
         else:
             regions.append(record)
     return regions
+
+
+def _classify_marked_data(
+    regions: list[dict[str, Any]], marked: list[tuple[int, int]]
+) -> list[dict[str, Any]]:
+    """Name the unclaimed bytes that the library's own symbols call data.
+
+    Tables kept beside the code, like those of ahead-of-time compiled C#,
+    belong to no function and must not be translated as leftover code.
+    """
+
+    starts = [start for start, _ in marked]
+    result: list[dict[str, Any]] = []
+    for region in regions:
+        if region["classification"] != "unowned_bytes":
+            result.append(region)
+            continue
+        cursor = int(region["offset"])
+        limit = cursor + int(region["size"])
+        for start, end in marked[max(0, bisect_right(starts, cursor) - 1):]:
+            if start >= limit:
+                break
+            start, end = max(start, cursor), min(end, limit)
+            if start >= end:
+                continue
+            if start > cursor:
+                result.append({**region, "offset": cursor, "size": start - cursor})
+            result.append({
+                **region, "offset": start, "size": end - start, "classification": "proved_embedded_data",
+                "source_kinds": ["data"], "evidence": ["mapping_symbol"],
+            })
+            cursor = end
+        if cursor < limit:
+            result.append({**region, "offset": cursor, "size": limit - cursor})
+    return result
 
 
 def _classify_bounded_a32_gaps(

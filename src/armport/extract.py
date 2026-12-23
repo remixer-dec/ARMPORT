@@ -31,6 +31,7 @@ from .extract_instructions import (
     _thumb_immediate_control_target,
 )
 from .extract_isa import _candidate_entry_evidence, _validate_external_isa_state_evidence
+from .extract_mono_aot import exception_handlers
 from .extract_models import (
     _DecodeRejected, _DecodedFunction, _DiscoveredTarget, _EntryPoint, _IsaStateProof, _Mapping,
     _RelocationEvidence, _Seed, _Symbol,
@@ -175,7 +176,7 @@ class _ModuleScan:
             elf, RelocationSection, SymbolTableSection, self.mappings
         )
         self.pointer_seeds = _collect_relocated_code_pointer_seeds(
-            elf, self.address_relocations
+            elf, self.address_relocations, self.mappings
         )
         for issue in exidx_issues:
             self._reject(None, issue)
@@ -243,6 +244,7 @@ class _ModuleScan:
         _attach_landing_pads(
             self.path, self.candidates, self.exidx_seeds, self.rejected, self.module_id
         )
+        _attach_mono_handlers(self.elf, self.candidates, candidate_issues)
         if runtime_reference is not None:
             self._apply_runtime_reference(runtime_reference)
         for symbol, reason, entry_evidence in candidate_issues:
@@ -379,6 +381,7 @@ class _ModuleScan:
         _recover_a32_pc_relative_literal_tail_states(
             **module, **code, allocated_data_ranges=self.allocated_data_ranges
         )
+        _recover_arm_only_states(self.candidates, ranged, self.architecture)
 
     def _round_decodes(
         self, work: _RoundWork, executor: DecodeExecutor
@@ -488,7 +491,7 @@ class _ModuleScan:
         redecodes = self._render_functions(ranged, (callbacks, dispatches, direct_calls))
 
         self._report({'phase': 'callback_branch_recovery', 'progress': 99.0})
-        for packet_document in callbacks.recover():
+        for packet_document in callbacks.recover(self.rejected):
             dispatches.add_packet(packet_document)
             direct_calls.add_packet(packet_document)
             self._emit(packet_document)
@@ -1080,6 +1083,34 @@ def _merge_candidate(
     )
 
 
+def _attach_mono_handlers(
+    elf: Any,
+    candidates: dict[tuple[int, int], _Symbol],
+    issues: list[tuple[str | None, str, dict[str, Any] | None]],
+) -> None:
+    """Give compiled C# methods the handlers only their exception records name.
+
+    A catch handler is resumed inside the method's activation, like a landing
+    pad. The others are called and return, so each is an entry of its own.
+    """
+
+    handlers = exception_handlers(elf)
+    if not handlers:
+        return
+    owners = {candidate.address: candidate for candidate in candidates.values()}
+    for start, found in handlers.items():
+        owner = owners.get(start)
+        if owner is None:
+            raise InputError(f"SR_MONO_AOT_CLAUSE: no function starts at method 0x{start:x}")
+        if found.catches:
+            owner.unwind = {**(owner.unwind or {"kind": "mono_aot"}), "landing_pads": list(found.catches)}
+        for address in found.callable:
+            _merge_entry_point(owner, _EntryPoint(
+                address=address, thumb=False, name=f"{owner.name}_handler_{address - start:x}", exported=False,
+                seed_sources=("mono_aot_handler",), kind="exception_handler_entry",
+            ), issues)
+
+
 def _merge_entry_point(
     owner: _Symbol,
     entry: _EntryPoint,
@@ -1263,6 +1294,37 @@ def _recover_a32_branch_stub_states(
         original = candidates[(item.section_index, item.address)]
         original.thumb = False
         original.seed_sources = tuple(sorted({*original.seed_sources, source}))
+        recovered += 1
+    return recovered
+
+
+def _recover_arm_only_states(
+    candidates: dict[tuple[int, int], _Symbol],
+    ranged: list[_Symbol],
+    architecture: dict[str, Any],
+) -> int:
+    """Take the state from build attributes that permit A32 and not Thumb.
+
+    The linker merges these from every input object, and an absent Thumb tag
+    means that no object was allowed to contain Thumb code.
+    """
+
+    attributes = architecture["attributes"]
+    if (
+        attributes.get("TAG_ARM_ISA_USE") != 1
+        or attributes.get("TAG_THUMB_ISA_USE", 0) != 0
+        or architecture["attribute_conflicts"]
+        or architecture["attribute_parse_errors"]
+    ):
+        return 0
+    source = "arm_only_build_attributes"
+    recovered = 0
+    for item in ranged:
+        if item.thumb is not None or item.state_conflicts or item.address % 4:
+            continue
+        for entry in (item, candidates[(item.section_index, item.address)]):
+            entry.thumb = False
+            entry.seed_sources = tuple(sorted({*entry.seed_sources, source}))
         recovered += 1
     return recovered
 

@@ -377,7 +377,9 @@ int main(void) {
             'native/sr_hle/sr_hle_thread.c', 'native/sr_hle/sr_hle_width.c'))
         calls = set(re.findall(r'SR_HOST_CALL\((\w+)\)', native))
         calls.update(re.findall(r'sr_hle_import_target\(\s*"(\w+)"', native))
-        self.assertEqual(calls, set(_SPECIAL_OPERATIONS))
+        # The runtime answers these from its own heap and thread records.
+        internal = {'memalign', 'pthread_attr_getstack', 'pthread_getattr_np'}
+        self.assertEqual(calls | internal, set(_SPECIAL_OPERATIONS))
         plan = build_marshal_plan(self.ledger, self.thunks, shader_sources=True)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -498,6 +500,10 @@ int main(void) {
             kit = root / "kit"
             plan = generate_marshal_kit(LEDGER, THUNK_KIT, kit)
             self.assertEqual((kit / "thunk-plan.json").read_bytes(), THUNKS.read_bytes())
+            calls = "".join(path.read_text() for path in kit.rglob("sr_marshal_calls.c"))
+            # A 32-bit long is signed: fseek(file, -22, SEEK_CUR) seeks backwards.
+            self.assertIn("int64_t arg_1 = (int64_t)(int32_t)guest_1;", calls)
+            self.assertNotIn("(int64_t)guest_", calls)
             compile_report = compile_marshal_kit(kit)
             link_report = run_sr_marshal_linux_link_gate(kit, root / "link")
             # Mods hook fopen per calling library, so each needs its own slot,

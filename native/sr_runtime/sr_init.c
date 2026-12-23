@@ -620,6 +620,13 @@ uint64_t sr_resume_prepare(struct sr_thread_context *context) {
             guest_sp > record->guest_sp_high) {
             continue;
         }
+        /* A C# finally block is called inside its method's frame and has a
+           record of its own at that sp. The method was entered above it. */
+        const struct sr_shadow_record *outer = record->link;
+        if (guest_sp == record->guest_sp_high && outer != NULL && outer->kind == SR_SHADOW_CATCH &&
+            outer->function == function && outer->guest_sp_high >= guest_sp) {
+            continue;
+        }
         uint32_t low = 0;
         uint32_t high = function->pad_count;
         while (low < high) {

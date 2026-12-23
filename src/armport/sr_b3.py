@@ -50,7 +50,9 @@ _LOCAL_BRANCH_TARGET: Final = re.compile(r"^\.Lsrc_([0-9a-fA-F]+)$")
 # the emitter lowers to sr_dispatch_call (packet direct_call_idioms).
 SYNTHETIC_CALL_LINK_POLICY: Final = "proved-a32-pc-to-lr-links-v2"
 _PROVED_CALL_IDIOMS: Final = frozenset({"a32_mov_lr_pc_branch_call", "a32_pc_to_lr_branch_call",
-                                        "a32_mov_lr_pc_indirect_load_call"})
+                                        "a32_mov_lr_pc_indirect_load_call",
+                                        "a32_inline_word_indirect_load_call",
+                                        "a32_mov_lr_pc_register_call"})
 
 
 def source_call_returns(candidate: SrFunctionCandidate, packet: Mapping[str, Any], *,
@@ -80,7 +82,8 @@ def _proved_idiom_call_returns(candidate, packet) -> set[int]:
     """Return sites of the packet's proved A32 MOV LR,PC call idioms.
 
     These are the same facts the emitter binds as calls; the producer must be
-    the adjacent instruction before the transfer and the link its PC+8.
+    the adjacent instruction before the transfer and the link its PC+8, or
+    PC+12 when the call returns behind one inline word.
     """
     evidence = packet.get("extraction_evidence") or {}
     returns = set()
@@ -91,7 +94,8 @@ def _proved_idiom_call_returns(candidate, packet) -> set[int]:
         link = idiom.get("return_instruction_offset")
         if (any(type(value) is not int for value in (producer, branch, link))
                 or producer < 0 or producer % 4 or branch != producer + 4
-                or link != producer + 8 or link > candidate.code_size):
+                or link != producer + (12 if idiom["kind"] == "a32_inline_word_indirect_load_call" else 8)
+                or link > candidate.code_size):
             raise InputError("SR_FUNCTION_CALL_RETURNS: invalid proved call idiom")
         returns.add(candidate.entry + link)
     return returns

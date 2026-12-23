@@ -177,6 +177,88 @@
       ]
     },
     {
+      "id": "guest-libc",
+      "each": "LIBRARIES",
+      "title": "32-bit system functions {item.name} (remote NDK, two builds)",
+      "group": "link",
+      "family": "sr-guest-libc",
+      "command": [
+        "{python}",
+        "tools/sr_guest_libc_build.py",
+        {
+          "each": "LIBRARIES",
+          "where": {
+            "kind": "product"
+          },
+          "args": [
+            "--image",
+            "{each.name}:{each.source}"
+          ]
+        },
+        "--remote-host",
+        "{REMOTE_BUILD_HOST}",
+        "-o",
+        "{dir}/guest-libc"
+      ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/guest-libc/build-report.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      },
+      "description": "Builds the Android system functions this game needs that work better as 32-bit code ({item.name}), twice, and checks both copies match. Only the functions its libraries lack are included.",
+      "where": {
+        "build": "guest-libc"
+      },
+      "resources": [
+        "remote-builder"
+      ]
+    },
+    {
+      "id": "mono-aot",
+      "each": "LIBRARIES",
+      "title": "Compile the game's C# to {item.name} (on the phone, with its own Mono)",
+      "group": "survey",
+      "family": "sr-mono-aot",
+      "command": [
+        "{python}",
+        "tools/sr_mono_aot.py",
+        "--apk",
+        "{APK}",
+        "--mono",
+        "{item.mono}",
+        "--remote-host",
+        "{REMOTE_BUILD_HOST}",
+        "--cache-root",
+        "{CACHE}/mono-aot",
+        "-o",
+        "{dir}/csharp"
+      ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/csharp/report.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      },
+      "description": "Turns the game's C# code into ordinary ARM32 code ahead of time, using the Mono library the game ships, so it can be translated like the rest. Needs the phone connected over ADB; nothing is installed on it.",
+      "where": {
+        "build": "mono-aot"
+      },
+      "resources": [
+        "remote-builder"
+      ]
+    },
+    {
       "id": "boundary",
       "title": "SR-C1 product boundary ledger",
       "group": "link",
@@ -2086,7 +2168,7 @@
       "resources": [
         "remote-builder"
       ],
-      "title": "Current mods + native inputs",
+      "title": "Warband mods + native inputs",
       "optional_group": "mod-release"
     },
     {
@@ -2101,14 +2183,14 @@
         "bash",
         "{MOD_STARTER}/ai/build-chihuai.sh"
       ],
-      "description": "Builds the AI mod libraries into the published ARM64 inputs.",
+      "description": "Warband mod launcher only: builds libchihuai, the AI Mod's on-device speech and dialog engines, on the remote builder. It translates no game code, and APK packaging currently leaves these libraries out.",
       "dir_of": "mod-launcher-kit",
       "group": "release",
       "id": "mod-ai",
       "resources": [
         "remote-builder"
       ],
-      "title": "AI libraries",
+      "title": "Warband AI Mod libraries (speech and dialog)",
       "optional_group": "mod-release"
     },
     {

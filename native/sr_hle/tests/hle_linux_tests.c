@@ -416,6 +416,25 @@ static int test_pthread_create(void) {
     CHECK(sr_hle_sem_post(0x2320) == 0);
     CHECK(sr_hle_sem_destroy(0x2320) == 0);
     CHECK(sr_hle_sem_wait(0x2320) == EINVAL);
+    CHECK(sr_hle_sem_trywait(0x2320) == EINVAL);
+    CHECK(sr_hle_sem_init(0x2320, 0, 1) == 0);
+    int count = 0;
+    struct timespec past = {.tv_sec = 1};
+    CHECK(sr_hle_sem_getvalue(0x2320, &count) == 0 && count == 1);
+    CHECK(sr_hle_sem_trywait(0x2320) == 0);
+    CHECK(sr_hle_sem_trywait(0x2320) == EAGAIN);
+    CHECK(sr_hle_sem_timedwait(0x2320, &past) == ETIMEDOUT);
+    CHECK(sr_hle_sem_destroy(0x2320) == 0);
+    /* A thread sees its own guest stack, never the host one. */
+    uint32_t low = 0, size = 0;
+    int state = -1;
+    context.stack_low = 0x1000; context.stack_high = 0x9000;
+    CHECK(sr_hle_getattr_np(0xdead, 0x2340) == ESRCH);
+    CHECK(sr_hle_getattr_np(self, 0x2340) == 0);
+    CHECK(sr_hle_attr_getstack(0x2340, &low, &size) == 0);
+    CHECK(low == 0x1000 && size == 0x8000);
+    CHECK(sr_hle_attr_getdetachstate(0x2340, &state) == 0 && state == PTHREAD_CREATE_DETACHED);
+    CHECK(sr_hle_attr_destroy(0x2340) == 0);
     CHECK(sr_hle_sem_init(0x2320, 1, 1) == ENOTSUP);
     return 0;
 }
@@ -539,17 +558,19 @@ static int test_dispatch_near_miss(void) {
 
 /* SIGUSR2 sent to this thread from an svc with x27 = sp, so the handler
    sees what it sees when it interrupts translated code whose ARM32 sp is sp. */
-static long raise_with_guest_sp(uint32_t sp) {
+static long raise_holding(uint32_t sp, uint64_t held) {
     const long pid = getpid(), tid = syscall(SYS_gettid);
     register long x0 __asm__("x0") = pid;
     register long x1 __asm__("x1") = tid;
     register long x2 __asm__("x2") = SIGUSR2;
     register long x8 __asm__("x8") = SYS_tgkill;
     register uint64_t x9 __asm__("x9") = sp;
+    register uint64_t x10 __asm__("x10") = held;
     __asm__ volatile("mov x16, x27\n\tmov x27, x9\n\tsvc #0\n\tmov x27, x16"
-                     : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8), "r"(x9) : "x16", "memory");
+                     : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8), "r"(x9), "r"(x10) : "x16", "memory");
     return x0;
 }
+static long raise_with_guest_sp(uint32_t sp) { return raise_holding(sp, 0); }
 
 static int test_signal_and_handle_near_misses(void) {
     uint32_t ignored[5] = {1, 0, 0, 0, 0}; memcpy(memory + 0x2500, ignored, sizeof(ignored));
@@ -580,6 +601,28 @@ static int test_signal_and_handle_near_misses(void) {
     CHECK(raise_with_guest_sp(0x50000) == 0);
     CHECK(calls_while_signal_marked == 3 && signal_call_info + 128 <= 0x40000 - 4096 &&
           signal_call_info > 0x30000 && context.guest_sp == 0x40000);
+    /* A collector scanning up from the handler's frame meets heap pointers held
+       in registers and in the native frames below the oldest entry record. */
+    struct {
+        volatile uint64_t native_frame[4];
+        struct sr_shadow_record boundary;
+        volatile uint16_t outside[4];
+    } stack = {.native_frame = {0, UINT64_C(0x28001230), UINT64_C(0x7100000000), 5},
+               .boundary = {.kind = SR_SHADOW_BOUNDARY}};
+    /* Stored in halves so that no register holds the whole value. */
+    stack.outside[0] = 0x7890;
+    stack.outside[1] = 0x2800;
+    context.shadow_stack_pointer = (uint64_t)(uintptr_t)&stack.boundary;
+    CHECK(raise_holding(0x30000, 0x28004560) == 0);
+    context.shadow_stack_pointer = 0;
+    unsigned found = 0, others = 0;
+    for (uint32_t at = signal_call_info + 128; at < 0x30000; at += 4) {
+        const uint32_t word = get_u32(at);
+        found |= word == 0x28001230 ? 1U : word == 0x28004560 ? 2U : 0U;
+        others += word == 5 || word == 0x71 || word == 0x28007890;
+    }
+    if (found != 3 || others != 0) fprintf(stderr, "registers found=%u others=%u\n", found, others);
+    CHECK(found == 3 && others == 0 && context.guest_sp == 0x40000);
     /* bsd_signal replacing a sigaction handler is what sigaction reports next. */
     f = frame(); f.core[0] = SIGUSR1; f.core[1] = 0x2540; sr_hle_sigaction(&f);
     CHECK(f.status == 0 && f.result[0] == 0);
@@ -707,9 +750,12 @@ static int test_guest_cpuinfo(void) {
     test_reject_proc_fd=1;
     f=frame();f.core[0]=0x2800;f.core[1]=O_RDONLY;
     sr_hle_open(&f);
-    if ((int32_t)f.result[0]!=-1 || errno!=EACCES)
-        fprintf(stderr,"denied-proc result=%d errno=%d\n",(int32_t)f.result[0],errno);
-    CHECK((int32_t)f.result[0]==-1 && errno==EACCES);
+    CHECK(f.status==0 && (int32_t)f.result[0]>=0);
+    fd=(int)f.result[0];
+    CHECK(!(fcntl(fd,F_GETFD)&FD_CLOEXEC));
+    memset(text,0,sizeof(text));CHECK(read(fd,text,sizeof(text)-1)>0);
+    CHECK(strstr(text,"CPU architecture: ") && strstr(text," neon") && !strstr(text,"asimd"));
+    CHECK(write(fd,"x",1)==-1 && errno==EPERM);close(fd);
     char directory[]="/tmp/sr-cpuinfo-XXXXXX";
     CHECK(mkdtemp(directory)!=NULL);
     CHECK(sr_rt_hle_set_private_directory(directory)==0);

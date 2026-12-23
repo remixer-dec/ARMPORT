@@ -182,6 +182,51 @@ def _catalog() -> dict[str, Prototype]:
         for symbol in symbols.split():
             one(gl, result_type, parameters, symbol)
 
+    for result_type, parameters, symbols in (
+        ("void", "GLuint|GLuint|const GLchar *", "glBindAttribLocation"),
+        ("GLenum", "GLenum", "glCheckFramebufferStatus"),
+        ("void", "GLenum|GLint|GLint|GLint|GLint|GLint|GLsizei|GLsizei", "glCopyTexSubImage2D"),
+        ("void", "GLuint|GLuint|GLsizei|GLsizei *|GLint *|GLenum *|GLchar *",
+         "glGetActiveAttrib glGetActiveUniform"),
+        ("void", "GLuint|GLsizei|GLsizei *|GLchar *", "glGetShaderSource"),
+        ("void", "GLenum|GLenum", "glHint"),
+    ):
+        for symbol in symbols.split():
+            one(gl, result_type, parameters, symbol)
+
+    # OpenGL ES 1.1 state, fixed-function arrays and the OES framebuffer
+    # extension. Every array argument has a fixed size below 64 bytes.
+    for header, result_type, parameters, symbols in (
+        ("GLES/gl.h", "void", "GLenum|GLclampf", "glAlphaFunc"),
+        ("GLES/gl.h", "void", "GLenum", "glClientActiveTexture glDisableClientState "
+                                       "glEnableClientState glMatrixMode glShadeModel"),
+        ("GLES/gl.h", "void", "GLfloat|GLfloat|GLfloat|GLfloat", "glColor4f"),
+        ("GLES/gl.h", "void", "GLint|GLenum|GLsizei|const void *",
+         "glColorPointer glTexCoordPointer glVertexPointer"),
+        ("GLES/gl.h", "void", "GLenum|GLsizei|const void *", "glNormalPointer"),
+        ("GLES/gl.h", "void", "GLenum|GLfloat", "glFogf glLightModelf"),
+        ("GLES/gl.h", "void", "GLenum|const GLfloat *", "glFogfv glLightModelfv"),
+        ("GLES/gl.h", "void", "GLenum|GLfixed", "glFogx"),
+        ("GLES/gl.h", "void", "GLenum|GLenum|GLfloat", "glLightf glMaterialf glTexEnvf"),
+        ("GLES/gl.h", "void", "GLenum|GLenum|const GLfloat *", "glLightfv glMaterialfv glTexEnvfv"),
+        ("GLES/gl.h", "void", "", "glLoadIdentity"),
+        ("GLES/gl.h", "void", "const GLfloat *", "glLoadMatrixf"),
+        ("GLES/gl.h", "void", "GLenum|GLenum|GLint", "glTexEnvi"),
+        ("GLES/glext.h", "void", "GLenum|GLuint", "glBindFramebufferOES glBindRenderbufferOES"),
+        ("GLES/glext.h", "GLenum", "GLenum", "glCheckFramebufferStatusOES"),
+        ("GLES/glext.h", "void", "GLsizei|const GLuint *",
+         "glDeleteFramebuffersOES glDeleteRenderbuffersOES"),
+        ("GLES/glext.h", "void", "GLsizei|GLuint *", "glGenFramebuffersOES glGenRenderbuffersOES"),
+        ("GLES/glext.h", "void", "GLenum|GLenum|GLenum|GLuint", "glFramebufferRenderbufferOES"),
+        ("GLES/glext.h", "void", "GLenum|GLenum|GLenum|GLuint|GLint", "glFramebufferTexture2DOES"),
+        ("GLES/glext.h", "void", "GLenum", "glGenerateMipmapOES"),
+        ("GLES/glext.h", "void", "GLenum|GLenum|GLenum|GLint *",
+         "glGetFramebufferAttachmentParameterivOES"),
+        ("GLES/glext.h", "void", "GLenum|GLenum|GLsizei|GLsizei", "glRenderbufferStorageOES"),
+    ):
+        for symbol in symbols.split():
+            one(header, result_type, parameters, symbol)
+
     # AArch64 libc has no legacy atomic exports; the marshal runtime owns them.
     for symbol, (_, parameters) in LEGACY_ATOMICS.items():
         one("sys/atomics.h", "int", "|".join(parameters), symbol, proof="guest_assignment")
@@ -215,11 +260,12 @@ def _catalog() -> dict[str, Prototype]:
             ("char *", "const char *|char *", "realpath"),
         ],
         "math.h": [
-            *( ("double", "double", name) for name in "acos ceil cos exp fabs floor log log10 rint sin sqrt tan trunc".split()),
-            *( ("float", "float", name) for name in "acosf asinf atanf ceilf cosf exp2f expf fabsf floorf log10f logf roundf sinf sqrtf tanf truncf".split()),
-            *( ("double", "double|double", name) for name in "atan2 fmod pow".split()),
+            *( ("double", "double", name) for name in "acos asin atan ceil cos cosh exp fabs floor log log10 rint round sin sinh sqrt tan tanh trunc".split()),
+            *( ("float", "float", name) for name in "acosf asinf atanf ceilf cosf coshf exp2f expf fabsf floorf log10f logf roundf sinf sinhf sqrtf tanf truncf".split()),
+            *( ("double", "double|double", name) for name in "atan2 fmod hypot pow".split()),
             *( ("float", "float|float", name) for name in "atan2f fmodf powf".split()),
             ("double", "double|int", "ldexp"), ("double", "double|int *", "frexp"),
+            ("float", "float|float *", "modff"),
             ("long", "float", "lrintf"),
         ],
         "string.h": [
@@ -238,7 +284,8 @@ def _catalog() -> dict[str, Prototype]:
             ("size_t", "const char *", "strlen"),
             ("char *", "char *|const char *|size_t", "strncat strncpy"),
             ("int", "const char *|const char *|size_t", "strncmp"),
-            ("char *", "const char *|const char *", "strstr"),
+            ("char *", "const char *|const char *", "strcasestr strpbrk strstr"),
+            ("size_t", "char *|const char *|size_t", "strlcpy"),
             ("char *", "char *|const char *", "strtok"),
             ("char *", "char *|const char *|char **", "strtok_r"),
             ("size_t", "char *|const char *|size_t", "strxfrm"),
@@ -246,7 +293,7 @@ def _catalog() -> dict[str, Prototype]:
         "strings.h": [("int", "const char *|const char *", "strcasecmp"),
                       ("int", "const char *|const char *|size_t", "strncasecmp")],
         "stdio.h": [
-            ("int", "FILE *", "fclose feof fflush fgetc getc"),
+            ("int", "FILE *", "fclose feof ferror fflush fgetc getc"),
             ("FILE *", "int|const char *", "fdopen"),
             ("char *", "char *|int|FILE *", "fgets"),
             ("FILE *", "const char *|const char *", "fopen"),
@@ -256,7 +303,7 @@ def _catalog() -> dict[str, Prototype]:
             ("int", "FILE *|long|int", "fseek"), ("int", "FILE *|off_t|int", "fseeko"),
             ("long", "FILE *", "ftell"), ("off_t", "FILE *", "ftello"),
             ("size_t", "const void *|size_t|size_t|FILE *", "fwrite"),
-            ("int", "const char *", "puts"),
+            ("int", "const char *", "puts"), ("int", "int", "putchar"),
             ("int", "FILE *|char *|size_t|int", "setvbuf"),
             ("wint_t", "FILE *", "getwc"), ("wint_t", "wchar_t|FILE *", "putwc"),
             ("wint_t", "wint_t|FILE *", "ungetwc"),
@@ -268,6 +315,9 @@ def _catalog() -> dict[str, Prototype]:
             ("int", "int *", "pipe"), ("ssize_t", "int|void *|size_t", "read"),
             ("int", "useconds_t", "usleep"), ("ssize_t", "int|const void *|size_t", "write"),
             ("long", "long", "syscall"), ("int", "const char *", "unlink"),
+            ("int", "int|int", "dup2"), ("int", "int", "fsync"), ("uid_t", "", "getuid"),
+            ("pid_t", "", "gettid"), ("ssize_t", "const char *|char *|size_t", "readlink"),
+            ("int", "const char *|off_t", "truncate"),
         ],
         "fcntl.h": [("int", "const char *|int", "open"), ("int", "int|int", "fcntl")],
         "sys/stat.h": [("int", "const char *|mode_t", "mkdir chmod"),
@@ -301,15 +351,15 @@ def _catalog() -> dict[str, Prototype]:
             ("pthread_t", "", "pthread_self"),
             ("int", "pthread_key_t|const void *", "pthread_setspecific"),
         ],
-        "signal.h": [("int", "int", "raise"),
+        "signal.h": [("int", "int", "raise"), ("int", "pid_t|int", "kill"),
                      ("int", "int|const struct sigaction *|struct sigaction *", "sigaction")],
-        "setjmp.h": [("void", "sigjmp_buf|int", "siglongjmp")],
+        "setjmp.h": [("void", "sigjmp_buf|int", "siglongjmp"), ("void", "jmp_buf|int", "longjmp")],
         "semaphore.h": [("int", "sem_t *", "sem_destroy sem_post sem_wait"),
                         ("int", "sem_t *|int|unsigned int", "sem_init")],
         "sys/socket.h": [
             ("int", "int|struct sockaddr *|socklen_t *", "accept"),
             ("int", "int|const struct sockaddr *|socklen_t", "bind connect"),
-            ("int", "int|int", "listen"),
+            ("int", "int|int", "listen shutdown"),
             ("int", "int|struct sockaddr *|socklen_t *", "getpeername getsockname"),
             ("int", "int|int|int|void *|socklen_t *", "getsockopt"),
             ("int", "int|int|int|const void *|socklen_t", "setsockopt"),
@@ -326,6 +376,12 @@ def _catalog() -> dict[str, Prototype]:
                     ("int", "const char *|const char *|const struct addrinfo *|struct addrinfo **", "getaddrinfo"),
                     ("struct hostent *", "const void *|socklen_t|int", "gethostbyaddr"),
                     ("struct hostent *", "const char *", "gethostbyname")],
+        "sys/epoll.h": [("int", "int", "epoll_create"),
+                        ("int", "int|int|int|struct epoll_event *", "epoll_ctl"),
+                        ("int", "int|struct epoll_event *|int|int", "epoll_wait")],
+        "sys/file.h": [("int", "int|int", "flock")],
+        "sys/resource.h": [("int", "int|id_t", "getpriority"), ("int", "int|id_t|int", "setpriority")],
+        "sched.h": [("int", "int", "sched_get_priority_max sched_get_priority_min")],
         "poll.h": [("int", "struct pollfd *|nfds_t|int", "poll")],
         "sys/select.h": [("int", "int|fd_set *|fd_set *|fd_set *|struct timeval *", "select")],
         "sys/ioctl.h": [("int", "int|int", "ioctl")],
@@ -334,7 +390,7 @@ def _catalog() -> dict[str, Prototype]:
                     ("void *", "void *|const char *", "dlsym")],
         "libgen.h": [("char *", "const char *", "basename")],
         "sys/cdefs.h": [("void", "", "__stack_chk_fail")],
-        "ctype.h": [("int", "int", "isalnum isalpha isspace tolower")],
+        "ctype.h": [("int", "int", "isalnum isalpha isspace isxdigit tolower")],
         "wchar.h": [
             ("wint_t", "int", "btowc"), ("int", "wint_t", "wctob"),
             ("size_t", "wchar_t *|const char *|size_t|mbstate_t *", "mbrtowc"),
@@ -342,6 +398,8 @@ def _catalog() -> dict[str, Prototype]:
             ("int", "const wchar_t *|const wchar_t *", "wcscoll"),
             ("size_t", "wchar_t *|size_t|const wchar_t *|const struct tm *", "wcsftime"),
             ("size_t", "const wchar_t *", "wcslen"),
+            ("int", "const wchar_t *|const wchar_t *", "wcscmp"),
+            ("wchar_t *", "wchar_t *|const wchar_t *|size_t", "wcsncpy"),
             ("size_t", "wchar_t *|const wchar_t *|size_t", "wcsxfrm"),
             ("wchar_t *", "const wchar_t *|wchar_t|size_t", "wmemchr"),
             ("int", "const wchar_t *|const wchar_t *|size_t", "wmemcmp"),
@@ -378,19 +436,21 @@ def _catalog() -> dict[str, Prototype]:
     one("stdio.h", "int", "FILE *|char *|int|size_t", "setvbuf")
     one("stdio.h", "int", "const char *", "printf", variadic=True)
     one("setjmp.h", "int", "sigjmp_buf|int", "sigsetjmp", proof="macro")
+    one("setjmp.h", "int", "jmp_buf", "setjmp", proof="macro")
     return result
 
 
 _INLINE = frozenset({"sigsetjmp", "setjmp", "_setjmp"})
 _GUEST_ERRNO = frozenset({
     "accept", "bind", "calloc", "chmod", "chown", "clock_gettime", "close",
-    "connect", "fcntl", "fopen", "fseeko", "fstat", "ftello", "getaddrinfo",
-    "getpeername", "getsockname", "getsockopt", "gettimeofday", "ioctl",
-    "listen", "lseek", "malloc", "mkdir", "open", "pipe", "poll", "read",
-    "realloc", "recv", "recvmsg", "remove", "rename", "select", "sem_init",
-    "sem_post", "sem_wait", "send", "sendmsg", "setsockopt", "sigaction",
-    "socket", "stat", "strtod", "strtol", "strtoll", "strtoul", "syscall",
-    "unlink", "usleep", "utime", "write", "writev",
+    "connect", "dup2", "epoll_create", "epoll_ctl", "epoll_wait", "fcntl", "flock",
+    "fopen", "fseeko", "fstat", "fsync", "ftello", "getaddrinfo", "getpeername",
+    "getpriority", "getsockname", "getsockopt", "gettimeofday", "ioctl",
+    "kill", "listen", "lseek", "malloc", "mkdir", "open", "pipe", "poll", "read",
+    "readlink", "realloc", "recv", "recvmsg", "remove", "rename", "select", "sem_init",
+    "sem_post", "sem_wait", "send", "sendmsg", "setpriority",
+    "setsockopt", "shutdown", "sigaction", "socket", "stat", "strtod", "strtol",
+    "strtoll", "strtoul", "syscall", "truncate", "unlink", "usleep", "utime", "write", "writev",
 } | {s for s, c in NATIVE_LIBC_CONTRACTS.items() if c.errno == 'guest_errno'})
 
 # These numbers are part of the native runtime ABI.
@@ -412,6 +472,7 @@ _HLE_OPERATIONS = {
     "realloc": 15,
     "sigaction": 16,
     "siglongjmp": 17,
+    "longjmp": 17,
     "snprintf": 18,
     "sprintf": 19,
     "sscanf": 20,
@@ -505,8 +566,8 @@ _HOST_OWNED_RESULTS: Final = {
 # the guest string a previous strtok call retained) and so stay in the window.
 _ARGUMENT_RESULTS: Final = frozenset({
     "memchr", "memcpy", "memmem", "memmove", "memrchr", "memset", "strcat",
-    "strchr", "strcpy", "strncat", "strncpy", "strrchr", "strstr", "strtok",
-    "strtok_r", "wmemchr", "wmemcpy", "wmemmove", "wmemset",
+    "strcasestr", "strchr", "strcpy", "strncat", "strncpy", "strpbrk", "strrchr", "strstr", "strtok",
+    "strtok_r", "wcsncpy", "wmemchr", "wmemcpy", "wmemmove", "wmemset",
 })
 
 _CALLBACK_KIND: Final = {
@@ -565,9 +626,8 @@ class ImportContract:
     gl_shadow_operation: str | None
 
 
-# Keep legacy longjmp classification distinct from a declared native operation.
 _MARSHALLED = GL_OWNED_POINTERS.keys() | LEGACY_ATOMICS.keys() | NATIVE_LIBC_CONTRACTS.keys() | CXX_ALLOCATIONS.keys()
-_NATIVE = _HLE_OPERATIONS.keys() | {"longjmp"}
+_NATIVE = _HLE_OPERATIONS.keys()
 _PROTOTYPES = _catalog()
 
 

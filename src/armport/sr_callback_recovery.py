@@ -8,7 +8,9 @@ upper bound may include unrelated bytes: reachable code and referenced literals
 can establish a complete prefix, with the suffix remaining unowned. Any other
 escaped, word-aligned address in such a gap is a callback candidate: it becomes
 a function only when the ordinary extraction decodes it completely within the
-gap; anything else is left as data. Old packet identities and historical
+gap; anything else is left as data. A direct A32 call out of proved code into
+such a gap names an entry too, and so does a tail branch that leaves the
+caller's registers restored; both are recovered the same way. Old packet identities and historical
 coverage evidence are never changed.
 """
 from bisect import bisect_left, bisect_right
@@ -22,8 +24,10 @@ from .extract_elf import (
     _executable_sections, _hidden_name, _load_dependencies, collect_plt_symbols,
 )
 from .extract_function import _extract_function
+from .extract_instructions import _a32_immediate_control_target
 from .extract_models import _DecodeRejected, _Symbol
 from .sr_address_taken_entries import pic_pointer_escapes
+from .sr_program import INDIRECT_CALL_KINDS
 
 
 def decoded_extent(decoded):
@@ -40,6 +44,48 @@ def decoded_extent(decoded):
     if any(r.get('kind') == 'unexplained' and int(r['offset']) < end for r in regions):
         return None
     return end
+
+
+def _first_nested_callee(decoded, symbol):
+    """Lowest address after the entry that this range calls inside itself."""
+    calls = []
+    for entry in decoded.entries:
+        instruction = entry.instruction
+        if instruction is None:
+            continue
+        raw = bytes(instruction.bytes)
+        target = _a32_immediate_control_target(raw, instruction.address)
+        if (target is not None and not target[1] and len(raw) == 4 and raw[3] & 0x0f == 0x0b
+                and symbol.address < target[0] < symbol.address + symbol.size):
+            calls.append(target[0])
+    return min(calls, default=None)
+
+
+def _restores_saved_registers(word, saves):
+    """Whether this pop undoes the function's only push of the same registers."""
+    if word & 0xffff0000 == 0xe8bd0000 and not word & 0x8000:
+        return saves.count(0xe92d0000 | word & 0xffff) == 1
+    if word & 0xffff0fff == 0xe49d0004 and word >> 12 & 15 != 15:
+        return saves.count(0xe52d0004 | word & 0xf000) == 1
+    return False
+
+
+def _keeps_caller_registers(words):
+    """Whether no instruction writes sp, lr or a register the caller expects back.
+
+    Capstone does not report the base register that a push or writeback moves.
+    """
+    capstone, arm, _ = _load_dependencies()
+    decoder = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
+    decoder.detail = True
+    kept = {arm.ARM_REG_SP, arm.ARM_REG_LR, *range(arm.ARM_REG_R4, arm.ARM_REG_R11 + 1)}
+    for address, word in words.items():
+        instruction = next(decoder.disasm(word.to_bytes(4, 'little'), address, count=1), None)
+        if (instruction is None or instruction.writeback
+                or instruction.id in (arm.ARM_INS_PUSH, arm.ARM_INS_POP)
+                or kept.intersection(instruction.regs_access()[1])):
+            return False
+    return True
 
 
 def a32_branch_target(raw, address):
@@ -65,6 +111,7 @@ class CallbackRecoveryIndex:
         self.sections = {i: (int(s['sh_addr']), s.data(), int(s['sh_flags']))
                          for i, s in enumerate(elf.iter_sections())}
         self.owners, self.spans, self.escapes, self.names = {}, [], {}, {}
+        self.branches = {}
 
     def read_word(self, address):
         for base, data, _ in self.sections.values():
@@ -91,22 +138,76 @@ class CallbackRecoveryIndex:
             if relative < 0 or width not in (2, 4) or relative + width > size:
                 raise InputError('SR_CALLBACK_RECOVERY: instruction outside source extent')
             address = start + relative
+            raw = data[offset+relative:offset+relative+width]
             isa = 'A32' if mode == 'arm' else 'T16' if width == 2 else 'T32'
             pcs.append(SimpleNamespace(rva=address, isa=isa,
-                                      encoding=data[offset+relative:offset+relative+width]))
+                                      encoding=raw))
             self.owners.setdefault(address, []).append((mode, packet['function_id']))
+        if mode == 'arm':
+            self._add_branches(packet, pcs, start, size)
         for region in evidence.get('regions', ()):
             if region['kind'] in ('code', 'data', 'padding'):
                 low = start + int(region['offset'])
                 self.spans.append((low, low + int(region['size'])))
         indirect = {start + int(row['branch_instruction_offset'])
                     for row in evidence.get('direct_call_idioms', ())
-                    if row['kind'] == 'a32_mov_lr_pc_indirect_load_call'}
+                    if row['kind'] in INDIRECT_CALL_KINDS}
         for proof in pic_pointer_escapes(pcs, self.read_word, indirect):
             self.escapes.setdefault(proof['pointer'], []).append(
                 dict(proof, caller=packet['function_id']))
 
-    def recover(self):
+    def _add_branches(self, packet, pcs, start, size):
+        """Record the calls and proved tail branches that leave this function."""
+        words = {pc.rva: int.from_bytes(pc.encoding, 'little') for pc in pcs}
+        leaving = {}
+        for address, word in words.items():
+            if word >> 25 & 7 == 5 and word >> 28 != 15:
+                target, _ = _a32_immediate_control_target(word.to_bytes(4, 'little'), address)
+                if not start <= target < start + size:
+                    leaving[address] = target
+        if not leaving:
+            return
+        saves = [word for word in words.values()
+                 if word & 0xffff0000 == 0xe92d0000 or word & 0xffff0fff == 0xe52d0004]
+        tails = {start + int(edge['instruction_offset'])
+                 for edge in packet['extraction_evidence'].get('direct_tail_edges', ())
+                 if edge['status'] == 'function_entry'}
+        for address, target in leaving.items():
+            if (words[address] >> 24 & 1 or address in tails
+                    or _restores_saved_registers(words.get(address - 4, 0), saves)
+                    or _keeps_caller_registers(words)):
+                self.branches.setdefault(target, []).append(
+                    dict(pc=address, caller=packet['function_id']))
+
+    def recover(self, rejected=()):
+        """Functions reached by escaped pointers, then branch targets still unowned.
+
+        ``rejected`` entries keep their own recovery and are never taken here.
+        """
+        skipped = set()
+        for record in rejected:
+            boundary = (record.get('entry_evidence') or {}).get('boundary') or {}
+            if boundary.get('section_index') in self.sections:
+                skipped.add(self.sections[boundary['section_index']][0] + int(boundary['section_offset']))
+        recovered, callees = [], {}
+        while True:
+            fresh = self._recover_cohort(callees)
+            for packet in fresh:
+                self.add_packet(packet)
+            recovered += fresh
+            tried, callees = callees, self._missing_callees(skipped)
+            if not callees or tried and not fresh:
+                return recovered
+
+    def _missing_callees(self, skipped):
+        """Direct A32 branch targets in program code that no function owns."""
+        code = [(base, base + len(data)) for si, (base, data, flags) in self.sections.items()
+                if flags & 4 and 'plt' not in self.elf.get_section(si).name.lower()]
+        return {target: calls for target, calls in self.branches.items()
+                if target not in self.owners and target not in skipped
+                and any(low <= target < high for low, high in code)}
+
+    def _recover_cohort(self, callees):
         spans = sorted(self.spans)
         starts, ends = [], []
         for low, high in spans:
@@ -126,7 +227,7 @@ class CallbackRecoveryIndex:
 
         # Freeze the complete eligible cohort before decoding any new owner.
         veneers, callbacks = {}, []
-        for address in sorted(self.escapes):
+        for address in sorted({*self.escapes, *callees}):
             if address in self.owners or overlaps(address, address + 4):
                 continue
             if not any(flags & 4 and base <= address < base + len(data)
@@ -134,7 +235,7 @@ class CallbackRecoveryIndex:
                 continue
             word = self.read_word(address)
             target = a32_branch_target(b'' if word is None else word.to_bytes(4, 'little'), address)
-            if target is None:
+            if target is None or address not in self.escapes:
                 if address % 4 == 0:
                     callbacks.append(address)
                 continue
@@ -197,7 +298,8 @@ class CallbackRecoveryIndex:
             si, base, high = extent(address, candidates)
             if high > address and not overlaps(address, high):
                 symbols.append(symbol(address, si, base, high, 'source_callback_pic_gap',
-                                      'pc_relative_a32_code_pointer'))
+                                      'direct_call' if address in callees
+                                      else 'pc_relative_a32_code_pointer'))
 
         relocations = _collect_relocations(self.elf, relocation_type, symbol_type)
         address_relocations = _collect_address_relocations(self.elf, relocation_type, symbol_type)
@@ -221,6 +323,11 @@ class CallbackRecoveryIndex:
                 known_names[symbol.address] = symbol.name
             decoded = decode(symbol)
             original_size = symbol.size
+            if symbol.address in callees and (nested := _first_nested_callee(decoded, symbol)):
+                # The gap held the functions this one calls too; they are
+                # separate and recovered next.
+                symbol = replace(symbol, size=nested - symbol.address)
+                decoded = decode(symbol)
             if decoded.error:
                 # Both a directly escaped entry and a veneer target have only
                 # a provisional gap bound. Reachable code and its referenced
@@ -249,7 +356,10 @@ class CallbackRecoveryIndex:
                     del known_names[symbol.address]
                     continue
                 raise
-            if callback:
+            if symbol.address in callees:
+                incoming = [dict(target=symbol.address, calls=callees[symbol.address])]
+                method = 'source_direct_branch_a32_function_entry_v1'
+            elif callback:
                 incoming = [dict(target=symbol.address, escapes=self.escapes[symbol.address])]
                 method = 'source_pic_escape_a32_function_entry_v1'
             else:

@@ -4,6 +4,7 @@ import copy
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from armport.errors import InputError
 from armport.io import stable_digest
 from armport.sr_boundary import load_boundary_ledger
 from armport.sr_exports import (
+    _scan_code_loads,
     build_export_plan,
     compile_export_kit,
     generate_export_kit,
@@ -75,6 +77,13 @@ class SrExportRuntimeTests(unittest.TestCase):
             checked = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertIn("SR-D5 JNI surface gate PASS", checked.stdout)
+
+    def test_dex_scan_keeps_a_load_whose_name_is_a_parameter(self) -> None:
+        # const-string v0, "mono"; loadLibrary(v0); loadLibrary(v1), v1 being the method's parameter.
+        insns = [0x001a, 0, 0x1071, 0, 0x0000, 0x1071, 0, 0x0001, 0x000e]
+        code = bytes(12) + struct.pack("<I", len(insns)) + struct.pack(f"<{len(insns)}H", *insns)
+        loads = _scan_code_loads(code, 0, ["mono"], [], frozenset({0}), "LPlayer;->loadLibrary")
+        self.assertEqual([(item["code_unit"], item["name"]) for item in loads], [(2, "mono"), (5, None)])
 
     def test_surface_descriptors_and_generated_typed_entries(self) -> None:
         self.assertEqual(_descriptor_types("(IJ[[Ljava/lang/String;FZ)[B"),

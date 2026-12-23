@@ -145,6 +145,9 @@ int sr_hle_attr_init(uint32_t guest_object);
 int sr_hle_attr_setdetachstate(uint32_t guest_object, int state);
 int sr_hle_attr_setstacksize(uint32_t guest_object, uint32_t stack_size);
 int sr_hle_attr_destroy(uint32_t guest_object);
+int sr_hle_attr_getdetachstate(uint32_t guest_object, int *state);
+int sr_hle_attr_getstack(uint32_t guest_object, uint32_t *low, uint32_t *size);
+int sr_hle_getattr_np(uint32_t guest_thread, uint32_t guest_object);
 int sr_hle_mutexattr_init(uint32_t guest_object);
 int sr_hle_mutexattr_settype(uint32_t guest_object, int type);
 int sr_hle_mutexattr_destroy(uint32_t guest_object);
@@ -158,6 +161,10 @@ int sr_hle_sem_init(uint32_t guest_object, int process_shared, unsigned value);
 int sr_hle_sem_wait(uint32_t guest_object);
 int sr_hle_sem_post(uint32_t guest_object);
 int sr_hle_sem_destroy(uint32_t guest_object);
+int sr_hle_sem_getvalue(uint32_t guest_object, int *value);
+int sr_hle_sem_timedwait(uint32_t guest_object, const struct timespec *deadline);
+int sr_hle_sem_trywait(uint32_t guest_object);
+int sr_hle_sigsuspend(uint32_t guest_mask);
 
 /* SVC installs this handler; direct syscall() uses the same table. */
 int sr_hle_install_svc(void);

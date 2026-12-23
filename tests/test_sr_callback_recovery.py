@@ -125,6 +125,48 @@ class CallbackRecoveryTests(unittest.TestCase):
                 uc.reg_write(UC_ARM_REG_R0, 9); uc.emu_start(target, anchor, count=10)
                 self.assertEqual(uc.reg_read(UC_ARM_REG_R0), 10)
 
+    def test_function_only_a_recovered_callback_calls_is_recovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'source.o'
+            text, packets, target, _, _ = self.fixture(path, callback=True)
+            # The callback tail-calls a function past the last owned word,
+            # which in turn calls another one further on.
+            callee, last = len(text), len(text) + 8
+            branch = lambda pc, to, op=0xea000000: struct.pack('<I', op | ((to-pc-8)//4 & 0xffffff))
+            text = (text[:target+4] + branch(target+4, callee) + text[target+8:]
+                    + branch(callee, last, 0xeb000000) + bytes.fromhex('1eff2fe1')
+                    + bytes.fromhex('020080e21eff2fe1'))
+            write_arm_elf(path, text=text)
+            found = {p['extraction_evidence']['callback_branch_recovery']['address']: p
+                     for p in self.recover(path, packets)}
+            self.assertEqual(sorted(found), [target, callee, last])
+            proof = found[last]['extraction_evidence']['callback_branch_recovery']
+            self.assertEqual(proof['method'], 'source_direct_branch_a32_function_entry_v1')
+            self.assertEqual(proof['incoming'][0]['calls'][0]['pc'], callee)
+            # An entry with its own rejected interpretation is left to that recovery.
+            rejected = [dict(entry_evidence=dict(boundary=dict(section_index=1, section_offset=callee, size=8)))]
+            with path.open('rb') as handle:
+                index = CallbackRecoveryIndex(ELFFile(handle), 'fixture')
+                for packet in packets:
+                    index.add_packet(packet)
+                self.assertEqual(len(index.recover(rejected)), 1)
+
+    def test_only_a_tail_branch_after_the_matching_restore_names_a_function(self):
+        body = bytes.fromhex('020080e21eff2fe1')
+        # mov r1, r2; push {r4, lr}; pop; b to the function behind it. The last
+        # one only rewrites a stack argument: ldr ip, [sp]; str ip, [sp].
+        for save, restore, found in ((0xe92d4010, 0xe8bd4010, 1), (0xe92d4010, 0xe8bd4030, 0),
+                                     (0xe59dc000, 0xe58dc000, 1)):
+            with self.subTest(restore=hex(restore)), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/'source.o'
+                text = struct.pack('<IIII', 0xe1a01002, save, restore, 0xeaffffff) + body
+                write_arm_elf(path, text=text)
+                caller = dict(module_id='fixture', function_id='fixture:caller', symbol='caller', source_isa='arm',
+                              instructions=[dict(offset=o, size=4) for o in range(0, 16, 4)],
+                              extraction_evidence=dict(boundary=dict(section_index=1, section_offset=0, size=16),
+                                                       regions=[dict(offset=0, size=16, kind='code')]))
+                self.assertEqual(len(self.recover(path, [caller])), found)
+
     def test_escaped_data_in_hidden_gap_is_left_alone(self):
         # Undecodable bytes, and a body that runs into owned code.
         for body in ('ffffffff', '010080e2010080e2010080e2'):

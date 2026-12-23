@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <inttypes.h>
 #include <arpa/inet.h>
 #include <locale.h>
@@ -43,9 +44,9 @@ extern int __system_property_get(const char *, char *) __attribute__((weak));
 extern void sr_marshal_gl_dispatch(struct sr_marshal_frame *, uint32_t) __attribute__((weak));
 
 /* Error text must not overwrite a mounted path retained by guest code.
- * Channels: 0 returned paths, 1 strerror, 2 inet_ntoa, 3 basename. */
-static _Thread_local uint32_t return_string_guest[4];
-static _Thread_local uint32_t return_string_capacity[4];
+ * Channels: 0 returned paths, 1 strerror, 2 inet_ntoa, 3 basename, 4 dlerror. */
+static _Thread_local uint32_t return_string_guest[5];
+static _Thread_local uint32_t return_string_capacity[5];
 static _Thread_local uint32_t qsort_target;
 static int qsort_callback(const void *left, const void *right);
 
@@ -2443,7 +2444,7 @@ static const char *posix_basename(const char *path, char output[PATH_MAX]) {
 static void dispatch_host_result(struct sr_marshal_frame *frame, uint32_t operation) {
     const char *text = NULL;
     uint32_t path_guest = operation == SR_MARSHAL_OP_SETLOCALE ? frame->core[1] : frame->core[0];
-    if (operation != SR_MARSHAL_OP_INET_NTOA) {
+    if (operation != SR_MARSHAL_OP_INET_NTOA && operation != SR_MARSHAL_OP_DLERROR) {
         if (path_guest == 0 && (operation == SR_MARSHAL_OP_STRDUP ||
                                 operation == SR_MARSHAL_OP_GETENV)) {
             fail(frame, SR_TRAP_WINDOW_RANGE); return;   /* Bionic faults */
@@ -2476,6 +2477,7 @@ static void dispatch_host_result(struct sr_marshal_frame *frame, uint32_t operat
         native = SR_HOST_CALL(inet_ntoa)(address); break;
     }
     case SR_MARSHAL_OP_BASENAME: native = posix_basename(text, buffer); break;
+    case SR_MARSHAL_OP_DLERROR: native = SR_HOST_CALL(dlerror)(); break;
     default: errno = saved; fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
     }
     int result_errno = errno;
@@ -2499,6 +2501,7 @@ static void dispatch_host_result(struct sr_marshal_frame *frame, uint32_t operat
         case SR_MARSHAL_OP_SETLOCALE: result = intern_string(frame, native); break;
         case SR_MARSHAL_OP_INET_NTOA: result = stage_string_sized(frame, native, 2, 16); break;
         case SR_MARSHAL_OP_BASENAME: result = stage_string_sized(frame, native, 3, PATH_MAX); break;
+        case SR_MARSHAL_OP_DLERROR: result = stage_string_sized(frame, native, 4, PATH_MAX); break;
         }
         if (frame->status) return;
     }
@@ -2525,6 +2528,11 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
     case SR_MARSHAL_OP_INFLATE_INIT2:
     case SR_MARSHAL_OP_INFLATE:
     case SR_MARSHAL_OP_INFLATE_END:
+    case SR_MARSHAL_OP_INFLATE_RESET:
+    case SR_MARSHAL_OP_DEFLATE_INIT2:
+    case SR_MARSHAL_OP_DEFLATE:
+    case SR_MARSHAL_OP_DEFLATE_RESET:
+    case SR_MARSHAL_OP_DEFLATE_END:
         dispatch_zlib(frame, operation); return;
     case SR_MARSHAL_OP_VFSCANF:
     case SR_MARSHAL_OP_SVFSCANF:
@@ -2554,6 +2562,7 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
     case SR_MARSHAL_OP_SETLOCALE:
     case SR_MARSHAL_OP_INET_NTOA:
     case SR_MARSHAL_OP_BASENAME:
+    case SR_MARSHAL_OP_DLERROR:
         dispatch_host_result(frame, operation); return;
     case SR_MARSHAL_OP_SYSTEM_PROPERTY_GET:
         dispatch_system_property(frame); return;
@@ -2718,6 +2727,40 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
         status = sr_hle_attr_setdetachstate(frame->core[0], (int)frame->core[1]); break;
     case SR_MARSHAL_OP_PTHREAD_ATTR_SETSTACKSIZE:
         status = sr_hle_attr_setstacksize(frame->core[0], frame->core[1]); break;
+    case SR_MARSHAL_OP_PTHREAD_ATTR_GETDETACHSTATE:
+    case SR_MARSHAL_OP_PTHREAD_ATTR_GETSTACK: {
+        const bool stack = operation == SR_MARSHAL_OP_PTHREAD_ATTR_GETSTACK;
+        uint32_t *first, *second = NULL, values[2] = {0};
+        int state = 0;
+        if (frame_u32(frame, frame->core[1], 1, &first) != 0 ||
+            (stack && frame_u32(frame, frame->core[2], 1, &second) != 0)) return;
+        status = stack ? sr_hle_attr_getstack(frame->core[0], &values[0], &values[1]) :
+                         sr_hle_attr_getdetachstate(frame->core[0], &state);
+        if (!stack) values[0] = (uint32_t)state;
+        if (status == 0) memcpy(first, &values[0], sizeof(*first));
+        if (status == 0 && stack) memcpy(second, &values[1], sizeof(*second));
+        break;
+    }
+    case SR_MARSHAL_OP_PTHREAD_GETATTR_NP:
+        status = sr_hle_getattr_np(frame->core[0], frame->core[1]); break;
+    case SR_MARSHAL_OP_MEMALIGN: {
+        /* The block belongs to the guest heap, so the game can free() it. */
+        uint64_t alignment = 8;
+        while (alignment < frame->core[0]) alignment *= 2;
+        errno = 0;
+        frame->result[0] = sr_rt_heap_memalign(alignment, frame->core[1]);
+        frame->result[1] = 0;
+        if (frame->result[0] == 0) sr_rt_marshal_sync_errno(frame, errno);
+        return;
+    }
+    case SR_MARSHAL_OP_SIGSUSPEND: {
+        uint32_t *mask;
+        if (frame_u32(frame, frame->core[0], 0, &mask) != 0) return;
+        status = sr_hle_sigsuspend(*mask);
+        frame->result[0] = UINT32_MAX; frame->result[1] = 0;
+        sr_rt_marshal_sync_errno(frame, status);
+        return;
+    }
     case SR_MARSHAL_OP_PTHREAD_COND_INIT:
     case SR_MARSHAL_OP_PTHREAD_COND_DESTROY:
     case SR_MARSHAL_OP_PTHREAD_COND_SIGNAL:
@@ -2848,6 +2891,23 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
         status = sr_hle_sem_post(frame->core[0]); break;
     case SR_MARSHAL_OP_SEM_WAIT:
         status = sr_hle_sem_wait(frame->core[0]); break;
+    case SR_MARSHAL_OP_SEM_TRYWAIT:
+        status = sr_hle_sem_trywait(frame->core[0]); break;
+    case SR_MARSHAL_OP_SEM_TIMEDWAIT: {
+        struct timespec deadline;
+        if (sr_hle_timespec_to_host(&hle, frame->core[1], &deadline) != 0) {
+            hle_commit(frame, &hle); return;
+        }
+        status = sr_hle_sem_timedwait(frame->core[0], &deadline); break;
+    }
+    case SR_MARSHAL_OP_SEM_GETVALUE: {
+        uint32_t *output;
+        int value = 0;
+        if (frame_u32(frame, frame->core[1], 1, &output) != 0) return;
+        status = sr_hle_sem_getvalue(frame->core[0], &value);
+        if (status == 0) memcpy(output, &value, sizeof(value));
+        break;
+    }
     case SR_MARSHAL_OP_SENDMSG:
         dispatch_message(frame, 0); return;
     case SR_MARSHAL_OP_SETVBUF:
@@ -2862,7 +2922,9 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
         fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
     }
     if (operation == SR_MARSHAL_OP_SEM_DESTROY || operation == SR_MARSHAL_OP_SEM_INIT ||
-        operation == SR_MARSHAL_OP_SEM_POST || operation == SR_MARSHAL_OP_SEM_WAIT) {
+        operation == SR_MARSHAL_OP_SEM_POST || operation == SR_MARSHAL_OP_SEM_WAIT ||
+        operation == SR_MARSHAL_OP_SEM_TRYWAIT || operation == SR_MARSHAL_OP_SEM_TIMEDWAIT ||
+        operation == SR_MARSHAL_OP_SEM_GETVALUE) {
         /* sem_* uses -1/errno, unlike pthread_*'s positive error number. */
         frame->result[0] = status ? UINT32_MAX : 0;
         frame->result[1] = 0;

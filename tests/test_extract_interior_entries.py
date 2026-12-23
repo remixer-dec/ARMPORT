@@ -9,6 +9,7 @@ from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_LR
 
 from armport.extract import scan_elf, _initial_candidates
+from armport.extract_idioms import proved_noreturn_function
 from armport.extract_elf import sized_interior_entry_index
 from armport.extract_models import _Symbol, _EntryPoint, _Mapping
 
@@ -95,6 +96,43 @@ pop {r4,pc}
             _,rejected=scan_elf(root/'near.elf')
             self.assertTrue(any(p.get('symbol')=='owner' and
                 p.get('reason')=='unresolved indirect control flow is not supported' for p in rejected))
+
+    def test_deliberate_crash_never_returns_to_its_caller(self):
+        assembly = """.syntax unified
+.text
+.arm
+.global crash, caller
+.type caller,%function
+caller: cmp r0,#0
+bxne lr
+bl crash
+.word 0x0034fe6c
+.size caller,.-caller
+.type crash,%function
+crash: mov r3,#0
+mov r2,#3
+str r2,[r3]
+bx lr
+.size crash,.-crash
+"""
+        def scan(root, text):
+            (root/'source.s').write_text(text)
+            for command in (['arm-linux-gnueabihf-as','-o',root/'source.o',root/'source.s'],
+                            ['arm-linux-gnueabihf-ld','-Ttext','0x1000','-e','caller','-o',root/'source.elf',root/'source.o'],
+                            ['arm-linux-gnueabihf-strip','--keep-symbol=caller','--keep-symbol=crash',root/'source.elf']):
+                subprocess.run([str(v) for v in command],check=True,capture_output=True)
+            return scan_elf(root/'source.elf')
+        with tempfile.TemporaryDirectory() as temporary:
+            packets, rejected = scan(Path(temporary), assembly)
+            self.assertEqual(rejected, [])
+            exits = {p['symbol']: p['extraction_evidence']['control_exit_summary'] for p in packets}
+            self.assertTrue(proved_noreturn_function(exits['crash']))
+            self.assertEqual(exits['crash']['noreturn_instruction_offsets'], [8])
+            self.assertEqual(exits['caller']['noreturn_instruction_offsets'], [8])
+            # A base that may be a real address keeps the ordinary return.
+            packets, _ = scan(Path(temporary), assembly.replace("mov r3,#0", "mov r3,r0"))
+            exits = {p['symbol']: p['extraction_evidence']['control_exit_summary'] for p in packets}
+            self.assertFalse(exits['crash']['proved_noreturn'])
 
     def test_real_overlapping_symbols_recover_both_entries_without_changing_accepted_child(self):
         assembler, linker = shutil.which('arm-linux-gnueabihf-as'), shutil.which('arm-linux-gnueabihf-ld')

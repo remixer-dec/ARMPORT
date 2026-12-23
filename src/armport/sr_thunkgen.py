@@ -58,15 +58,21 @@ _LEGACY_BYTE_SPANS = {
     "glCompressedTexImage2D": {7: 6},
     "glCompressedTexSubImage2D": {8: 7},
     "glGetProgramInfoLog": {3: 1}, "glGetShaderInfoLog": {3: 1},
+    "readlink": {1: 2}, "glGetShaderSource": {3: 1},
+    "glGetActiveAttrib": {6: 2}, "glGetActiveUniform": {6: 2},
 }
 _GL_NAME_ARRAYS = frozenset(
     f"gl{operation}{objects}" for operation in ("Gen", "Delete")
-    for objects in ("Buffers", "Framebuffers", "Renderbuffers", "Textures")
+    for objects in ("Buffers", "Framebuffers", "Renderbuffers", "Textures",
+                    "FramebuffersOES", "RenderbuffersOES")
 )
 _FIXED_BYTE_SPANS = {
     ("pipe", 0): 8, ("frexp", 1): 4, ("inet_aton", 1): 4,
     ("glGetProgramiv", 2): 4, ("glGetShaderiv", 2): 4,
     ("glGetProgramInfoLog", 2): 4, ("glGetShaderInfoLog", 2): 4,
+    ("glGetShaderSource", 2): 4, ("modff", 1): 4, ("glLoadMatrixf", 0): 64,
+    ("glGetFramebufferAttachmentParameterivOES", 3): 4,
+    **{(f"glGetActive{name}", index): 4 for name in ("Attrib", "Uniform") for index in (3, 4, 5)},
 }
 # One-word guest scalars whose AArch64 host type is 64 bits wide.  Signed
 # values are sign-extended from the guest word; unsigned ones zero-extended.
@@ -82,6 +88,8 @@ _POINTER_ARRAYS: Final = {("glShaderSource", 2): 1}
 _GL_BUFFER_OFFSETS: Final = {
     ("glVertexAttribPointer", 5): 0x8894,  # GL_ARRAY_BUFFER_BINDING
     ("glDrawElements", 3): 0x8895,         # GL_ELEMENT_ARRAY_BUFFER_BINDING
+    ("glColorPointer", 3): 0x8894, ("glNormalPointer", 2): 0x8894,
+    ("glTexCoordPointer", 3): 0x8894, ("glVertexPointer", 3): 0x8894,
 }
 _LP64_UNSIGNED_TYPES: Final = frozenset({"size_t", "uintptr_t", "khronos_usize_t",
                                          "khronos_uintptr_t"})
@@ -405,7 +413,7 @@ def _argument_locations(classes: Sequence[str]) -> list[tuple[str, int, int]]:
 
 def _gl_preserves_errno(entry: Mapping[str, Any]) -> bool:
     prototype = PROTOTYPES.get(str(entry["symbol"]))
-    return bool(prototype and prototype.header == "GLES2/gl2.h"
+    return bool(prototype and prototype.header in {"GLES2/gl2.h", "GLES/gl.h", "GLES/glext.h"}
                 and entry.get("prototype_header") == prototype.header
                 and entry.get("errno") == "preserve")
 

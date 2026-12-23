@@ -1099,7 +1099,9 @@ def synthetic_call_in_loop(packet):
     calls = sorted({row['branch_instruction_offset']
         for row in (packet.get('extraction_evidence') or {}).get('direct_call_idioms', ())
         if row.get('kind') in {'a32_mov_lr_pc_branch_call', 'a32_pc_to_lr_branch_call',
-                               'a32_mov_lr_pc_indirect_load_call'}
+                               'a32_mov_lr_pc_indirect_load_call',
+                               'a32_inline_word_indirect_load_call',
+                               'a32_mov_lr_pc_register_call'}
         and type(row.get('branch_instruction_offset')) is int})
     if not calls:
         return False

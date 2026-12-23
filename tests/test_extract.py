@@ -497,14 +497,12 @@ class ExtractTests(unittest.TestCase):
             target_section_offset=4,
         )
 
-        seeds = _collect_relocated_code_pointer_seeds(
-            Elf(),
-            {
-                initializer.address: initializer,
-                pointer.address: pointer,
-                outside.address: outside,
-            },
-        )
+        slots = {
+            initializer.address: initializer,
+            pointer.address: pointer,
+            outside.address: outside,
+        }
+        seeds = _collect_relocated_code_pointer_seeds(Elf(), slots, {})
 
         self.assertEqual(
             [
@@ -516,6 +514,11 @@ class ExtractTests(unittest.TestCase):
                 (1, 0x1040, False, "relocated_code_pointer:.data.rel.ro"),
             ],
         )
+        # The library marks 0x1040 as data, so its pointer names a table.
+        marked = _collect_relocated_code_pointer_seeds(
+            Elf(), slots, {1: [_Mapping(0x1000, "a"), _Mapping(0x1040, "d")]}
+        )
+        self.assertEqual([item.address for item in marked], [0x1020])
 
     def test_scan_reuses_exact_discovery_decode_for_final_extraction(
         self,

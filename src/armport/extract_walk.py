@@ -6,11 +6,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .extract_constants import PathConstants
-from .extract_elf import _mapping_kind_at, _section_containing
+from .extract_elf import _mapping_index, _mapping_kind_at, _section_containing
+from .extract_mono_aot import mono_switch, switch_tables
 from .extract_idioms import (
-    _a32_equal_link_call, _a32_indirect_load_call_target, _a32_mov_lr_pc_call_predecessor,
-    _a32_pc_to_lr_call_predecessor, _a32_unwinder_register_restore, _bounded_a32_add_jump_table,
-    _bounded_thumb_jump_table, _pc_literal_entry_has_exact_definition,
+    _a32_argument_slot_jump, _a32_context_trampoline_exit, _a32_equal_link_call, _a32_frame_slot_return,
+    _a32_indirect_load_call_target, _a32_indirect_register_call_target, _a32_inline_word_call_predecessor, _a32_mono_context_restore,
+    _a32_mov_lr_pc_call_predecessor,
+    _a32_pc_to_lr_call_predecessor, _a32_pc_relative_slot_jump, _a32_stored_slot_jump,
+    _a32_unwinder_register_restore, _bounded_a32_add_jump_table, _bounded_thumb_jump_table, _deliberate_crash, _last_instructions,
+    _pc_literal_entry_has_exact_definition,
     _pc_relative_thumb_code_pointer_target, _prove_direct_tail_entries,
     _prove_indexed_pc_got_references, _prove_local_noreturn_entries,
     _thumb_equivalent_guard_reentry, recover_owned_a32_branch_veneer_tables,
@@ -29,7 +33,7 @@ from .extract_isa import (
 from .extract_models import (
     _DecodedFunction, _DiscoveredTarget, _Entry, _Mapping, _RelocationEvidence, _Symbol,
 )
-from .extract_switch import relative_switch, thumb_relative_switch
+from .extract_switch import relative_switch, stack_slot_stores, thumb_relative_switch
 
 _MAPPED_MODES = {"a": "arm", "t": "thumb"}
 _CALL_SOURCES = {"a32_mov_lr_pc_direct_call", "a32_pc_to_lr_direct_call"}
@@ -103,6 +107,8 @@ class _Site:
     link_offset: int | None = None  # producer of LR for an A32 "set LR, branch" call
     indirect_link_offset: int | None = None  # the same for "MOV LR, PC; LDR PC"
     indirect_load: dict[str, Any] | None = None
+    register_call: dict[str, Any] | None = None
+    inline_word_call: bool = False  # LR points past the word behind the call
     equal_call: int | None = None  # the "set LR, branch" call this pair is equal to
 
     @property
@@ -182,6 +188,7 @@ class CandidateWalk:
         self.dead_tails: list[tuple[int, str, str]] = []
         self.return_exits: set[int] = set()
         self.noreturn_exits: set[int] = set()
+        self.crash_store: int | None = None
         self.other_exits: set[int] = set()
         self.capstone_features: set[str] = set()
         self.error: str | None = None
@@ -390,7 +397,10 @@ class CandidateWalk:
             pass
         elif path.cursor < self.end:
             self.fail(f"decoder stopped at reachable offset {path.cursor - self.start}")
-        elif self.falls_into_shared_tail(path) or self.falls_through_noop_entry(path):
+        elif (
+            self.falls_into_shared_tail(path) or self.falls_through_noop_entry(path)
+            or self.falls_into_branch_target(path)
+        ):
             self.other_exits.add(int(path.instructions[-1].address))
         else:
             self.fail("reachable control flow falls through the function boundary")
@@ -433,6 +443,20 @@ class CandidateWalk:
             ):
                 return False
         return self.next_entry_decodes(path.mode)
+
+    def falls_into_branch_target(self, path: _Path) -> bool:
+        """Prove a fallthrough into an entry this candidate also branches to.
+
+        Compiler support routines share one body this way: a sign test branches
+        to the common code or negates the value and runs on into it.
+        """
+
+        return (
+            path.cursor == self.end
+            and self.end in self.symbol_by_address
+            and any(item.address == self.end and item.source == "direct_branch_state" for item in self.targets)
+            and self.next_entry_decodes(path.mode)
+        )
 
     def next_entry_decodes(self, mode: str) -> bool:
         if _mapped_mode(_mapping_kind_at(self.mappings, self.end)) not in {None, mode}:
@@ -590,6 +614,17 @@ class CandidateWalk:
                 site.indirect_link_offset = _a32_mov_lr_pc_call_predecessor(
                     entries=self.entries, branch_address=address, arm_const=arm
                 )
+                if site.indirect_link_offset is None:
+                    site.indirect_link_offset = _a32_inline_word_call_predecessor(
+                        entries=self.entries, branch_address=address, body=self.body, start=self.start
+                    )
+                    site.inline_word_call = site.indirect_link_offset is not None
+            else:
+                site.register_call = _a32_indirect_register_call_target(instruction)
+                if site.register_call is not None and (site.end < self.end or address in self.import_calls):
+                    site.indirect_link_offset = _a32_mov_lr_pc_call_predecessor(
+                        entries=self.entries, branch_address=address, arm_const=arm
+                    )
         elif (
             site.is_jump
             and site.end < self.end
@@ -665,12 +700,20 @@ class CandidateWalk:
 
     def link_indirect_call(self, path: _Path, site: _Site) -> bool:
         idiom = {
-            "kind": "a32_mov_lr_pc_indirect_load_call",
+            "kind": (
+                "a32_mov_lr_pc_register_call" if site.indirect_load is None
+                else "a32_inline_word_indirect_load_call" if site.inline_word_call
+                else "a32_mov_lr_pc_indirect_load_call"
+            ),
             "producer_instruction_offset": site.indirect_link_offset - self.start,
             "branch_instruction_offset": site.address - self.start,
-            "return_instruction_offset": site.end - self.start,
-            **site.indirect_load,
-            "proof": "adjacent_unconditional_a32_mov_lr_pc_and_ldr_pc",
+            "return_instruction_offset": site.end - self.start + (4 if site.inline_word_call else 0),
+            **(site.indirect_load or site.register_call),
+            "proof": (
+                "adjacent_unconditional_a32_mov_lr_pc_and_register_branch" if site.indirect_load is None
+                else "adjacent_unconditional_a32_add_lr_pc_and_ldr_pc_with_zero_word" if site.inline_word_call
+                else "adjacent_unconditional_a32_mov_lr_pc_and_ldr_pc"
+            ),
         }
         self.call_idioms.append(idiom)
         proof = self.import_calls.get(site.address)
@@ -800,7 +843,7 @@ class CandidateWalk:
 
     def a32_dispatch_ends_path(self, path: _Path, site: _Site) -> bool:
         if site.mnemonic == "addls":
-            table = self.bounded_table(_bounded_a32_add_jump_table, site.instruction, 1)
+            table = self.bounded_table(_bounded_a32_add_jump_table, site.instruction, 2)
             if table is not None:
                 # Only an entry at the dispatcher itself would bypass its guard,
                 # so the veneers are not recorded as control targets.
@@ -813,6 +856,16 @@ class CandidateWalk:
                 )
                 self.jump_tables.append(table)
                 path.stop()
+                return True
+        if site.mnemonic == "mov" and not site.conditional:
+            table = mono_switch(
+                address=site.address, body=self.body, start=self.start,
+                tables=switch_tables(self.elf),
+            )
+            if table is not None:
+                self.follow_table(
+                    path, table, sorted(set(table["targets"]), reverse=True), "mono_aot_switch"
+                )
                 return True
         if site.instruction.id != self.arm.ARM_INS_ADD:
             return False
@@ -827,10 +880,10 @@ class CandidateWalk:
         return True
 
     def bounded_table(self, prove: Any, instruction: Any, guards: int) -> dict[str, Any] | None:
-        instructions = [item for item in self.entries if item.kind == "instruction"]
+        instructions = _last_instructions(self.entries, guards + 1)
         return prove(
             instruction=instruction,
-            preceding=instructions[-1 - guards : -1],
+            preceding=instructions[:-1],
             body=self.body,
             function_start=self.start,
             function_end=self.end,
@@ -852,6 +905,20 @@ class CandidateWalk:
     def leave(self, path: _Path, site: _Site) -> bool:
         """Classify the instruction as an exit; return whether it falls through."""
 
+        if path.mode == "arm" and not site.conditional:
+            exact = self.exact_a32_exit(site)
+            if exact is not None:
+                return self.leave_indirectly(path, site, dict(exact, instruction_offset=site.address - self.start))
+            if site.mnemonic == "udf" and (
+                site.end == self.end or _mapping_kind_at(self.mappings, site.end) == "d"
+            ):
+                self.noreturn_exits.add(site.address)
+                return path.stop()
+        if site.mnemonic.startswith("str") and _deliberate_crash(self.entries, self.start, self.arm):
+            self.noreturn_exits.add(site.address)
+            self.crash_store = site.address
+            self.dead_tails.append((site.end, path.mode, "unreachable_after_noreturn"))
+            return path.stop()
         if _is_return_instruction(site.instruction, self.arm):
             return self.leave_by_return(path, site)
         if site.is_call:
@@ -875,6 +942,22 @@ class CandidateWalk:
                 return self.fail("unresolved indirect control flow is not supported")
             return self.leave_indirectly(path, site, proof)
         return self.leave_by_branch(path, site)
+
+    def exact_a32_exit(self, site: _Site) -> dict[str, Any] | None:
+        """Exits that look like a call, a return or a restore but are neither."""
+
+        if not (site.is_call or site.is_jump or _writes_pc_indirectly(site.instruction, self.arm)
+                or _is_return_instruction(site.instruction, self.arm)) or site.direct_target is not None:
+            return None
+        return (
+            _a32_context_trampoline_exit(
+                entries=self.entries, start=self.start,
+                data_follows=_mapping_kind_at(self.mappings, site.end) == "d" and site.end < self.end,
+            )
+            or _a32_stored_slot_jump(self.entries)
+            or _a32_argument_slot_jump(self.entries, self.start)
+            or _a32_mono_context_restore(self.entries, self.start)
+        )
 
     def leave_by_return(self, path: _Path, site: _Site) -> bool:
         self.return_exits.add(site.address)
@@ -957,6 +1040,16 @@ class CandidateWalk:
                     "target_register": "r12",
                     "proof": "terminal_aapcs_ip_register",
                 }
+        if path.mode == "arm":
+            slot = _a32_pc_relative_slot_jump(
+                instruction=instruction, entries=self.entries,
+                control_targets=self.control_targets | self.alternate_addresses, arm_const=arm,
+            )
+            if slot is not None:
+                return dict(slot, instruction_offset=offset, proof="terminal_a32_pc_relative_slot_load")
+            slot = _a32_frame_slot_return(instruction=instruction, entries=self.entries, arm_const=arm)
+            if slot is not None:
+                return dict(slot, instruction_offset=offset, proof="terminal_a32_frame_slot_return")
         # A source-proved external call may enter a shared virtual-dispatch load
         # directly. The load preserves LR, registers and SP; it is a tail
         # transfer, not a return.
@@ -1088,12 +1181,23 @@ class CandidateWalk:
             elif kind == "a32_relative_offset_table":
                 if not self.check_a32_relative_table(table):
                     break
+            elif kind == "mono_aot_switch":
+                first = self.start + int(table["dispatch_offset"])
+                inside = set(range(first + 4, first + 16, 4))
+                if inside & (self.control_targets | self.alternate_addresses):
+                    self.fail("Mono switch dispatch has an alternate control-flow entry")
+                    break
             elif kind == "a32_add_pc_branch_veneers":
                 # Re-entering CMP establishes the guard again; a direct entry
                 # into a fixed branch veneer does not use the index. Only the
                 # computed dispatcher depends on the preceding comparison.
+                # A bound loaded before the compare must not be skipped either.
                 offset = int(table["instruction_offset"])
-                if self.start + offset in self.control_targets:
+                compare = self.start + int(table["bound_instruction_offset"])
+                skips_bound = "bound_load_instruction_offset" in table and (
+                    compare in self.control_targets | self.alternate_addresses
+                )
+                if self.start + offset in self.control_targets or skips_bound:
                     self.fail(
                         "A32 jump-table compare/dispatch/veneer has an alternate "
                         f"control-flow entry at offset {offset}"
@@ -1135,6 +1239,9 @@ class CandidateWalk:
         return self.fail(message)
 
     def check_thumb_relative_table(self, table: dict[str, Any]) -> bool:
+        # The base was read back from the stack before the whole function was known.
+        if any(len(stack_slot_stores(self.entries, slot, self.arm)) != 1 for slot in table.get("base_stack_slots", ())):
+            return self.reject_table("Thumb relative jump-table base has another stack store")
         edges = self.guard_edges(table)
         for target in self.protected_entries(table["protected_ranges"]):
             if target in self.alternate_addresses:
@@ -1200,6 +1307,8 @@ class CandidateWalk:
         data_seen = False
         while self.contains(cursor):
             offset = cursor - self.start
+            if self.marked_as_code(cursor, mode):
+                data_seen = False
             if roles[offset] in {"data", "code"}:
                 data_seen = data_seen or roles[offset] == "data"
                 cursor += 1
@@ -1232,6 +1341,41 @@ class CandidateWalk:
             self.add_instruction(instruction, mode, evidence)
             self.instruction_starts.setdefault(cursor, mode)
             cursor += size
+
+    def marked_as_code(self, address: int, mode: str) -> bool:
+        """Whether the library's own symbols say that code of this state resumes here."""
+
+        index = _mapping_index(self.mappings, address) - 1
+        return (
+            index >= 0 and self.mappings[index].address == address
+            and _mapped_mode(self.mappings[index].kind) == mode
+        )
+
+    def own_marked_code(self, start: int, end: int) -> bool:
+        """Own code that nothing reaches but that the library marks as code.
+
+        Compilers without dead-code removal leave such blocks behind, with
+        their constants in between. Only a block that the markers separate from
+        the constant beside it counts; a marker at the start of the function
+        says nothing about bytes that no path explains.
+        """
+
+        mode = _mapped_mode(_mapping_kind_at(self.mappings, start))
+        before, after = (_mapping_index(self.mappings, address) - 1 for address in (start, end))
+        if mode is None or not (
+            self.marked_as_code(start, mode) and before > 0 and self.mappings[before - 1].kind == "d"
+            or self.mappings[after].address == end and self.mappings[after].kind == "d"
+        ):
+            return False
+        found = list(self.decoder(mode).disasm(self.body[start - self.start : end - self.start], start))
+        if not found or found[-1].address + found[-1].size != end:
+            return False
+        for instruction in found:
+            if not self.claim(instruction.address, instruction.size, "code", "unreachable_mapped_code"):
+                return False
+            self.add_instruction(instruction, mode, "unreachable_mapped_code")
+            self.instruction_starts[instruction.address] = mode
+        return True
 
     def apply_runtime_layout(self) -> None:
         """Own unreached bytes by a validated runtime object's mapping symbols.
@@ -1313,7 +1457,7 @@ class CandidateWalk:
                 self.claim(
                     self.start + start, end - start, "data", "bounded_pc_relative_literal_island"
                 )
-            else:
+            elif not self.own_marked_code(self.start + start, self.start + end) and self.error is None:
                 self.fail(
                     f"decoder consumed {roles.count('code')} of {len(self.body)} code bytes; "
                     f"unexplained range at offset {start} has {end - start} bytes"
@@ -1321,7 +1465,9 @@ class CandidateWalk:
                 return
 
     def check_mapping_markers(self) -> None:
-        for marker in self.mappings:
+        for marker in self.mappings[_mapping_index(self.mappings, self.start - 1):]:
+            if marker.address >= self.end:
+                break
             mode = _mapped_mode(marker.kind)
             if mode is None or not self.contains(marker.address):
                 continue
@@ -1373,6 +1519,7 @@ class CandidateWalk:
             known_noreturn_addresses=self.noreturn_targets,
             capstone=self.capstone,
             arm_const=self.arm,
+            crash_store=self.crash_store,
         )
         proved_noreturn = admitted and self.start in noreturn_entries
         evidence = {
@@ -1556,13 +1703,9 @@ def _evidence_regions(
 def _mapping_spans(
     *, start: int, end: int, mappings: list[_Mapping], fallback: str
 ) -> list[tuple[int, int, str]]:
-    current = fallback
-    for marker in mappings:
-        if marker.address <= start:
-            current = marker.kind
-        else:
-            break
-    transitions = [item for item in mappings if start < item.address < end]
+    first = _mapping_index(mappings, start)
+    current = mappings[first - 1].kind if first else fallback
+    transitions = mappings[first:_mapping_index(mappings, end - 1)] if start < end else []
     result: list[tuple[int, int, str]] = []
     cursor = start
     for marker in transitions:

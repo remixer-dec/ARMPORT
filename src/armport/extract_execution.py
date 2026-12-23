@@ -12,6 +12,8 @@ from functools import cache
 import multiprocessing
 from pathlib import Path
 
+from .worker_process import exit_with_parent
+
 
 @cache
 def _register_names():
@@ -103,6 +105,7 @@ _worker_handle = None
 def _initialize_worker(path, context):
     global _worker_context, _worker_handle
     from .extract_elf import _load_dependencies
+    exit_with_parent()
     capstone, arm_const, types = _load_dependencies()
     _worker_handle = Path(path).open('rb')
     _worker_context = dict(context, elf=types[0](_worker_handle),
@@ -150,7 +153,8 @@ class DecodeExecutor:
                 initializer=_initialize_worker, initargs=(self.path, self.context))
         pending = deque()
         jobs = iter(self._batches(symbols, frozenset(noreturn)))
-        for _ in range(self.workers * 2):
+        # In-order merge: a deeper window keeps workers busy behind one large function.
+        for _ in range(self.workers * 8):
             job = next(jobs, None)
             if job is None:
                 break

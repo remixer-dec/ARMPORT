@@ -78,6 +78,7 @@ from .sr_templates_ctl import (
 from .sr_templates_fp import fp_template_registry
 from .sr_templates_int import integer_template_registry
 from .sr_templates_mem import memory_template_registry
+from .worker_process import exit_with_parent
 
 
 SR_F_TIER_SCHEMA_VERSION: Final = 1
@@ -1034,6 +1035,7 @@ def _initialize_exact_pc_worker(
     global _EXACT_PC_WORKER_REGISTRY
     global _EXACT_PC_WORKER_EVIDENCE
     global _EXACT_PC_WORKER_ENCODING_CACHE
+    exit_with_parent()
     _EXACT_PC_WORKER_REGISTRY = registry
     _EXACT_PC_WORKER_EVIDENCE = evidence
     _EXACT_PC_WORKER_ENCODING_CACHE = _EncodingCache()

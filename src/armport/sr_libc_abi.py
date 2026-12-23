@@ -4,7 +4,8 @@ from dataclasses import dataclass
 WIDE_PREDICATES = frozenset({'iswalnum', 'iswalpha', 'iswdigit', 'iswspace', 'iswupper', 'iswxdigit'})
 STDIO_OWNED = frozenset({'_fgetwln', '_fparseln', '_fileno'})
 DIRECTORY_LIBC = frozenset({'opendir', 'readdir', 'closedir'})
-ZLIB_STREAMS = frozenset({'inflateInit2_', 'inflate', 'inflateEnd'})
+ZLIB_STREAMS = frozenset({'inflateInit2_', 'inflate', 'inflateReset', 'inflateEnd',
+                          'deflateInit2_', 'deflate', 'deflateReset', 'deflateEnd'})
 ZLIB_GZIP = frozenset({'gzopen', 'gzgets', 'gzclose'})
 ZLIB_CONTRACTS = ZLIB_STREAMS | ZLIB_GZIP | {'compress', 'uncompress', 'crc32', 'get_crc_table'}
 
@@ -36,6 +37,12 @@ NATIVE_LIBC_CONTRACTS = {
         ('z_streamp', 'int', 'const char *', 'int'), 'INFLATE_INIT2'),
     'inflate': NativeLibcContract('zlib.h', 'int', ('z_streamp', 'int'), 'INFLATE'),
     'inflateEnd': NativeLibcContract('zlib.h', 'int', ('z_streamp',), 'INFLATE_END'),
+    'inflateReset': NativeLibcContract('zlib.h', 'int', ('z_streamp',), 'INFLATE_RESET'),
+    'deflateInit2_': NativeLibcContract('zlib.h', 'int',
+        ('z_streamp', 'int', 'int', 'int', 'int', 'int', 'const char *', 'int'), 'DEFLATE_INIT2'),
+    'deflate': NativeLibcContract('zlib.h', 'int', ('z_streamp', 'int'), 'DEFLATE'),
+    'deflateReset': NativeLibcContract('zlib.h', 'int', ('z_streamp',), 'DEFLATE_RESET'),
+    'deflateEnd': NativeLibcContract('zlib.h', 'int', ('z_streamp',), 'DEFLATE_END'),
     'vfscanf': NativeLibcContract('stdio.h', 'int',
         ('FILE *', 'const char *', 'va_list'), 'VFSCANF', 'guest_errno'),
     '__svfscanf': NativeLibcContract('stdio.h', 'int',
@@ -119,6 +126,22 @@ NATIVE_LIBC_CONTRACTS = {
         ('const char *', 'char **', 'int'), 'STRTOIMAX', 'guest_errno'),
     'strtoumax': NativeLibcContract('inttypes.h', 'uintmax_t',
         ('const char *', 'char **', 'int'), 'STRTOUMAX', 'guest_errno'),
+    'dlerror': NativeLibcContract('dlfcn.h', 'char *', (), 'DLERROR'),
+    'memalign': NativeLibcContract('malloc.h', 'void *',
+        ('size_t', 'size_t'), 'MEMALIGN', 'guest_errno'),
+    'sem_getvalue': NativeLibcContract('semaphore.h', 'int',
+        ('sem_t *', 'int *'), 'SEM_GETVALUE', 'guest_errno'),
+    'sem_timedwait': NativeLibcContract('semaphore.h', 'int',
+        ('sem_t *', 'const struct timespec *'), 'SEM_TIMEDWAIT', 'guest_errno'),
+    'sem_trywait': NativeLibcContract('semaphore.h', 'int', ('sem_t *',), 'SEM_TRYWAIT', 'guest_errno'),
+    'pthread_attr_getdetachstate': NativeLibcContract('pthread.h', 'int',
+        ('const pthread_attr_t *', 'int *'), 'PTHREAD_ATTR_GETDETACHSTATE'),
+    'pthread_attr_getstack': NativeLibcContract('pthread.h', 'int',
+        ('const pthread_attr_t *', 'void **', 'size_t *'), 'PTHREAD_ATTR_GETSTACK'),
+    'pthread_getattr_np': NativeLibcContract('pthread.h', 'int',
+        ('pthread_t', 'pthread_attr_t *'), 'PTHREAD_GETATTR_NP'),
+    'sigsuspend': NativeLibcContract('signal.h', 'int',
+        ('const sigset_t *',), 'SIGSUSPEND', 'guest_errno'),
     'lrand48': NativeLibcContract('stdlib.h', 'long', (), 'LRAND48'),
     'srand48': NativeLibcContract('stdlib.h', 'void', ('long',), 'SRAND48'),
 }

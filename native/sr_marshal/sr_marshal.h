@@ -395,7 +395,19 @@ enum sr_marshal_callback_kind {
     X(GETENV, getenv) \
     X(SETLOCALE, setlocale) \
     X(INET_NTOA, inet_ntoa) \
-    X(BASENAME, basename)
+    X(BASENAME, basename) \
+    X(DLERROR, dlerror) \
+    X(MEMALIGN, memalign) \
+    X(SEM_GETVALUE, sem_getvalue) \
+    X(SEM_TIMEDWAIT, sem_timedwait) \
+    X(SEM_TRYWAIT, sem_trywait) \
+    X(PTHREAD_ATTR_GETDETACHSTATE, pthread_attr_getdetachstate) \
+    X(PTHREAD_ATTR_GETSTACK, pthread_attr_getstack) \
+    X(PTHREAD_GETATTR_NP, pthread_getattr_np) \
+    X(SIGSUSPEND, sigsuspend) \
+    X(INFLATE_RESET, inflateReset) \
+    X(DEFLATE_INIT2, deflateInit2_) X(DEFLATE, deflate) \
+    X(DEFLATE_RESET, deflateReset) X(DEFLATE_END, deflateEnd)
 
 enum sr_marshal_operation {
     SR_MARSHAL_OP_ZERO = 0,

@@ -63,7 +63,8 @@ class SrImportOperationTests(unittest.TestCase):
         self.assertEqual(len(runtime), len(entries))
         self.assertEqual(len(set(runtime.values())), len(entries))
         self.assertEqual(runtime, {symbol.lstrip("_").upper(): number
-                                   for symbol, number in HLE_NATIVE_IDS.items()})
+                                   for symbol, number in HLE_NATIVE_IDS.items()
+                                   if symbol != "longjmp"})  # Shares siglongjmp's operation.
 
 
 class SrThunkGeneratorTests(unittest.TestCase):

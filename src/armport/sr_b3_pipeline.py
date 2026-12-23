@@ -31,6 +31,7 @@ from .sr_verify_fn import (
     SR_FUNCTION_MAX_BATCH_BYTES, SR_FUNCTION_MAX_OUTPUT_BYTES, SR_FUNCTION_HTTP_OUTPUT_BYTES,
     RemoteAdmissionLimit, parse_function_output,
 )
+from .worker_process import exit_with_parent
 
 
 def available_memory_bytes() -> int:
@@ -511,6 +512,7 @@ def initialize_shard(run_pilot, args, context, requests, responses, stopped, nex
     # Python stacks for fatal signals to the existing worker log, and retain
     # the current frozen ordinal in shared memory for parent-side diagnosis.
     faulthandler.enable(all_threads=True)
+    exit_with_parent()
     # The planning graph was frozen in the parent before fork. Freeze the few
     # initializer objects too, then retain GC for per-function temporary cycles.
     gc.freeze()

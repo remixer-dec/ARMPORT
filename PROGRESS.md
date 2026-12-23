@@ -1,3 +1,20 @@
+# Unity games with Mono: C# compiled ahead of time and translated — 2026-12-23
+
+Unity games of the Mono era compile their C# on the device, so there was no machine code to translate. Status: a Unity 4.0 game is fully translated, linked, packaged and starts on a phone. It does not reach its first screen yet.
+
+- **C# as a library.** The game's own 32-bit `libmono.so` compiles its assemblies ahead of time on an ARM32 device (`tools/sr_mono_aot.py`, `native/sr_mono_aot/launch.c`). The results are linked into one ARM32 `libcsharp.so`, which registers the assemblies with Mono and turns run-time compilation off. It is then translated like any other library.
+- **Unity version.** `unity_games.py` reads it and decides the route, because newer games ship ARM64 code and need no translation.
+- **Discovery.** Mono's method tables name functions; direct calls and proved tail branches into unowned code name others. An address stored by several libraries belongs to the one the others depend on.
+- **32-bit helper library.** `native/sr_guest_libc` supplies system functions whose data layout differs on 64-bit, built as ARM32 and translated. The bridges gain zlib streams; the runtime gains more thread and semaphore functions.
+- **Fixed on the phone.** `features.contains("vfp")` and similar checks in Unity's Java code failed on 64-bit devices, so it never loaded its libraries. The packager answers them. It also drops 32-bit libraries kept under `assets/`.
+- **Signed `long` arguments** were zero-extended in generated bridges: `fseek(file, -22, SEEK_CUR)` went 4 GB forward. Among the generated calls of these libraries only `fseek` was affected.
+- **CPU description.** Where Android denies reopening a memfd and the app has no private directory set, the runtime returns the sealed memfd itself.
+- **Signals.** Mono's collector stops threads with a signal and scans their stacks. The runtime now stores interrupted registers, and heap pointers from the native frames below translated code, on the game stack first. Tested on Linux only.
+- **Options without mod support**, for Unity, Unreal and OpenGL games: fullscreen including the notch, refresh rate, thread booster. Not tried on a phone yet.
+- **Game text.** `unity_text.py` exports Unity text to a key-value file and builds in one translated language. Limits: UnityFS archives are not read, and translated C# strings cannot be longer than the original.
+- Open: C# null references need `explicit-null-checks` at compile time, or signal contexts; the finished translations of other games have not been checked against the extractor changes.
+- Tests: `test_mono_aot`, `test_guest_libc`, `test_unity_text`, `test_sr_thread_queries`, and additions to the extractor, module, bridge, packager and pipeline tests.
+
 # Flickering surfaces and black objects: depth offset scale, start screen and CPU identity — 2026-12-23
 
 Two rendering faults in DMTest (UE3). Neither came from a wrongly translated instruction. Both came from what the engine assumes about the device.

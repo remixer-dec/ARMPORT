@@ -108,6 +108,15 @@ class ValuePartTests(unittest.TestCase):
             "ldr w16, [x12]", "add w8, w27, #8", "mov w27, w8",
         ))
 
+    def test_pc_relative_slot_jump_adds_the_offset_register(self) -> None:
+        jump = _template("A32", "0cf09fe7", "ldr")  # ldr pc, [pc, ip]
+        self.assertEqual(jump.kind, "indirect")
+        self.assertIn("add w8, w8, w9", jump.value)
+        self.assertEqual(jump.value[-1], "ldr w16, [x12]")
+        for encoding in ("0cf01fe7", "0cf19fe7"):  # subtracted, shifted
+            with self.assertRaises(ControlUnsupported):
+                _template("A32", encoding, "ldr")
+
     def test_branch_to_next_is_elided(self) -> None:
         template = _template("A32", "ffffffea", "b")
         self.assertTrue(template.elided)

@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import ctypes
 import gc
 import re
 import multiprocessing
 import os
-import signal
 import struct
 import shutil
 import subprocess
@@ -44,7 +42,7 @@ from .sr_fp_status_proof import audit_status_batches, normalize_status_bytes
 from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
 from .sr_guest_optimizations import FP_STATUS_CONTRACT, FP_UNOBSERVED_RULE
 from .sr_emitter import LONG_BRANCH_GUEST_BYTES
-from .sr_transfers import CATCH_POP_LINES
+from .sr_transfers import CATCH_POP_LINES, CONTEXT_RETURN, LINKED_JUMP, RESTORE_PROOFS
 from .sr_private_frames import (
     local_subroutine_targets,
     require_compatible_private_continuations,
@@ -60,6 +58,7 @@ from .sr_program import (
 )
 from .sr_template_core import TemplateContext, TemplateInstance, trap_immediate
 from .sr_templates_ctl import ControlUnsupported, bind_control, control_template, decode_instance
+from .worker_process import exit_with_parent
 
 
 SR_STRUCTURAL_SCHEMA_VERSION: Final = 2
@@ -454,15 +453,10 @@ def _verify_structural_function(task, context):
 _structural_worker_context = None
 
 
-_PR_SET_PDEATHSIG = 1
-
-
 def _initialize_structural_worker(context):
     global _structural_worker_context
     _structural_worker_context = context
-    ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
-    if os.getppid() == 1:
-        os._exit(1)
+    exit_with_parent()
 
 
 def _structural_worker(task):
@@ -1545,6 +1539,7 @@ def _template_control_lines(
     # bounded fit; a forged form cannot assemble out of range or match.
     long_function = index.long_function and record.get('branch_form') != 'short'
     transfer_lines: tuple[str, ...]
+    proof = function.terminal_indirect.get(rva)
     long_form = True
     if transfer in {"call", "local", "continuation", "local_call", "tail"}:
         if template.static_target is None:
@@ -1627,12 +1622,12 @@ def _template_control_lines(
     elif transfer in {'dispatch_jump', 'dispatch_jump_or_return'}:
         if (
             template.static_target is not None
-            or template.links
+            or template.links != (proof == LINKED_JUMP)
             or rva in function.indirect_call_idioms
             or rva in function.returns
             or rva in function.jump_tables
-            or function.terminal_indirect.get(rva)
-                == "exact_libgcc_a32_restore_core_regs_v1"
+            or proof in RESTORE_PROOFS or proof == CONTEXT_RETURN
+            or proof == LINKED_JUMP and transfer != 'dispatch_jump'
         ):
             return None
         exit_lines = (
@@ -1647,7 +1642,7 @@ def _template_control_lines(
         else:
             transfer_lines = (*exit_lines, 'b sr_dispatch_jump')
     elif transfer == 'return':
-        if (private_frame or rva not in function.returns
+        if (private_frame or (rva not in function.returns) != (proof == CONTEXT_RETURN)
                 or template.static_target is not None or template.links):
             return None
         check = ('ldr w17, [x29, #16]', 'eor w17, w17, w16')
@@ -1657,6 +1652,8 @@ def _template_control_lines(
         if TRUSTED_RETURN_RULE in record.get('engine_lowering', {}).get('rules', ()):
             if 'trusted-returns' not in size_options:
                 return None
+            transfer_lines = exit_lines
+        elif proof == CONTEXT_RETURN:
             transfer_lines = exit_lines
         elif long_function:
             ok = f'.Lsr_ret_ok_{rva:08x}'

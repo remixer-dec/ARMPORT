@@ -114,7 +114,7 @@ class DirectCallRecoveryIndex:
             relocations = _collect_relocations(self.elf, rt, st)
             addresses = _collect_address_relocations(self.elf, rt, st)
             unwind, _ = _collect_exidx_seeds(self.elf, rt, st, mappings)
-            pointers = _collect_relocated_code_pointer_seeds(self.elf, addresses)
+            pointers = _collect_relocated_code_pointer_seeds(self.elf, addresses, mappings)
             self.known_entries.update(s.address for s in (*symbols, *zero, *unwind, *pointers))
             self._metadata = mappings, names, known_names, relocations, addresses
         # Prefix maxima support overlapping ownership intervals in O(log n).

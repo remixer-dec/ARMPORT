@@ -10,15 +10,23 @@ import java.util.zip.*;
     and, on request, the ARM32 DSOs they replace. With -Dsr.egl.depth.bits=N the
     EGL attribute lists in the app's Java code also ask for N depth bits. With
     -Dsr.start.dir=DIR the start screen (DIR/classes.dex, DIR/start-screen.json)
-    becomes the launcher and starts the app's own launcher activity. */
+    becomes the launcher and starts the app's own launcher activity. With
+    -Dsr.full.aspect=1 Android gives the app the whole of any screen; it otherwise
+    letterboxes apps made before Android 8 on screens longer than 1.86:1. Java
+    code that looks for ARM32 CPU features in /proc/cpuinfo finds them. */
 class SrApkPackage {
     static final int DEPTH_BITS = Integer.getInteger("sr.egl.depth.bits", 0);
-    static int depthLists;
+    static int depthLists, cpuChecks;
+    /** ARM32 names for what every ARM64 CPU has, but a 64-bit process reads as "fp asimd". */
+    static final Set<String> CPU_FEATURES = Set.of("vfp", "vfpv3", "neon");
     static final String START_DIR = System.getProperty("sr.start.dir", "");
     /** false: every start choice has one option, so they apply without a popup. */
     static final boolean START_POPUP = !System.getProperty("sr.start.popup", "1").equals("0");
+    static final boolean FULL_ASPECT = Boolean.parseBoolean(System.getProperty("sr.full.aspect", "false"));
     static final String MANIFEST = "AndroidManifest.xml", START_OPTIONS = "assets/armport-start.json";
     static String gameActivity;
+    /** The app's own application class, or empty. */
+    static String gameApplication = "";
 
     static boolean dex(String name) {
         return name.matches("classes[0-9]*\\.dex");
@@ -27,18 +35,20 @@ class SrApkPackage {
     /** What the APK ships for an original entry. */
     static byte[] payload(String name, byte[] bytes) throws GeneralSecurityException, IOException {
         if (!START_DIR.isEmpty() && name.equals(MANIFEST)) return startManifest(bytes);
-        if (DEPTH_BITS == 0 || !dex(name)) return bytes;
+        if (!dex(name)) return bytes;
         ByteBuffer code = ByteBuffer.wrap(bytes.clone()).order(ByteOrder.LITTLE_ENDIAN);
         int changed = 0;
         // Constant int arrays: ident 0x0300, element width 4, count, elements.
-        for (int at = 0; at + 8 <= bytes.length; at += 4) {
+        for (int at = 0; DEPTH_BITS != 0 && at + 8 <= bytes.length; at += 4) {
             if (code.getInt(at) != 0x00040300) continue;
             int count = code.getInt(at + 4);
             if (count < 3 || count > 256 || at + 8 + 4L * count > bytes.length) continue;
             changed += raiseDepth(code, at + 8, count);
         }
-        if (changed == 0) return bytes;
         depthLists += changed;
+        int checks = grantCpuFeatures(code);
+        cpuChecks += checks;
+        if (changed + checks == 0) return bytes;
         byte[] result = code.array();
         MessageDigest sha = MessageDigest.getInstance("SHA-1");
         sha.update(result, 32, result.length - 32);
@@ -47,6 +57,46 @@ class SrApkPackage {
         checksum.update(result, 12, result.length - 12);
         code.putInt(8, (int) checksum.getValue());
         return result;
+    }
+
+    static String dexString(ByteBuffer dex, int index) {
+        int[] at = {dex.getInt(dex.getInt(60) + 4 * index)};
+        int length = unsigned(dex, at);
+        return new String(dex.array(), at[0], Math.min(length, dex.capacity() - at[0]), StandardCharsets.UTF_8);
+    }
+
+    /** Makes {@code features.contains("vfp")} and the like true in a dex file: Unity
+        loads none of its libraries without them. Returns how many tests changed. */
+    static int grantCpuFeatures(ByteBuffer dex) {
+        if (dex.capacity() < 112 || dex.getInt(0) != 0x0a786564) return 0;
+        Set<Integer> features = new HashSet<>(), contains = new HashSet<>();
+        boolean reads = false;
+        for (int i = 0; i < dex.getInt(56); i++) {
+            String text = dexString(dex, i);
+            if (CPU_FEATURES.contains(text)) features.add(i);
+            reads |= text.equals("/proc/cpuinfo");
+        }
+        if (!reads || features.isEmpty()) return 0;
+        for (int i = 0; i < dex.getInt(88); i++) {
+            int method = dex.getInt(92) + 8 * i;
+            int type = dex.getInt(dex.getInt(68) + 4 * (dex.getShort(method) & 0xffff));
+            if (dexString(dex, dex.getInt(method + 4)).equals("contains") &&
+                dexString(dex, type).equals("Ljava/lang/String;")) contains.add(i);
+        }
+        int changed = 0;
+        // const-string vA, FEATURE; invoke-virtual {vB, vA}, contains; move-result vC
+        for (int at = dex.getInt(108); at + 12 <= dex.capacity(); at += 2) {
+            if (dex.get(at) != 0x1a || dex.getShort(at + 4) != 0x206e || dex.get(at + 10) != 0x0a) continue;
+            int operands = dex.getShort(at + 8) & 0xffff;
+            if (!features.contains(dex.getShort(at + 2) & 0xffff) || !contains.contains(dex.getShort(at + 6) & 0xffff)
+                || operands >> 4 != (dex.get(at + 1) & 0xff)) continue;
+            // const/16 vC, 1; nop; nop
+            dex.putShort(at + 4, (short) (dex.get(at + 11) << 8 | 0x13));
+            dex.putShort(at + 6, (short) 1);
+            dex.putInt(at + 8, 0);
+            changed++;
+        }
+        return changed;
     }
 
     /** Raises EGL_DEPTH_SIZE in a list of name/value pairs that ends with
@@ -90,7 +140,8 @@ class SrApkPackage {
 
     /** The binary manifest with StartScreen as the launcher: a copy of the app's
         launcher activity under that name takes over its MAIN/LAUNCHER filter as
-        a popup (translucent theme, orientation of the screen behind it), and StartSettings becomes the application class. */
+        a popup (translucent theme, orientation of the screen behind it), and
+        StartSettings, which extends the app's own class, becomes the application class. */
     static byte[] startManifest(byte[] bytes) throws IOException {
         ByteBuffer xml = little(bytes);
         int count = xml.getInt(16), flags = xml.getInt(24), data = 8 + xml.getInt(28), poolEnd = 8 + xml.getInt(12);
@@ -106,7 +157,7 @@ class SrApkPackage {
                           : new String(bytes, at + 2, 2 * length, StandardCharsets.UTF_16LE));
         }
         int nameId = -1, application = -1, activity = -1, filter = -1, launcher = -1, launcherEnd = -1;
-        int filterStart = -1, filterEnd = -1;
+        int filterStart = -1, filterEnd = -1, applicationEnd = -1;
         boolean main = false, home = false;
         String packageName = "";
         for (int at = poolEnd; at < bytes.length; at += xml.getInt(at + 4)) {
@@ -134,16 +185,17 @@ class SrApkPackage {
                 main = home = false;
             }
             if (closed.equals("activity") && launcher >= 0 && launcherEnd < 0) launcherEnd = at;
+            if (closed.equals("application")) applicationEnd = at;
         }
         if (nameId < 0 || application < 0 || launcherEnd < 0)
             throw new IOException("the start screen needs one launcher activity");
-        if (attribute(xml, application, nameId) >= 0)
-            throw new IOException("the start screen cannot replace the app's own application class");
-        gameActivity = string(pool, xml, attribute(xml, launcher, nameId));
-        if (!gameActivity.contains(".")) gameActivity = "." + gameActivity;
-        if (gameActivity.startsWith(".")) gameActivity = packageName + gameActivity;
+        int ownApplication = attribute(xml, application, nameId);
+        gameActivity = qualified(packageName, string(pool, xml, attribute(xml, launcher, nameId)));
+        gameApplication = qualified(packageName, string(pool, xml, ownApplication));
 
-        String[] added = {"org.armport.start.StartScreen", "org.armport.start.StartSettings"};
+        String[] added = FULL_ASPECT
+            ? new String[] {"org.armport.start.StartScreen", "org.armport.start.StartSettings", "meta-data", "android.max_aspect", "value"}
+            : new String[] {"org.armport.start.StartScreen", "org.armport.start.StartSettings"};
         ByteArrayOutputStream strings = new ByteArrayOutputStream();
         strings.write(slice(bytes, data, poolEnd));
         ByteBuffer offsets = little(new byte[4 * (count + added.length)]);
@@ -166,12 +218,18 @@ class SrApkPackage {
         while (at < attributes && xml.getInt(first + 20 * at + 4) < (xml.getInt(poolEnd + 4) - 8) / 4 &&
                xml.getInt(resources + 4 * xml.getInt(first + 20 * at + 4)) < 0x01010003) at++;
         ByteArrayOutputStream named = new ByteArrayOutputStream();
-        named.write(slice(bytes, application, first + 20 * at));
-        named.write(little(new byte[20]).putInt(xml.getInt(attribute(xml, launcher, nameId))).putInt(nameId)
-            .putInt(count + 1).putInt(0x03000008).putInt(count + 1).array());
-        named.write(slice(bytes, first + 20 * at, application + size));
+        if (ownApplication >= 0) {  // Replace its value.
+            named.write(slice(bytes, application, application + size));
+        } else {
+            named.write(slice(bytes, application, first + 20 * at));
+            named.write(little(new byte[20]).putInt(xml.getInt(attribute(xml, launcher, nameId))).putInt(nameId)
+                .putInt(count + 1).putInt(0x03000008).putInt(count + 1).array());
+            named.write(slice(bytes, first + 20 * at, application + size));
+        }
         byte[] applicationTag = named.toByteArray();
-        little(applicationTag).putInt(4, size + 20).putShort(28, (short) (attributes + 1));
+        if (ownApplication >= 0)
+            little(applicationTag).putInt(ownApplication - application + 8, count + 1).putInt(ownApplication - application + 16, count + 1);
+        else little(applicationTag).putInt(4, size + 20).putShort(28, (short) (attributes + 1));
 
         byte[] startTag = slice(bytes, launcher, launcher + xml.getInt(launcher + 4));
         int name = attribute(xml, launcher, nameId) - launcher;
@@ -184,17 +242,69 @@ class SrApkPackage {
             if (id == 0x0101001e) little(startTag).putInt(row + 16, -1);  // screenOrientation unspecified
         }
         int activityEnd = launcherEnd + xml.getInt(launcherEnd + 4);
+        byte[] map = slice(bytes, poolEnd, poolEnd + xml.getInt(poolEnd + 4)), aspect = new byte[0];
+        if (FULL_ASPECT) {
+            // Attribute names get their ids from the map by string index; 0 is an unnamed one.
+            byte[] longer = Arrays.copyOf(map, 8 + 4 * (count + added.length));
+            little(longer).putInt(4, longer.length).putInt(8 + 4 * (count + 4), 0x01010024);
+            int space = xml.getInt(attribute(xml, launcher, nameId));
+            aspect = little(new byte[36 + 2 * 20 + 24]).putShort((short) 0x102).putShort((short) 16).putInt(76)
+                .putInt(1).putInt(-1).putInt(-1).putInt(count + 2)
+                .putShort((short) 20).putShort((short) 20).putShort((short) 2).putShort((short) 0).putInt(0)
+                .putInt(space).putInt(nameId).putInt(count + 3).putInt(0x03000008).putInt(count + 3)
+                .putInt(space).putInt(count + 4).putInt(-1).putInt(0x04000008).putInt(Float.floatToIntBits(100f))
+                .putShort((short) 0x103).putShort((short) 16).putInt(24).putInt(1).putInt(-1).putInt(-1).putInt(count + 2)
+                .array();
+            map = longer;
+        }
         ByteArrayOutputStream result = new ByteArrayOutputStream();
         byte[][] activities = START_POPUP
             ? new byte[][] {slice(bytes, application + size, filterStart), slice(bytes, filterEnd, activityEnd), startTag,
-                            slice(bytes, filterStart, filterEnd), slice(bytes, launcherEnd, bytes.length)}
-            : new byte[][] {slice(bytes, application + size, bytes.length)};
+                            slice(bytes, filterStart, filterEnd), slice(bytes, launcherEnd, applicationEnd)}
+            : new byte[][] {slice(bytes, application + size, applicationEnd)};
         for (byte[] part : new byte[][] {slice(bytes, 0, 8), pooled.array(), offsets.array(), strings.toByteArray(),
-                slice(bytes, poolEnd, application), applicationTag}) result.write(part);
+                map, slice(bytes, poolEnd + xml.getInt(poolEnd + 4), application), applicationTag}) result.write(part);
         for (byte[] part : activities) result.write(part);
+        result.write(aspect);
+        result.write(slice(bytes, applicationEnd, bytes.length));
         byte[] manifest = result.toByteArray();
         little(manifest).putInt(4, manifest.length);
         return manifest;
+    }
+
+    static String qualified(String packageName, String name) {
+        if (name.isEmpty() || name.indexOf('.') > 0) return name;
+        return packageName + (name.startsWith(".") ? "" : ".") + name;
+    }
+
+    static int unsigned(ByteBuffer dex, int[] at) {
+        int value = 0, shift = 0, next;
+        do { next = dex.get(at[0]++); value |= (next & 127) << shift; shift += 7; } while (next < 0);
+        return value;
+    }
+
+    /** Whether the dex file declares the class (descriptor {@code type}) as final. */
+    static boolean finalClass(byte[] bytes, String type) {
+        ByteBuffer dex = little(bytes);
+        int strings = dex.getInt(60), types = dex.getInt(68), classes = dex.getInt(100);
+        for (int i = 0; i < dex.getInt(96); i++) {
+            int definition = classes + 32 * i;
+            int[] at = {dex.getInt(strings + 4 * dex.getInt(types + 4 * dex.getInt(definition)))};
+            int length = unsigned(dex, at);
+            if (length == type.length() && type.equals(new String(bytes, at[0], length, StandardCharsets.UTF_8)))
+                return (dex.getInt(definition + 4) & 0x10) != 0;
+        }
+        return false;
+    }
+
+    /** Prints the class StartSettings has to extend, or nothing. */
+    static void application(ZipFile apk) throws Exception {
+        startManifest(apk.getInputStream(apk.getEntry(MANIFEST)).readAllBytes());
+        String type = "L" + gameApplication.replace('.', '/') + ";";
+        for (ZipEntry entry : Collections.list(apk.entries()))
+            if (dex(entry.getName()) && finalClass(apk.getInputStream(entry).readAllBytes(), type))
+                throw new IOException("the app's application class is final: " + gameApplication);
+        System.out.println(gameApplication);
     }
 
     /** Entries the start screen adds: its code as the next dex file, and its options. */
@@ -211,8 +321,12 @@ class SrApkPackage {
         return result;
     }
 
-    static boolean arm32(String name) {
-        return name.startsWith("lib/armeabi/") || name.startsWith("lib/armeabi-v7a/");
+    /** ARM32 libraries, including those an app unpacks itself when the APK has their replacement. */
+    static boolean arm32(String name, Set<String> libraries) {
+        if (name.startsWith("lib/armeabi/") || name.startsWith("lib/armeabi-v7a/")) return true;
+        String[] parts = name.split("/");
+        return parts.length > 2 && parts[0].equals("assets") && parts[parts.length - 2].startsWith("armeabi") &&
+            libraries.contains("lib/arm64-v8a/" + parts[parts.length - 1]);
     }
 
     static boolean signature(String name) {
@@ -250,6 +364,10 @@ class SrApkPackage {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && args[0].equals("application")) {
+            try (ZipFile apk = new ZipFile(args[1])) { application(apk); }
+            return;
+        }
         if (args.length < 7 || !(args[0].equals("pack") || args[0].equals("audit")) ||
             !(args[4].equals("stored") || args[4].equals("compressed")) ||
             !(args[5].equals("keep-arm32") || args[5].equals("drop-arm32")))
@@ -275,7 +393,7 @@ class SrApkPackage {
                     for (ZipEntry entry : source.values()) {
                         String name = entry.getName();
                         if (signature(name) || libraries.containsKey(name) ||
-                            (dropArm32 && arm32(name))) continue;
+                            (dropArm32 && arm32(name, libraries.keySet()))) continue;
                         try (InputStream input = original.getInputStream(entry)) {
                             put(output, name, payload(name, input.readAllBytes()), entry.getMethod());
                         }
@@ -290,11 +408,11 @@ class SrApkPackage {
                 Map<String, ZipEntry> actual = entries(result);
                 Set<String> expected = new TreeSet<>(libraries.keySet());
                 int preserved = 0, dropped = 0;
-                depthLists = 0;
+                depthLists = cpuChecks = 0;
                 for (ZipEntry entry : source.values()) {
                     String name = entry.getName();
                     if (signature(name) || libraries.containsKey(name)) continue;
-                    if (dropArm32 && arm32(name)) { dropped++; continue; }
+                    if (dropArm32 && arm32(name, libraries.keySet())) { dropped++; continue; }
                     expected.add(name);
                     if (!actual.containsKey(name)) throw new IOException("missing original entry: " + name);
                     try (InputStream a = original.getInputStream(entry);
@@ -328,6 +446,7 @@ class SrApkPackage {
                 System.out.println("sr-apk-payload=PASS preserved_entries=" + preserved +
                     " arm64_libraries=" + libraries.size() + " arm64_method=" + args[4] +
                     " dropped_arm32_entries=" + dropped + " raised_depth_lists=" + depthLists +
+                    " cpu_feature_checks=" + cpuChecks +
                     " start_screen=" + (START_DIR.isEmpty() ? "none" : gameActivity));
             }
         }

@@ -1,9 +1,30 @@
 """Bounded A32 and Thumb relative-offset dispatch proofs."""
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .extract_models import _Entry
+
+
+def stack_slot_stores(entries: Iterable[_Entry], slot: int, arm: Any) -> list[_Entry]:
+    """Instructions that may store to the word at ``[sp, #slot]`` by its name."""
+
+    found = []
+    for entry in entries:
+        ins = entry.instruction
+        if entry.kind != "instruction" or ins is None or not ins.mnemonic.lower().startswith(("str", "stm", "vst")):
+            continue
+        for operand in ins.operands:
+            if operand.type == arm.ARM_OP_MEM and operand.mem.base == arm.ARM_REG_SP and (
+                    operand.mem.index or -64 < operand.mem.disp - slot < 4):
+                width = {"strb": 1, "strh": 2, "str": 4, "strd": 8}.get(ins.mnemonic.lower().replace(".w", ""), 64)
+                if operand.mem.index or operand.mem.disp + width > slot:
+                    found.append(entry)
+            elif ins.mnemonic.lower().startswith(("stm", "vstm")) and ins.operands[0].type == arm.ARM_OP_REG and (
+                    ins.operands[0].reg == arm.ARM_REG_SP):
+                found.append(entry)
+                break
+    return found
 
 
 def thumb_relative_switch(
@@ -16,7 +37,7 @@ def thumb_relative_switch(
     """Prove a guarded Thumb relative-word jump table.
 
     GCC's Thumb-1 PIC sequence keeps a table base in either a local or a
-    callee-saved register, loads a signed relative word, adds the same base,
+    callee-saved register, or spilled to a stack slot with one store, loads a signed relative word, adds the same base,
     and writes the result to PC.  The table commonly lives in ``.rodata``, so
     this proof separates executable ownership from exact loaded-data reads.
     Unknown definitions, caller-saved values across calls, guard bypasses,
@@ -223,6 +244,35 @@ def thumb_relative_switch(
             return entry.address + 4
         return before(entry.address, operand.reg)
 
+    base_stack_slots: set[int] = set()
+
+    def reload(address: int, slot: int) -> object | int:
+        """The value in ``[sp, #slot]`` if one store that no path avoids put it there."""
+
+        stores = stack_slot_stores(instructions.values(), slot, arm)
+        if len(stores) != 1:
+            return unknown
+        store, = stores
+        ins = store.instruction
+        if (ins.id != arm.ARM_INS_STR or not _unconditional(ins, arm) or ins.writeback
+                or ins.operands[0].type != arm.ARM_OP_REG or ins.operands[1].mem.disp != slot):
+            return unknown
+        pending, seen = [address], set()
+        while pending:
+            current = pending.pop()
+            for source in predecessors.get(current, ()):
+                if source == store.address or source in seen:
+                    continue
+                access = register_access(instructions[source].instruction)
+                if access is None or arm.ARM_REG_SP in access[1]:
+                    return unknown
+                seen.add(source)
+                pending.append(source)
+            if current in roots or not predecessors.get(current):
+                return unknown
+        base_stack_slots.add(slot)
+        return before(store.address, ins.operands[0].reg)
+
     def after(address: int, register: int) -> object | int:
         entry = instructions[address]
         ins = entry.instruction
@@ -243,6 +293,9 @@ def thumb_relative_switch(
             return unknown
         if ins.id == arm.ARM_INS_LDR and len(ins.operands) == 2:
             memory = ins.operands[1]
+            if (memory.type == arm.ARM_OP_MEM and memory.mem.base == arm.ARM_REG_SP
+                    and not memory.mem.index and not ins.writeback):
+                return reload(address, int(memory.mem.disp))
             if (
                 memory.type != arm.ARM_OP_MEM
                 or memory.mem.base != arm.ARM_REG_PC
@@ -475,6 +528,7 @@ def thumb_relative_switch(
                     "index_register": int(index_register),
                     "base_register": int(base_register),
                     "maximum_index": maximum,
+                    **({"base_stack_slots": sorted(base_stack_slots)} if base_stack_slots else {}),
                 }
             )
 
@@ -664,15 +718,6 @@ def relative_switch(
     calls, predication, and flag writes kill the corresponding facts. The
     caller must reject alternate entries into the recorded protected chain.
     """
-    instructions = {
-        entry.address: entry
-        for entry in entries
-        if entry.kind == "instruction"
-        and entry.mode == "arm"
-        and entry.instruction is not None
-    }
-    if not instructions:
-        return None
     dispatch_entry = next(
         (
             entry
@@ -690,15 +735,22 @@ def relative_switch(
             or dispatch.cc != arm.ARM_CC_AL or len(dispatch.operands) != 3
             or dispatch.operands[0].reg != arm.ARM_REG_PC):
         return None
+    instructions = {
+        entry.address: entry
+        for entry in entries
+        if entry.kind == "instruction"
+        and entry.mode == "arm"
+        and entry.instruction is not None
+    }
+    ending_at: dict[int, list[_Entry]] = {}
+    for entry in instructions.values():
+        ending_at.setdefault(entry.address + entry.size, []).append(entry)
 
     def preceding_chain(last: _Entry) -> list[_Entry]:
         chain = [last]
         cursor = last.address
         while True:
-            candidates = [
-                entry for entry in instructions.values()
-                if entry.address + entry.size == cursor
-            ]
+            candidates = ending_at.get(cursor, ())
             if len(candidates) != 1:
                 break
             entry = candidates[0]

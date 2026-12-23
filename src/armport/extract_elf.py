@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from bisect import bisect_left, bisect_right
+from operator import attrgetter
 from typing import Any
 
 from .errors import DependencyError
@@ -361,12 +362,33 @@ def _unwind_evidence(word: int, ordinal: int) -> dict[str, Any]:
     return {"source": "arm_exidx", "entry": ordinal, "kind": kind}
 
 
+def _mapping_index(mappings: list[_Mapping], address: int) -> int:
+    """How many of the address-ordered markers are at or before ``address``."""
+
+    return bisect_right(mappings, address, key=attrgetter("address"))
+
+
 def _mapping_kind_at(mappings: list[_Mapping], address: int) -> str | None:
-    result: str | None = None
-    for marker in mappings:
-        if marker.address > address:
-            break
-        result = marker.kind
+    index = _mapping_index(mappings, address)
+    return mappings[index - 1].kind if index else None
+
+
+def marked_data_ranges(elf: Any) -> dict[int, list[tuple[int, int]]]:
+    """Address ranges, by section, that the library's own ``$d`` symbols call data."""
+
+    markers: dict[int, list[tuple[int, bool]]] = {}
+    table = elf.get_section_by_name(".symtab")
+    for symbol in table.iter_symbols() if table is not None else ():
+        name, index = symbol.name, symbol["st_shndx"]
+        if name[:1] == "$" and name[1:2] in {"a", "t", "d"} and name[2:3] in {"", "."} and isinstance(index, int):
+            markers.setdefault(index, []).append((int(symbol["st_value"]), name[1] == "d"))
+    result: dict[int, list[tuple[int, int]]] = {}
+    for index, found in markers.items():
+        section = elf.get_section(index)
+        found = sorted(found) + [(int(section["sh_addr"]) + int(section["sh_size"]), False)]
+        ranges = [(start, end) for (start, data), (end, _) in zip(found, found[1:]) if data and start < end]
+        if ranges:
+            result[index] = ranges
     return result
 
 
@@ -657,8 +679,13 @@ def _collect_address_relocations(
 def _collect_relocated_code_pointer_seeds(
     elf: Any,
     relocations: dict[int, _RelocationEvidence],
+    mappings: dict[int, list[_Mapping]],
 ) -> list[_Seed]:
-    """Recover exact internal code entries named by relocated pointer slots."""
+    """Recover exact internal code entries named by relocated pointer slots.
+
+    A pointer to what the library itself marks as data (``$d``) names a table
+    kept beside the code, not a function.
+    """
 
     executable = _executable_sections(elf)
     seeds: set[tuple[int, int, bool, str]] = set()
@@ -690,6 +717,8 @@ def _collect_relocated_code_pointer_seeds(
         }:
             source = f"initializer_relocation:{relocation.target_section}"
         else:
+            if _mapping_kind_at(mappings.get(containing[0], ()), address) == "d":
+                continue
             source = f"relocated_code_pointer:{relocation.target_section}"
         seeds.add((containing[0], address, bool(raw_target & 1), source))
     return [

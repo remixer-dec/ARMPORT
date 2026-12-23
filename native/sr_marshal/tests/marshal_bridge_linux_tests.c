@@ -91,6 +91,11 @@ uint32_t sr_rt_heap_malloc(uint64_t size) {
     heap_next = result + (uint32_t)size;
     return result;
 }
+uint32_t sr_rt_heap_memalign(uint64_t alignment, uint64_t size) {
+    uint32_t block = sr_rt_heap_malloc(size + alignment);
+    if (block == 0) errno = ENOMEM;
+    return block == 0 ? 0 : (uint32_t)((block + alignment - 1) & ~(alignment - 1));
+}
 uint32_t sr_rt_heap_realloc(uint32_t guest, uint64_t size) {
     uint32_t result = sr_rt_heap_malloc(size);
     if (result != 0 && guest != 0) memcpy(memory + result, memory + guest, size < 256 ? size : 256);

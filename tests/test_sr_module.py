@@ -209,6 +209,8 @@ class SrModuleTableTests(unittest.TestCase):
              "thunk_symbol": "sr_thunk_malloc"},
             {"image": "libMBExpMobile.so", "symbol": "calloc",
              "thunk_symbol": "sr_thunk_calloc"},
+            {"image": "libMBExpMobile.so", "symbol": "memalign",
+             "thunk_symbol": "sr_thunk_memalign"},
             {"image": "libMBExpMobile.so", "symbol": "mallocx",
              "thunk_symbol": "sr_thunk_mallocx"},
             {"image": "libMBExpMobile.so", "symbol": "abort",
@@ -216,11 +218,12 @@ class SrModuleTableTests(unittest.TestCase):
             {"image": "libfmodex.so", "symbol": "free",
              "thunk_symbol": "sr_thunk_free"},
         ]})
-        self.assertEqual(names, ("malloc", "calloc", "mallocx", "abort"))
+        self.assertEqual(names, ("malloc", "calloc", "memalign", "mallocx", "abort"))
         self.assertIn("sr_c5_m0_stub_hits_libMBExpMobile_so", assembly)
         self.assertIn("strb w16, [x17, #0]", assembly)
         self.assertIn("bl sr_rt_heap_malloc", assembly)
         self.assertIn("bl sr_rt_heap_calloc", assembly)
+        self.assertIn("bl sr_rt_heap_memalign", assembly)
         self.assertIn("stp q4, q5, [sp, #32]", assembly)
         self.assertIn("sr_thunk_mallocx:\n", assembly)
         self.assertIn("sr_thunk_mallocx:\n    adrp", assembly)
@@ -228,6 +231,15 @@ class SrModuleTableTests(unittest.TestCase):
         self.assertIn("sr_thunk_abort:\n", assembly)
         self.assertIn("brk #2", assembly)
         self.assertNotIn("sr_thunk_free:", assembly)
+
+    def test_m0_stubs_run_pure_libc_functions_on_guest_addresses(self) -> None:
+        assembly, _ = _render_m0_stubs("libgame.so", {"trampolines": [
+            {"image": "libgame.so", "symbol": "memcmp", "thunk_symbol": "sr_thunk_memcmp"},
+            {"image": "libgame.so", "symbol": "strchr", "thunk_symbol": "sr_thunk_strchr"},
+        ]})
+        compare, search = assembly.split("sr_thunk_strchr:\n")
+        self.assertIn("add x0, x28, w0, uxtw\n    add x1, x28, w1, uxtw\n    bl memcmp\n    ldp", compare)
+        self.assertIn("add x0, x28, w0, uxtw\n    bl strchr\n    sub x16, x0, x28", search)
 
     def test_m0_stub_with_invalid_symbol_fails_closed(self) -> None:
         with self.assertRaisesRegex(InputError, "invalid thunk symbol"):
@@ -407,12 +419,13 @@ class SrAddressTakenImportTests(unittest.TestCase):
                    {"image": "libMBExpMobile.so", "symbol": "free", "thunk_symbol": "sr_thunk_free"}]
     OWNERS = {"libMBExpMobile.so": "libMBExpMobile.so", "libfmodex.so": "libfmodex.so"}
 
-    def _slots(self, mb, fmod=()):
+    def _slots(self, mb, fmod=(), dependencies={}):
         with tempfile.TemporaryDirectory(prefix="sr-module-") as temporary:
             root = Path(temporary)
             _audit(root, "libMBExpMobile.so", list(mb))
             _audit(root, "libfmodex.so", list(fmod))
-            return _address_taken_import_slots(root, self.OWNERS, self.BINDINGS, self.TRAMPOLINES)
+            return _address_taken_import_slots(root, self.OWNERS, self.BINDINGS, self.TRAMPOLINES,
+                                               dependencies)
 
     def test_data_words_route_the_shared_slot_to_the_importer_thunk(self) -> None:
         lent = self._slots([("R_ARM_GLOB_DAT", "calloc", 0x10200), ("R_ARM_ABS32", "calloc", 0x10200),
@@ -433,6 +446,11 @@ class SrAddressTakenImportTests(unittest.TestCase):
     def test_slot_escaping_from_two_libraries_fails_closed(self) -> None:
         with self.assertRaisesRegex(InputError, "escapes from two libraries"):
             self._slots([("R_ARM_GLOB_DAT", "calloc", 0x10200)], [("R_ARM_ABS32", "calloc", 0x10200)])
+
+    def test_slot_of_two_libraries_goes_to_the_one_the_other_needs(self) -> None:
+        lent = self._slots([("R_ARM_GLOB_DAT", "calloc", 0x10200)], [("R_ARM_ABS32", "calloc", 0x10200)],
+                           {"libMBExpMobile.so": ("libfmodex.so",)})
+        self.assertEqual(lent, {"libfmodex.so": (ModuleTrampoline(0x10200, "sr_thunk_calloc"),)})
 
     def test_boundary_owner_skips_lent_slots_and_importer_dispatches_them(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-module-") as temporary:

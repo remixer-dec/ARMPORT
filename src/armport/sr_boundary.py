@@ -16,11 +16,12 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any, Final
 
 from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
 
 from .errors import InputError
 from .io import read_json, stable_digest, write_json
@@ -43,7 +44,9 @@ PARAMETER_CLASSES: Final = (
 _DATA_SYMBOLS = frozenset(DATA_SIZES)
 _SUPPORT_PREFIXES = ("_Unwind_", "__aeabi_", "__gnu_", "__cxa_")
 _SUPPORT_EXACT = frozenset({"__stack_chk_fail"})
-_WEAK_ABSENT = frozenset({"nv_android_init", "__cxa_type_match"})
+# data_start comes from the start files of desktop Linux programs; Mono's
+# garbage collector asks for it.
+_WEAK_ABSENT = frozenset({"nv_android_init", "__cxa_type_match", "data_start"})
 # Optional GCC EHABI callbacks are absent from Bionic's system C++ ABI.
 # A guest C++ runtime (for example fmodex's statically linked runtime) may
 # provide them. Prefer that real exporter; only an unresolved weak reference
@@ -98,6 +101,28 @@ def _dynamic_symbols(path: Path) -> tuple[set[str], set[str], set[str]]:
         return imports, weak, exports
 
 
+def _referenced_symbols(elf: ELFFile) -> set[str]:
+    """Names some relocation uses. The loader never looks up any other undefined symbol."""
+    found: set[str] = set()
+    for section in elf.iter_sections():
+        if isinstance(section, RelocationSection):
+            symbols = elf.get_section(section["sh_link"])
+            indexes = {relocation["r_info_sym"] for relocation in section.iter_relocations()}
+            found.update(symbols.get_symbol(index).name for index in indexes)
+    return found
+
+
+def undeclared_imports(elf: ELFFile) -> set[str]:
+    """Functions a library uses that no import contract covers."""
+    dynamic = elf.get_section_by_name(".dynsym")
+    names = {symbol.name for symbol in dynamic.iter_symbols()
+             if symbol.name and symbol["st_shndx"] == "SHN_UNDEF"
+             and symbol.name not in PROTOTYPES
+             and symbol.name not in _DATA_SYMBOLS | _SUPPORT_EXACT | _OPTIONAL_CXX_HOOKS | _WEAK_ABSENT
+             and not symbol.name.startswith(_SUPPORT_PREFIXES)} if dynamic else set()
+    return names & _referenced_symbols(elf)
+
+
 def _parameter_class(symbol: str, index: int, c_type: str, name: str) -> str:
     if c_type == 'z_streamp':
         return 'struct(z_stream32)'
@@ -115,6 +140,10 @@ def _parameter_class(symbol: str, index: int, c_type: str, name: str) -> str:
         return 'gptr(opaque,guest_heap_object)'
     if symbol == 'sigprocmask' and index > 0:
         return 'gptr(in,sigset32)' if index == 1 else 'gptr(out,sigset32)'
+    if symbol == 'sigsuspend':
+        return 'gptr(in,sigset32)'
+    if symbol == 'pthread_attr_getstack' and index > 0:
+        return 'gptr(out,pointer32)' if index == 1 else 'gptr(out,size32)'
     if symbol == 'bsd_signal' and index == 1:
         return 'gfnptr(signal_handler32)'
     normalized = " ".join(c_type.replace("*", " * ").split())
@@ -173,7 +202,7 @@ def _parameter_class(symbol: str, index: int, c_type: str, name: str) -> str:
         "struct sigaction": "sigaction32", "struct passwd": "passwd32",
         "struct utimbuf": "utimbuf32", "fd_set": "fd_set32",
         "pthread_": "pthread32", "sem_t": "sem32", "mbstate_t": "mbstate32",
-        "va_list": "va_list32", "sigjmp_buf": "sigjmp_buf32",
+        "va_list": "va_list32", "jmp_buf": "sigjmp_buf32",
     }
     for token, family in struct_families.items():
         if token in normalized:
@@ -359,6 +388,13 @@ def _classify_boundary_imports(images: Sequence[BoundaryImage]):
         weak.update(weak_imports)
     entries: list[dict[str, Any]] = []
     missing_prototypes: list[str] = []
+    paths = {item.name: item.path for item in images}
+
+    @cache
+    def referenced(image: str) -> set[str]:
+        with paths[image].open("rb") as handle:
+            return _referenced_symbols(ELFFile(handle))
+
     for symbol in sorted(importers):
         other_exporters = sorted(set(exporters.get(symbol, ())) - set(importers[symbol]))
         # These weak imports are absent in the original Android runtime
@@ -387,7 +423,8 @@ def _classify_boundary_imports(images: Sequence[BoundaryImage]):
         else:
             prototype = PROTOTYPES.get(symbol)
             if prototype is None:
-                missing_prototypes.append(symbol)
+                if symbol in weak or any(symbol in referenced(image) for image in importers[symbol]):
+                    missing_prototypes.append(symbol)
                 continue
             entries.append(_import_entry(symbol, importers[symbol],
                                          _boundary_class(symbol, prototype), prototype))
@@ -596,6 +633,11 @@ def validate_boundary_ledger(ledger: Mapping[str, Any], *,
         expected = {}
         for image in expected_images:
             imports, _, _ = _dynamic_symbols(image.path)
+            listed = {item['symbol'] for item in entries if item['kind'] == 'import'}
+            skipped = {name for name in imports - listed if name not in PROTOTYPES}
+            if skipped:
+                with image.path.open('rb') as handle:
+                    imports -= skipped - _referenced_symbols(ELFFile(handle))
             expected[image.name] = imports
         observed = {name: set() for name in expected}
         for item in entries:

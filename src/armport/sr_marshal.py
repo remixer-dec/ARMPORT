@@ -222,6 +222,10 @@ _GUEST_POINTER_MINIMUM: Final = {
 _GL_BUFFER_POINTERS: Final = {
     "glVertexAttribPointer": (5, 0x8894),
     "glDrawElements": (3, 0x8895),
+    "glColorPointer": (3, 0x8894),
+    "glNormalPointer": (2, 0x8894),
+    "glTexCoordPointer": (3, 0x8894),
+    "glVertexPointer": (3, 0x8894),
 }
 
 _MARSHAL_NATIVE_SOURCES: Final = (
@@ -754,7 +758,8 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
                         data_fetch = data_low
                     lines.append(f"  void *arg_{index} = sr_rt_marshal_callback_bind(f, guest_{index}, {data_fetch}, {callback_kind});")
             else:
-                lines.append(f"  {host_type} arg_{index} = ({host_type})guest_{index};")
+                cast = "(int64_t)(int32_t)" if host_type == "int64_t" else f"({host_type})"
+                lines.append(f"  {host_type} arg_{index} = {cast}guest_{index};")
         # Materialize aligned two-word arguments after their fetch.
         for index, (abi_class, host_type, location) in enumerate(zip(classes, host_types, locations, strict=True)):
             if location[2] != 2:

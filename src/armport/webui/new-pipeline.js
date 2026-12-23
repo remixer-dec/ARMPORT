@@ -7,6 +7,7 @@
   let options = null;
   let inspection = null;
   let proposal = null;
+  let translations = null;  // { csv, languages: { name: filled rows } }
 
   function el(tag, attributes = {}, children = []) {
     const node = document.createElement(tag);
@@ -41,12 +42,20 @@
   }
 
   const hex = (value) => `0x${Number(value).toString(16)}`;
-  const mib = (value) => `${(Number(value) / 1024 / 1024).toFixed(1)} MiB`;
-  const list = (value) => value.split(",").map((item) => item.trim()).filter(Boolean);
-  function parseBase(value) {
-    const number = Number(value.trim());
-    if (!Number.isInteger(number) || number < 0) throw new Error(`Not an address: ${value}`);
-    return number;
+  const mib = (value) => Number(value) < 1024 ** 2 ? `${(Number(value) / 1024).toFixed(1)} KiB`
+    : `${(Number(value) / 1024 ** 2).toFixed(1)} MiB`;
+  const MOD_EFFECTS = { safe: "mods: safe", limits: "mods: limited", breaking: "mods: can break" };
+  const ENGINES = { unity: "Unity", unreal: "Unreal Engine", opengl: "OpenGL ES" };
+  const GROUP_NOTES = {
+    "optimized-native": ["Build the optimized APK", "The normal result: the game with optimized, device-tested ARM64 libraries."],
+    "baseline-native": ["Also build an unoptimized APK", "Ready earlier. Useful for a first try, or to check whether an optimization causes a problem."],
+  };
+
+  function unityFacts(unity) {
+    if (!unity) return "";
+    const runtime = unity.scripting === "il2cpp" ? ", C# already compiled (IL2CPP)"
+      : unity.scripting === "mono" ? `, C# run by Mono${unity.mono_version ? ` ${unity.mono_version}` : ""}` : "";
+    return ` · Unity ${unity.version || "(unknown version)"}${runtime}`;
   }
 
   // -- Step 1: APK -------------------------------------------------------------------
@@ -60,7 +69,11 @@
       proposal = { ...inspection.proposal, endpoint: options.endpoint };
       $("#apk").value = inspection.apk;
       $("#apk-note").textContent = `${inspection.libraries.length} ARMv7 libraries`
-        + (inspection.other_abis.length ? ` · also ships ${inspection.other_abis.join(", ")}` : "");
+        + (inspection.apk.startsWith("upload:") ? " · kept in memory until you create the pipeline" : "")
+        + (inspection.other_abis.length ? ` · also ships ${inspection.other_abis.join(", ")}` : "")
+        + unityFacts(inspection.unity);
+      $("#game-text").hidden = !inspection.unity;
+      clearTranslations();
       $("#steps").hidden = false;
       renderAll();
     } catch (reason) {
@@ -74,7 +87,7 @@
   async function upload(file) {
     $("#apk-note").textContent = `Uploading ${file.name}…`;
     try {
-      const response = await fetch(`/api/v1/uploads/input?filename=${encodeURIComponent(file.name)}`, {
+      const response = await fetch(`/api/v1/uploads/apk?filename=${encodeURIComponent(file.name)}`, {
         method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
       });
       const result = await response.json();
@@ -87,14 +100,66 @@
     }
   }
 
+  // -- Game text of Unity games ------------------------------------------------------
+  function clearTranslations() {
+    translations = null;
+    $("#text-upload").value = "";
+    $("#text-note").textContent = "";
+    $("#text-language-field").hidden = true;
+  }
+
+  async function downloadText() {
+    $("#text-download").disabled = true;
+    try {
+      const { csv } = await request("/api/v1/sr-new/text", { apk: inspection.apk });
+      const link = el("a", { href: URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" })),
+        download: `${proposal.project}-text.csv` });
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    } catch (reason) { showError(reason); } finally { $("#text-download").disabled = false; }
+  }
+
+  function csvRows(text) {
+    const rows = [[]];
+    const cell = /("(?:[^"]|"")*"|[^",\r\n]*)(,|\r?\n|$)/gy;
+    for (let match; cell.lastIndex < text.length && (match = cell.exec(text));) {
+      rows.at(-1).push(match[1].startsWith('"') ? match[1].slice(1, -1).replaceAll('""', '"') : match[1]);
+      if (match[2] !== ",") rows.push([]);
+    }
+    return rows.filter((row) => row.length);
+  }
+
+  async function loadTranslations(file) {
+    clearTranslations();
+    const csv = await file.text();
+    const [head = [], ...rows] = csvRows(csv.replace(/^\uFEFF/, ""));
+    const known = ["id", "place", "source", "likely", "max_length"];
+    const languages = head.map((name, index) => [name, rows.filter((row) => row[index]).length, known.includes(name)])
+      .filter(([name, filled, fixed]) => name && filled && !fixed);
+    if (!head.includes("id") || !languages.length) {
+      $("#text-note").textContent = "This file has no filled translation column.";
+      return;
+    }
+    translations = { csv };
+    $("#text-language").replaceChildren(...languages.map(([name, filled]) =>
+      el("option", { value: name, text: `${name} (${filled} of ${rows.length} texts)` })));
+    $("#text-language-field").hidden = false;
+    const limit = head.indexOf("max_length");
+    const long = languages.map(([name]) => head.indexOf(name))
+      .reduce((sum, index) => sum + rows.filter((row) => limit >= 0 && row[limit] && (row[index] || "").length > Number(row[limit])).length, 0);
+    $("#text-note").textContent = long ? `${long} translations are longer than max_length; the game keeps its original text for those.` : "";
+  }
+
   // -- Steps 2-6: edit the proposal ------------------------------------------------
   const selectedNames = () => proposal.libraries.map((item) => item.name);
 
   async function reselect(names) {
     try {
+      readForm();
       const keep = { project: proposal.project, pipeline: proposal.pipeline, endpoint: proposal.endpoint,
         optimizations: proposal.optimizations, disabled_groups: proposal.disabled_groups,
-        instruction_canaries: proposal.instruction_canaries, mod_support: proposal.mod_support };
+        instruction_canaries: proposal.instruction_canaries, mod_support: proposal.mod_support,
+        game_options: proposal.game_options };
       const next = await request("/api/v1/sr-new/propose", { libraries: inspection.libraries, selected: names, project: proposal.project });
       proposal = { ...next, ...keep };
       renderAll();
@@ -103,23 +168,33 @@
 
   function renderLibraries() {
     const chosen = new Set(selectedNames());
+    const shipped = new Set(inspection.libraries.map((item) => item.name));
+    const system = new Set(inspection.system_libraries);
+    const need = (name) => chosen.has(name) ? ["need-selected", "Translated in this pipeline"]
+      : shipped.has(name) ? ["need-missing", "In this APK but not picked"]
+        : system.has(name) ? ["", "Provided by Android"] : ["need-missing", "Not in this APK and not part of Android"];
+    const names = (values) => el("div", { class: "names" }, values);
     $("#libraries").replaceChildren(
-      el("thead", {}, el("tr", {}, ["", "Library", "Size", "Load span", "Needs", "GL uploads"].map((name) => el("th", { text: name })))),
+      el("thead", {}, el("tr", {}, [["", ""], ["Library", ""], ["File size", "num"], ["In memory", "num"], ["Needs", ""], ["GL uploads", ""]]
+        .map(([name, kind]) => el("th", { class: kind, text: name })))),
       el("tbody", {}, inspection.libraries.map((item) => el("tr", { class: item.error ? "unusable" : "" }, [
-        el("td", {}, el("input", { type: "checkbox", checked: chosen.has(item.name), disabled: Boolean(item.error),
-          onchange: (event) => {
-            const names = inspection.libraries.map((entry) => entry.name)
-              .filter((name) => name === item.name ? event.target.checked : chosen.has(name));
-            reselect(names);
-          } })),
-        el("td", { class: "mono", text: item.name }),
-        el("td", { text: mib(item.size) }),
-        el("td", { text: item.error || mib(item.span) }),
-        el("td", { class: "chips" }, (item.needed || []).map((name) => el("span", { text: name }))),
-        el("td", { class: "chips" }, (item.gl_uploads || []).map((name) => el("span", { text: name }))),
+        el("td", {}, el("input", { type: "checkbox", "aria-label": `Translate ${item.name}`, checked: chosen.has(item.name), disabled: Boolean(item.error),
+          onchange: (event) => reselect(inspection.libraries.map((entry) => entry.name)
+            .filter((name) => name === item.name ? event.target.checked : chosen.has(name))) })),
+        el("td", {}, [el("b", { class: "mono", text: item.name }),
+          item.error ? el("small", { text: item.error })
+            : item.build ? el("small", { text: "the game's C# code, compiled by the pipeline" })
+            : item.entry.startsWith("lib/") ? null : el("small", { text: `from ${item.entry.slice(0, item.entry.lastIndexOf("/") + 1)}` })]),
+        el("td", { class: "num", text: mib(item.size) }),
+        el("td", { class: "num", text: item.error ? "–" : mib(item.span) }),
+        el("td", {}, names((item.needed || []).map((name) => el("span", { class: need(name)[0], title: need(name)[1], text: name })))),
+        el("td", {}, item.gl_uploads?.length ? names(item.gl_uploads.map((name) => el("span", { text: name }))) : "–"),
       ]))),
     );
-    $("#warnings").replaceChildren(...proposal.warnings.map((text) => el("li", { text })));
+    const unpicked = inspection.libraries.filter((item) => !item.error && !chosen.has(item.name)).map((item) => item.name);
+    const runtimeLoads = inspection.runtime_named_loads && unpicked.length
+      ? [`The game can load libraries by name while it runs. If it loads ${unpicked.join(" or ")}, that will fail, because it is not picked.`] : [];
+    $("#warnings").replaceChildren(...[...inspection.game_notes, ...inspection.java_warnings, ...runtimeLoads, ...proposal.warnings].map((text) => el("li", { text })));
   }
 
   function renderNames() {
@@ -136,92 +211,116 @@
   }
 
   function renderLayout() {
+    const row = (name, base, note) => el("tr", {}, [el("td", { class: "mono", text: name }), el("td", { class: "mono", text: hex(base) }), el("td", { text: note })]);
     $("#layout").replaceChildren(
-      el("thead", {}, el("tr", {}, ["Library", "Tag", "Guest base", "Links to (product)", "Android libraries", "Lookup owner"].map((name) => el("th", { text: name })))),
-      el("tbody", {}, proposal.libraries.map((item) => el("tr", {}, [
-        el("td", { class: "mono", text: item.name }),
-        el("td", {}, el("input", { value: item.tag, class: "mono short", onchange: (event) => { item.tag = event.target.value.trim(); } })),
-        el("td", {}, el("input", { value: hex(item.guest_base), class: "mono short", onchange: (event) => {
-          try { item.guest_base = parseBase(event.target.value); } catch (reason) { showError(reason); event.target.value = hex(item.guest_base); }
-        } })),
-        el("td", {}, el("input", { value: item.dependencies.join(", "), class: "mono", onchange: (event) => { item.dependencies = list(event.target.value); } })),
-        el("td", {}, el("input", { value: item.android_libraries.join(", "), class: "mono", onchange: (event) => { item.android_libraries = list(event.target.value); } })),
-        el("td", {}, el("input", { type: "checkbox", checked: proposal.lookup_owners.includes(item.name),
-          title: "Defines lookup veneers for calls into other product libraries; never the runtime owner",
-          onchange: (event) => {
-            proposal.lookup_owners = proposal.lookup_owners.filter((name) => name !== item.name);
-            if (event.target.checked) proposal.lookup_owners.push(item.name);
-          } })),
-      ]))),
+      el("thead", {}, el("tr", {}, ["Library", "Address", "Role"].map((name) => el("th", { text: name })))),
+      el("tbody", {}, [
+        ...proposal.libraries.map((item) => row(item.name, item.guest_base,
+          item.name === proposal.runtime_owner ? "Game code; also carries the shared translation runtime"
+            : item.build ? "The game's C# code, compiled by the pipeline" : "Game code")),
+        proposal.android_cxx_base ? row("libstdc++.so", proposal.android_cxx_base, "Android's C++ support functions, built by the pipeline") : null,
+        proposal.guest_libc_base ? row("libc32.so", proposal.guest_libc_base,
+          `${proposal.guest_libc_functions.length} Android system functions this game needs as 32-bit code, built by the pipeline`) : null,
+        row("Compatibility layer", proposal.support_base, "Added by the pipeline: system functions the translated code expects"),
+      ]),
     );
-    for (const [id, key] of [["#runtime", "runtime_owner"], ["#runner", "runner_library"]]) {
-      $(id).replaceChildren(...selectedNames().map((name) => el("option", { value: name, text: name })));
-      $(id).value = proposal[key];
-      $(id).onchange = (event) => { proposal[key] = event.target.value; };
+    const mods = proposal.mod_support !== false;
+    const others = selectedNames().filter((name) => name !== proposal.runtime_owner);
+    $("#mod-support").checked = mods;
+    $("#lookup").hidden = !mods || !others.length;
+    $("#lookup-libraries").replaceChildren(...others.map((name) => el("label", {}, [
+      el("input", { type: "checkbox", checked: proposal.lookup_owners.includes(name), onchange: (event) => {
+        proposal.lookup_owners = proposal.lookup_owners.filter((other) => other !== name);
+        if (event.target.checked) proposal.lookup_owners.push(name);
+      } }), el("span", { class: "mono", text: name })])));
+  }
+
+  function renderGameOptions() {
+    const extras = proposal.game_options;
+    const mods = proposal.mod_support !== false;
+    $("#game-options").hidden = !inspection.engine;
+    $("#engine").textContent = ENGINES[inspection.engine] || "";
+    $("#game-options-off").hidden = !mods;
+    for (const [id, on] of [["#immersive", extras.immersive], ["#refresh", Boolean(extras.refresh_rate)], ["#booster", extras.thread_booster]]) {
+      $(id).disabled = mods;
+      $(id).checked = !mods && on;
     }
-    $("#support-base").value = hex(proposal.support_base);
-    $("#mod-support").checked = proposal.mod_support !== false;
+    $("#refresh-choice").hidden = mods || !extras.refresh_rate;
+    if (extras.refresh_rate) $("#refresh-rate").value = String(extras.refresh_rate);
+  }
+
+  function readGameOptions() {
+    const rate = $("#refresh-rate").value;
+    proposal.game_options = { immersive: $("#immersive").checked, thread_booster: $("#booster").checked,
+      refresh_rate: !$("#refresh").checked ? "" : /^\d+$/.test(rate) ? Number(rate) : rate };
+    renderGameOptions();
   }
 
   function renderStages() {
     $("#endpoint").value = proposal.endpoint || "";
     $("#canaries").checked = proposal.instruction_canaries;
-    $("#groups").replaceChildren(...options.groups.map((group) => el("label", { class: "new-check" }, [
+    $("#groups").replaceChildren(...options.groups.map((group) => el("label", { class: "check-row" }, [
       el("input", { type: "checkbox", checked: !proposal.disabled_groups.includes(group.name), onchange: (event) => {
         proposal.disabled_groups = proposal.disabled_groups.filter((name) => name !== group.name);
         if (!event.target.checked) proposal.disabled_groups.push(group.name);
       } }),
-      el("span", {}, [el("b", { text: group.name }), el("small", { text: group.stages.join(", ") })]),
+      el("span", {}, [el("b", { text: GROUP_NOTES[group.name]?.[0] || group.name }),
+        GROUP_NOTES[group.name] ? el("small", { text: GROUP_NOTES[group.name][1] }) : null]),
     ])));
   }
 
   function renderOptimizations() {
     const enabled = new Set(proposal.optimizations);
-    $("#optimizations").replaceChildren(...options.optimizations.map((item) => el("label", { class: `new-option${item.mods === "breaking" ? " breaking" : ""}` }, [
-      el("input", { type: "checkbox", checked: enabled.has(item.name), onchange: (event) => {
-        const next = new Set(proposal.optimizations);
-        if (event.target.checked) { next.add(item.name); item.requires.forEach((name) => next.add(name)); }
-        else {
-          next.delete(item.name);
-          options.optimizations.filter((other) => other.requires.includes(item.name)).forEach((other) => next.delete(other.name));
-        }
-        proposal.optimizations = [...next].sort();
-        renderOptimizations();
-      } }),
-      el("span", {}, [
-        el("b", { class: "mono", text: item.name }),
-        el("small", { class: "tags" }, [el("i", { text: item.goal }), el("i", { class: `mods-${item.mods}`, text: `mods: ${item.mods}` }),
-          item.arch !== "armv8.0" ? el("i", { class: "mods-limits", text: item.arch }) : null,
-          item.requires.length ? el("i", { text: `needs ${item.requires.join(", ")}` }) : null]),
-        item.disclaimer ? el("small", { text: item.disclaimer }) : null,
-        item.hold ? el("small", { class: "hold", text: `Held off by default: ${item.hold}` }) : null,
-      ]),
-    ])));
+    const toggle = (item, on) => {
+      const next = new Set(proposal.optimizations);
+      if (on) { next.add(item.name); item.requires.forEach((name) => next.add(name)); }
+      else {
+        next.delete(item.name);
+        options.optimizations.filter((other) => other.requires.includes(item.name)).forEach((other) => next.delete(other.name));
+      }
+      proposal.optimizations = [...next].sort();
+      renderOptimizations();
+    };
+    const row = (item) => el("label", { class: "opt-row", title: item.disclaimer }, [
+      el("input", { type: "checkbox", checked: enabled.has(item.name), onchange: (event) => toggle(item, event.target.checked) }),
+      el("b", { class: "mono", text: item.name }),
+      el("span", {}, [item.summary, item.note ? el("small", { text: item.note }) : null]),
+      el("span", { class: "opt-goal", text: item.goal.replace("+", " + ") }),
+      el("span", { class: `mods-${item.mods}`, text: MOD_EFFECTS[item.mods] }),
+    ]);
+    const section = (title, items) => [el("h3", { text: title }), ...items.map(row)];
+    $("#optimizations").replaceChildren(
+      ...section("On by default", options.optimizations.filter((item) => item.default)),
+      ...section("Off by default", options.optimizations.filter((item) => !item.default)),
+    );
   }
 
   function renderAll() {
     renderLibraries();
     renderNames();
     renderLayout();
+    renderGameOptions();
     renderStages();
     renderOptimizations();
   }
 
   // -- Step 7: create -------------------------------------------------------------------
+  function readForm() {
+    proposal.project = $("#project").value.trim();
+    proposal.pipeline = $("#pipeline").value.trim();
+    proposal.title = $("#title").value.trim();
+    proposal.endpoint = $("#endpoint").value.trim();
+    proposal.instruction_canaries = $("#canaries").checked;
+  }
+
   async function create() {
-    try {
-      proposal.project = $("#project").value.trim();
-      proposal.pipeline = $("#pipeline").value.trim();
-      proposal.title = $("#title").value.trim();
-      proposal.endpoint = $("#endpoint").value.trim();
-      proposal.instruction_canaries = $("#canaries").checked;
-      proposal.mod_support = $("#mod-support").checked;
-      proposal.support_base = parseBase($("#support-base").value);
-    } catch (reason) { showError(reason); return; }
+    readForm();
     $("#create").disabled = true;
     $("#result").textContent = "Creating…";
     try {
-      const result = await request("/api/v1/sr-new/create", { apk: inspection.apk, proposal, start: $("#start").checked });
+      const result = await request("/api/v1/sr-new/create", { apk: inspection.apk,
+        proposal: { ...proposal, ...(proposal.mod_support === false ? {} : { game_options: {} }),
+          ...(translations ? { game_text: { csv: translations.csv, language: $("#text-language").value } } : {}) }, start: $("#start").checked });
       options.pipelines.push(result.pipeline);
       $("#result").replaceChildren(`${result.pipeline} created${result.started ? " and started" : ""}: ${result.files.length} files written. `,
         el("a", { href: `/#${new URLSearchParams({ p: result.pipeline })}`, text: "Open in SR runs" }), " · ",
@@ -246,6 +345,10 @@
   $("#inspect").addEventListener("click", inspect);
   $("#apk").addEventListener("keydown", (event) => { if (event.key === "Enter") inspect(); });
   $("#apk-upload").addEventListener("change", (event) => { const file = event.target.files?.[0]; if (file) upload(file); });
+  $("#text-download").addEventListener("click", downloadText);
+  $("#text-upload").addEventListener("change", (event) => { const file = event.target.files?.[0]; if (file) loadTranslations(file); });
+  $("#mod-support").addEventListener("change", (event) => { proposal.mod_support = event.target.checked; renderLayout(); renderGameOptions(); });
+  for (const id of ["#immersive", "#refresh", "#refresh-rate", "#booster"]) $(id).addEventListener("change", readGameOptions);
   $("#pipeline").addEventListener("input", checkNames);
   $("#create").addEventListener("click", create);
   start();

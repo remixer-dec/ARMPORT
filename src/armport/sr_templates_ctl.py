@@ -608,6 +608,16 @@ def _load_single(decoded: Decoded, memory: Mem, common: dict[str, object],
                  context: TemplateContext) -> ControlTemplate:
     if memory.align is not None or memory.reg == 15:
         raise ControlUnsupported("unsupported PC load addressing")
+    if memory.base == 15 and memory.reg is not None and decoded.isa == "A32":
+        if (memory.wback or not memory.index or not memory.add or memory.reg == 15
+                or memory.shift_amount or memory.imm):
+            raise ControlUnsupported("PC-relative PC load index form")
+        index_name = GUEST_INDEX_TO_HOST_W[memory.reg]
+        lines = [*_load_u32("w8", _pc_read(decoded)), f"add w8, w8, {index_name}", "add x12, x28, w8, uxtw"]
+        lines.extend(memory_alignment_guard(4, context))
+        lines.append("ldr w16, [x12]")
+        return ControlTemplate(kind="indirect", value=tuple(lines), reads=frozenset({index_name}),
+                               writes=frozenset({"w16"}), memory_read=True, **common)  # type: ignore[arg-type]
     if memory.base == 15:
         if memory.wback or memory.reg is not None or not memory.index:
             raise ControlUnsupported("PC-relative PC load with writeback or index")

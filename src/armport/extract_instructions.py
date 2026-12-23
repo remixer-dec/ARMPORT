@@ -6,6 +6,7 @@ from typing import Any
 
 from .extract_elf import _base_symbol_name
 from .extract_models import _Entry
+from .extract_mono_aot import is_throw_helper
 
 
 _KNOWN_NORETURN_CALLS = {
@@ -24,6 +25,8 @@ _KNOWN_NORETURN_CALLS = {
     "abort",
     "exit",
     "longjmp",
+    "mono_raise_exception",
+    "pthread_exit",
     "quick_exit",
     "siglongjmp",
     "_Unwind_Resume",
@@ -39,7 +42,10 @@ def known_noreturn_call(target_name: str | None) -> bool:
 
     return bool(
         target_name
-        and _base_symbol_name(str(target_name)) in _KNOWN_NORETURN_CALLS
+        and (
+            _base_symbol_name(str(target_name)) in _KNOWN_NORETURN_CALLS
+            or is_throw_helper(str(target_name))
+        )
     )
 
 
@@ -211,6 +217,22 @@ def _stack_return_details(
                 "source_load_width": 4,
                 "return_address_source": "stack_pointer",
                 "registers_restored": ["pc"],
+                "addressing_mode": "increment_after",
+            }
+    elif (
+        instruction.id == getattr(arm_const, "ARM_INS_LDM", -1)
+        and len(instruction.operands) > 2
+        and all(operand.type == arm_const.ARM_OP_REG for operand in instruction.operands)
+    ):
+        names = [instruction.reg_name(operand.reg) for operand in instruction.operands]
+        if names[0] == "sp" and names[-2:] == ["sp", "pc"]:
+            # The APCS epilogue of MOV ip,sp / PUSH {.., ip, lr}: the caller's SP
+            # and the return address come from the frame the prologue stored.
+            result = {
+                "kind": "apcs_frame_return",
+                "source_load_width": 4,
+                "return_address_source": "stack_pointer",
+                "registers_restored": names[1:],
                 "addressing_mode": "increment_after",
             }
     if result is None:

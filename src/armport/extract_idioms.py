@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
+from itertools import islice
 from typing import Any
 
 from .extract_elf import _hidden_name, _section_containing
@@ -227,6 +229,18 @@ def _prove_indexed_pc_got_references(
     )
 
 
+def _last_instructions(entries: list[_Entry], count: int, *, decoded: bool = False) -> list[_Entry]:
+    """The last instructions decoded so far.
+
+    The walk asks this at every exit, so it must not depend on how much of the
+    function is already decoded: a static initializer can have 100,000 instructions.
+    """
+
+    found = (item for item in reversed(entries)
+             if item.kind == "instruction" and (not decoded or item.instruction is not None))
+    return list(islice(found, count))[::-1]
+
+
 def _a32_pc_to_lr_call_predecessor(*, entries, branch_address, arm_const):
     """Adjacent, unconditional LR := architectural PC with no other effects.
 
@@ -237,7 +251,7 @@ def _a32_pc_to_lr_call_predecessor(*, entries, branch_address, arm_const):
         branch_address=branch_address, arm_const=arm_const)
     if old is not None:
         return old
-    instructions = [item for item in entries if item.kind == "instruction"]
+    instructions = _last_instructions(entries, 2)
     if len(instructions) < 2:
         return None
     producer, branch = instructions[-2:]
@@ -263,7 +277,7 @@ def _a32_equal_link_call(*, entries, branch, target, body, start):
     the same X, so the first branch may enter the second pair instead. Returns
     the address of that pair, whose return address is the next instruction.
     """
-    instructions = [item for item in entries if item.kind == "instruction"][-2:]
+    instructions = _last_instructions(entries, 2)
     if (len(instructions) != 2 or instructions[1].address != branch
             or any(item.mode != "arm" or item.size != 4 for item in instructions)
             or instructions[0].address + 4 != branch or instructions[0].instruction is None):
@@ -294,7 +308,7 @@ def _a32_mov_lr_pc_call_predecessor(
 ) -> int | None:
     """Recognize the old A32 two-instruction spelling of a direct call."""
 
-    instructions = [item for item in entries if item.kind == "instruction"]
+    instructions = _last_instructions(entries, 2)
     if len(instructions) < 2:
         return None
     producer = instructions[-2]
@@ -323,6 +337,75 @@ def _a32_mov_lr_pc_call_predecessor(
     ):
         return None
     return producer.address
+
+
+def _a32_inline_word_call_predecessor(*, entries, branch_address, body, start):
+    """Find the ``ADD LR,PC,#4`` of a call that returns after one inline word.
+
+    Mono leaves a zero word behind an interface call for the runtime to look
+    at. That word is also a complete A32 instruction without effect (``ANDEQ
+    r0,r0,r0``), so returning to it instead of past it changes nothing, while
+    LR keeps the value the runtime expects.
+    """
+    instructions = _last_instructions(entries, 2)
+    following = body[branch_address + 4 - start:branch_address + 8 - start]
+    if (
+        len(instructions) == 2
+        and all(item.mode == "arm" and item.size == 4 for item in instructions)
+        and [item.address for item in instructions] == [branch_address - 4, branch_address]
+        and instructions[0].instruction is not None
+        and bytes(instructions[0].instruction.bytes) == (0xE28FE004).to_bytes(4, "little")
+        and following == bytes(4)
+        and branch_address + 8 < start + len(body)
+    ):
+        return instructions[0].address
+    return None
+
+
+def _a32_frame_slot_return(*, instruction, entries, arm_const):
+    """Recognize the end of a handler that kept its return address in the frame.
+
+    Mono calls ``finally`` and ``filter`` blocks without a frame of their own:
+    the block starts with ``STR lr,[rB,#n]`` and ends with ``LDR rT,[rB,#n];
+    MOV pc,rT``. The emitter compares the target with the activation's return
+    address, so this only says which form the exit has.
+    """
+
+    def slot(item, name):
+        found = item.instruction
+        if (
+            found.mnemonic.lower() != name or int(found.size) != 4 or bool(found.writeback)
+            or _instruction_is_conditional(found, arm_const) or len(found.operands) != 2
+            or found.operands[1].type != arm_const.ARM_OP_MEM or found.operands[1].mem.index
+        ):
+            return None
+        memory = found.operands[1].mem
+        return found.operands[0].reg, memory.base, int(memory.disp)
+
+    code = _last_instructions(entries, 3, decoded=True)
+    if (
+        len(code) < 3 or code[-1].address != int(instruction.address)
+        or code[-2].address + 4 != code[-1].address
+        or instruction.mnemonic.lower() != "mov" or int(instruction.size) != 4
+        or _instruction_is_conditional(instruction, arm_const) or len(instruction.operands) != 2
+        or any(item.type != arm_const.ARM_OP_REG for item in instruction.operands)
+        or instruction.operands[0].reg != arm_const.ARM_REG_PC
+    ):
+        return None
+    loaded = slot(code[-2], "ldr")
+    if (
+        loaded is None or loaded[0] != instruction.operands[1].reg or loaded[1] == arm_const.ARM_REG_PC
+        or not any(slot(item, "str") == (arm_const.ARM_REG_LR, *loaded[1:]) for item in entries
+                   if item.kind == "instruction" and item.instruction is not None
+                   and item is not code[-1] and item is not code[-2])
+    ):
+        return None
+    return {
+        "target_addressing": "frame_slot_load",
+        "target_register": instruction.reg_name(loaded[0]),
+        "frame_register": instruction.reg_name(loaded[1]),
+        "frame_offset": loaded[2],
+    }
 
 
 def _a32_indirect_load_call_target(
@@ -387,11 +470,7 @@ def _a32_indirect_load_call_target(
             dynamic_target.update(target_index_shift_type='lsl',
                 target_index_shift_value=int(memory.shift.value))
             return dynamic_target
-        instructions = [
-            item
-            for item in entries
-            if item.kind == "instruction" and item.instruction is not None
-        ]
+        instructions = _last_instructions(entries, 3, decoded=True)
         if len(instructions) < 3:
             return dynamic_target
         producer, link, transfer = instructions[-3:]
@@ -430,6 +509,176 @@ def _a32_indirect_load_call_target(
         "target_base_register": base_register,
         "target_displacement": int(memory.mem.disp),
         "target_pc_write": "load_write_pc_interworking",
+    }
+
+
+def _a32_indirect_register_call_target(instruction: Any) -> dict[str, Any] | None:
+    """Recognize ``BX rN`` or ``MOV pc,rN`` as the transfer of an old A32 indirect-call pair.
+
+    From ARMv7 on both take the instruction set from bit 0 of the register.
+    The ``MOV LR,PC`` in front, which makes it a call, is proved separately.
+    """
+
+    word = int.from_bytes(bytes(instruction.bytes), "little") if int(instruction.size) == 4 else 0
+    register = word & 15
+    if word & 0xFFFFFFF0 not in (0xE12FFF10, 0xE1A0F000) or register > 12:
+        return None
+    return {
+        "target_addressing": "register",
+        "target_register": f"r{register}",
+        "target_pc_write": "bx_interworking" if word >> 20 == 0xE12 else "alu_write_pc_interworking",
+    }
+
+
+def _a32_pc_relative_slot_jump(
+    *,
+    instruction: Any,
+    entries: list[_Entry],
+    control_targets: Any,
+    arm_const: Any,
+) -> dict[str, Any] | None:
+    """Recognize a linkage stub that jumps through its own table slot.
+
+    ``LDR rX,[pc,#n]`` followed directly by ``LDR pc,[pc,rX]`` reads a constant
+    offset and then one fixed pointer slot. LR and SP are the caller's, so this
+    is a tail transfer. Mono emits it for every call between compiled methods,
+    and in its helpers with the constant between the two loads and a branch
+    over it.
+    """
+
+    instructions = _last_instructions(entries, 3, decoded=True)
+    if len(instructions) < 2 or instructions[-1].address != int(instruction.address):
+        return None
+    address = int(instruction.address)
+    producer = instructions[-2]
+    skip = bytes(producer.instruction.bytes) == (0xEA000000).to_bytes(4, "little")
+    if skip and len(instructions) > 2 and producer.address + 8 == address:
+        producer = instructions[-3]
+        adjacent = producer.address + 12 == address
+    else:
+        adjacent = producer.address + 4 == address and address not in control_targets
+    offset = producer.instruction
+    if not adjacent:
+        return None
+    for item in (offset, instruction):
+        if (
+            item.mnemonic.lower() != "ldr" or int(item.size) != 4 or bool(item.writeback)
+            or _instruction_is_conditional(item, arm_const) or len(item.operands) != 2
+            or item.operands[1].type != arm_const.ARM_OP_MEM
+            or item.operands[1].mem.base != arm_const.ARM_REG_PC
+        ):
+            return None
+    literal, slot = offset.operands[1], instruction.operands[1]
+    if (
+        offset.operands[0].type != arm_const.ARM_OP_REG or literal.mem.index
+        or offset.operands[0].reg == arm_const.ARM_REG_PC
+        or (skip and int(literal.mem.disp))
+        or instruction.operands[0].type != arm_const.ARM_OP_REG
+        or instruction.operands[0].reg != arm_const.ARM_REG_PC
+        or slot.mem.index != offset.operands[0].reg or int(slot.mem.disp)
+        or int(getattr(slot.shift, "type", 0)) or bool(getattr(slot, "subtracted", False))
+    ):
+        return None
+    return {
+        "target_addressing": "pc_relative_slot_load",
+        "target_index_register": instruction.reg_name(offset.operands[0].reg),
+        "target_pc_write": "load_write_pc_interworking",
+    }
+
+
+def _code_words(entries: Iterable[_Entry]) -> Iterator[tuple[int, int]]:
+    """Address and encoding of each decoded A32 instruction, in the order of ``entries``."""
+
+    return ((item.address, int.from_bytes(bytes(item.instruction.bytes), "little")) for item in entries
+            if item.kind == "instruction" and item.instruction is not None and item.mode == "arm")
+
+
+def _last_code_words(entries: list[_Entry], count: int) -> list[tuple[int, int]]:
+    return list(islice(_code_words(reversed(entries)), count))[::-1]
+
+
+# STMDB sp!,{r0-r12,lr} and LDM sp,{r0-r12,lr}: every register a caller can observe.
+_SAVE_ALL, _LOAD_ALL = 0xE92D5FFF, 0xE89D5FFF
+
+
+def _a32_context_trampoline_exit(*, entries: list[_Entry], start: int, data_follows: bool) -> dict[str, Any] | None:
+    """Classify the exits of trampolines that carry a caller's whole register state.
+
+    A small trampoline saves every register and links to a shared one with
+    ``BLX rN``; the word behind that call is an argument, so nothing returns to
+    it and the call is a jump that sets LR. The shared one reloads all of the
+    registers, LR included, which it never saved itself. Its ``BX lr`` then
+    returns for the function whose registers those are.
+    """
+
+    ending = _last_code_words(entries, 3)
+    address, word = ending[-1]
+    first = next(_code_words(entries))
+    if word & 0xFFFFFFF0 == 0xE12FFF30 and data_follows and first == (start, _SAVE_ALL):
+        return {"proof": "terminal_a32_linked_jump_with_inline_argument"}
+    if word == 0xE12FFF1E and first[1] != _SAVE_ALL and len(ending) > 2:
+        reload, adjust = ending[0], ending[1]
+        if (
+            reload == (address - 8, _LOAD_ALL) and adjust[0] == address - 4
+            and adjust[1] & 0xFFFFF000 == 0xE28DD000
+            # STMDB sp!,{..lr}, STR lr,[..]
+            and not any(value & 0xFFFF4000 == 0xE92D4000 or value & 0xFC10F000 == 0xE400E000 for _, value in _code_words(entries))
+        ):
+            return {"proof": "terminal_a32_caller_context_return"}
+    return None
+
+
+def _a32_stored_slot_jump(entries: list[_Entry]) -> dict[str, Any] | None:
+    """Recognize ``STR rX,[sp,#n]; LDM sp!,{..,pc}`` that pops the stored word into PC."""
+
+    words = _last_code_words(entries, 2)
+    if len(words) < 2 or words[-2][0] + 4 != words[-1][0]:
+        return None
+    store, load = words[-2][1], words[-1][1]
+    count = (load & 0xFFFF).bit_count()
+    if load & 0xFFFF8000 != 0xE8BD8000 or store & 0xFFFF0FFF != 0xE58D0000 | 4 * (count - 1):
+        return None
+    return {"target_register": f"r{store >> 12 & 15}", "proof": "terminal_a32_stored_stack_slot_jump"}
+
+
+def _a32_argument_slot_jump(entries: list[_Entry], start: int) -> dict[str, Any] | None:
+    """Recognize a stub that forwards to a pointer in one of its argument objects.
+
+    ``LDR ip,[r0-r3,#n]``, then only register moves and loads into arguments,
+    then ``MOV pc,ip``. SP and LR stay the caller's.
+    """
+
+    if _last_code_words(entries, 1)[-1][1] != 0xE1A0F00C:
+        return None
+    words = list(_code_words(entries))
+    if (
+        len(words) < 2 or [address for address, _ in words] != [start + 4 * index for index in range(len(words))]
+        or words[0][1] & 0xFFFCF000 != 0xE590C000
+        or any(word & 0xFFFFCFFC != 0xE1A00000 and word & 0xFFFCC000 != 0xE5900000 for _, word in words[1:-1])
+    ):
+        return None
+    return {"target_register": "r12", "proof": "terminal_a32_argument_slot_jump"}
+
+
+# LDR/STR pairs that move pc, sp and fp into the register image, then
+# ADD ip,r0,#12; LDM ip,{r0-r12,sp,lr,pc}.
+_MONO_RESTORE_CONTEXT = (
+    0xE590C000, 0xE580C048, 0xE590C008, 0xE580C040, 0xE590C004, 0xE580C038, 0xE280C00C, 0xE89CFFFF,
+)
+
+
+def _a32_mono_context_restore(entries: list[_Entry], start: int) -> dict[str, Any] | None:
+    """Classify Mono's exact context restore, which resumes a ``catch`` handler."""
+
+    expected = [(start + 4 * index, word) for index, word in enumerate(_MONO_RESTORE_CONTEXT)]
+    if list(islice(_code_words(entries), len(expected) + 1)) != expected:
+        return None
+    return {
+        "kind": "unwinder_register_restore",
+        "context_register": "r0",
+        "restored_registers": [*(f"r{index}" for index in range(13)), "sp", "lr", "pc"],
+        "lowering_class": "sr_resume",
+        "proof": "exact_mono_a32_restore_context_v1",
     }
 
 
@@ -693,6 +942,39 @@ def _balanced_tail_epilogue_proof(
     }
 
 
+def _deliberate_crash(entries: list[_Entry], start: int, arm_const: Any) -> bool:
+    """Whether the function, decoded in a line from its entry, just stored to address 0.
+
+    ``*(int *)0 = n`` is how programs abort on purpose. No process has memory
+    in its first page, so the store never completes. Only the plain form
+    counts: constants, then the store, with nothing that could change its base.
+    """
+
+    last = _last_instructions(entries, 1)
+    zero: set[int] = set()
+    expected = start
+    for entry in entries:
+        if entry.kind != "instruction":
+            continue
+        instruction = entry.instruction
+        if instruction is None or entry.address != expected or _instruction_is_conditional(instruction, arm_const):
+            return False
+        expected += entry.size
+        operands = instruction.operands
+        if entry is last[0]:
+            return (
+                instruction.id == arm_const.ARM_INS_STR and len(operands) == 2 and not instruction.writeback
+                and operands[1].type == arm_const.ARM_OP_MEM and operands[1].mem.base in zero
+                and not operands[1].mem.index and 0 <= operands[1].mem.disp < 4096
+            )
+        if (instruction.id not in {arm_const.ARM_INS_MOV, arm_const.ARM_INS_MOVS} or len(operands) != 2
+                or operands[0].type != arm_const.ARM_OP_REG or operands[0].reg == arm_const.ARM_REG_PC
+                or operands[1].type != arm_const.ARM_OP_IMM):
+            return False
+        (zero.add if operands[1].imm == 0 else zero.discard)(operands[0].reg)
+    return False
+
+
 def _bounded_thumb_jump_table(
     *,
     instruction: Any,
@@ -787,6 +1069,22 @@ def _bounded_thumb_jump_table(
     }
 
 
+def _a32_wide_bound(load: Any, compare: Any, index: Any, bound: Any, arm_const: Any) -> Any | None:
+    """The MOVW directly before ``compare`` that supplies its register bound."""
+
+    if (
+        load is None
+        or load.mnemonic.lower() != "movw"
+        or _instruction_is_conditional(load, arm_const)
+        or int(load.address) + int(load.size) != int(compare.address)
+        or load.operands[0].reg != bound.reg
+        or bound.reg == index.reg
+        or int(getattr(bound.shift, "type", 0))
+    ):
+        return None
+    return load
+
+
 def _bounded_a32_add_jump_table(
     *,
     instruction: Any,
@@ -804,16 +1102,17 @@ def _bounded_a32_add_jump_table(
     be one unconditional direct branch to an in-range, non-table target.  The
     caller separately rejects alternate entries into the dispatcher that
     bypass its adjacent compare. Fixed veneers do not consume the guard.
+    A bound too wide for an immediate comes from the MOVW before the compare.
     """
 
     if (
         instruction.id != arm_const.ARM_INS_ADD
         or instruction.cc != arm_const.ARM_CC_LS
         or instruction.update_flags
-        or len(preceding) != 1 or preceding[0].instruction is None
+        or not preceding or preceding[-1].instruction is None
     ):
         return None
-    compare = preceding[0].instruction
+    compare = preceding[-1].instruction
     if (
         int(compare.address) + int(compare.size) != int(instruction.address)
         or compare.mnemonic.lower() != "cmp"
@@ -822,6 +1121,12 @@ def _bounded_a32_add_jump_table(
     ):
         return None
     index_operand, bound_operand = compare.operands
+    bound_load = None
+    if bound_operand.type == arm_const.ARM_OP_REG and len(preceding) > 1:
+        bound_load = _a32_wide_bound(
+            preceding[-2].instruction, compare, index_operand, bound_operand, arm_const)
+        if bound_load is not None:
+            bound_operand = bound_load.operands[1]
     operands = instruction.operands
     if (
         len(operands) != 3
@@ -884,6 +1189,8 @@ def _bounded_a32_add_jump_table(
         "kind": "a32_add_pc_branch_veneers",
         "instruction_offset": dispatch_address - function_start,
         "bound_instruction_offset": int(compare.address) - function_start,
+        **({} if bound_load is None else {
+            "bound_load_instruction_offset": int(bound_load.address) - function_start}),
         "index_register": instruction.reg_name(index_operand.reg),
         "guard": "addls_condition",
         "maximum_index": maximum,
@@ -1566,6 +1873,7 @@ def _prove_local_noreturn_entries(
     known_noreturn_addresses: set[int] | frozenset[int],
     capstone: Any,
     arm_const: Any,
+    crash_store: int | None = None,
 ) -> set[int]:
     """Prove function/local-call entries whose reachable exits cannot return.
 
@@ -1608,6 +1916,9 @@ def _prove_local_noreturn_entries(
                 return False
             instruction = entry.instruction
             next_address = address + entry.size
+            if address == crash_store:
+                saw_noreturn = True
+                continue
             conditional = _instruction_is_conditional(
                 instruction, arm_const
             )
