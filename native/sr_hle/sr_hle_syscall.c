@@ -185,27 +185,54 @@ static int open_needs_mode(int flags) {
     return result;
 }
 
-/* CPU discovery belongs to the guest ISA. The SR runtime implements ARMv7,
- * VFPv3 and NEON; host AArch64 feature spellings describe a different ABI.
- * A read-only regular fd preserves read/seek/dup/close semantics. Some Android
- * app sandboxes deny memfd creation or /proc/self/fd reopening; use an unlinked
- * app-private snapshot there. Never fall back to a host ISA description.
+/* CPU discovery belongs to the guest ISA: code that looks for "neon" or
+ * "vfpv4" must not meet the AArch64 names "asimd" and "fp". The view follows
+ * what an arm64 kernel shows a 32-bit process, limited to the features the
+ * translation implements (no AES, SHA or CRC32). The kernel cannot be asked for
+ * it, because CPUs without 32-bit support refuse PER_LINUX32.
  */
-static int open_guest_cpuinfo(int flags) {
-    static const char description[] =
-        "processor\t: 0\n"
-        "Processor\t: ARMv7 Processor (v7l)\n"
-        "CPU architecture: 7\n"
-        "Features\t: vfp vfpv3 neon\n\n";
+#define SR_GUEST_FEATURES "half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt lpae"
+enum {
+    SR_GUEST_HWCAP = 1 << 1 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 12 | 1 << 13 | 1 << 15 |
+                     1 << 16 | 1 << 17 | 1 << 18 | 1 << 20
+};
+
+static size_t describe_guest_cpu(char *out, size_t capacity) {
+    static const char unknown[] =
+        "processor\t: 0\nFeatures\t: " SR_GUEST_FEATURES "\nCPU architecture: 7\n\n";
+    size_t used = 0;
+    FILE *host = fopen("/proc/cpuinfo", "re");
+    char line[2048];
+    bool features = false;
+    while (host != NULL && fgets(line, sizeof(line), host) != NULL) {
+        bool replaced = strncmp(line, "Features", 8) == 0;
+        features |= replaced;
+        const char *text = replaced ? "Features\t: " SR_GUEST_FEATURES "\n" : line;
+        size_t length = strlen(text);
+        if (used + length > capacity) break;
+        memcpy(out + used, text, length);
+        used += length;
+    }
+    if (host != NULL) fclose(host);
+    if (features) return used;
+    memcpy(out, unknown, sizeof(unknown) - 1);
+    return sizeof(unknown) - 1;
+}
+
+/* A read-only regular fd preserves read/seek/dup/close semantics. Some Android
+ * app sandboxes deny memfd creation or /proc/self/fd reopening; use an unlinked
+ * app-private snapshot there. Never fall back to the host's description.
+ */
+static int open_guest_description(int flags, const char *description, size_t size) {
     if ((flags & O_ACCMODE) != O_RDONLY || open_needs_mode(flags) || (flags & O_TRUNC)) {
         errno = EACCES; return -1;
     }
     if (flags & O_DIRECTORY) { errno = ENOTDIR; return -1; }
 #ifdef SYS_memfd_create
-    int backing = (int)syscall(SYS_memfd_create, "sr-armv7-cpuinfo", 1U);
+    int backing = (int)syscall(SYS_memfd_create, "sr-guest-cpu", 1U);
     if (backing>=0) {
         int result=-1;
-        if (write_snapshot(backing,description,sizeof(description)-1)>=0) {
+        if (write_snapshot(backing,description,size)>=0) {
             char path[64];
             snprintf(path, sizeof(path), "/proc/self/fd/%d", backing);
             result = open(path, flags);
@@ -221,21 +248,55 @@ static int open_guest_cpuinfo(int flags) {
     int original_error=errno;
     if (original_error!=EACCES && original_error!=EPERM && original_error!=ENOSYS &&
         original_error!=ENOTSUP && original_error!=ENOENT && original_error!=ELOOP) return -1;
-    int result=open_private_snapshot(flags,description,sizeof(description)-1);
+    int result=open_private_snapshot(flags,description,size);
     if (result<0 && errno==ENOTSUP) errno=original_error;
     return result;
+}
+
+static bool guest_cpu_path(const char *path) {
+    return strcmp(path, "/proc/cpuinfo") == 0 || strcmp(path, "/proc/self/auxv") == 0;
+}
+
+static int open_guest_cpu(const char *path, int flags) {
+    int result;
+    if (strcmp(path, "/proc/self/auxv") == 0) {
+        /* AT_HWCAP, AT_PAGESZ, AT_NULL as 32-bit pairs. */
+        const uint32_t vector[] = {16, SR_GUEST_HWCAP, 6, 4096, 0, 0};
+        result = open_guest_description(flags, (const char *)vector, sizeof(vector));
+    } else {
+        enum { CAPACITY = 1 << 16 };
+        char *text = malloc(CAPACITY);
+        if (text == NULL) return -1;
+        result = open_guest_description(flags, text, describe_guest_cpu(text, CAPACITY));
+        int saved = errno;
+        free(text);
+        errno = saved;
+    }
+    int saved = errno;
+    sr_hle_log(result<0 ? SR_LOG_ERROR : SR_LOG_INFO,
+               "HLE guest %s: result=%d errno=%d",path,result,result<0 ? saved : 0);
+    errno = saved;
+    return result;
+}
+
+FILE *sr_hle_fopen(const char *path, const char *mode) {
+    if (path == NULL || mode == NULL) { errno = EINVAL; return NULL; }
+    if (!guest_cpu_path(path)) return fopen(path, mode);
+    if (mode[0] != 'r' || strchr(mode, '+') != NULL) { errno = EACCES; return NULL; }
+    int descriptor = open_guest_cpu(path, O_RDONLY | (strchr(mode, 'e') != NULL ? O_CLOEXEC : 0));
+    if (descriptor < 0) return NULL;
+    FILE *file = fdopen(descriptor, mode);
+    if (file == NULL) { int saved = errno; close(descriptor); errno = saved; }
+    return file;
 }
 
 void sr_hle_open(struct sr_hle_frame *frame) {
     char *path = sr_hle_string(frame, frame->core[0]);
     if (path == NULL) return;
     int flags = (int)frame->core[1];
-    int result = strcmp(path, "/proc/cpuinfo") == 0 ? open_guest_cpuinfo(flags) :
+    int result = guest_cpu_path(path) ? open_guest_cpu(path, flags) :
                  open_needs_mode(flags) ? open(path, flags, (mode_t)frame->core[2]) :
                                          open(path, flags);
-    if (strcmp(path,"/proc/cpuinfo")==0)
-        sr_hle_log(result<0 ? SR_LOG_ERROR : SR_LOG_INFO,
-                   "HLE guest cpuinfo: result=%d errno=%d",result,result<0 ? errno : 0);
     sr_hle_finish(frame, (uint32_t)result); sr_hle_sync_errno(frame, errno);
 }
 

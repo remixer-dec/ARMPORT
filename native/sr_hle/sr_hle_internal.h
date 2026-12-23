@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define SR_HLE_HIDDEN __attribute__((visibility("hidden")))
 /* Text is bounded by the mapped window; this is libc's own INT_MAX limit. */
@@ -69,6 +70,7 @@ SR_HLE_HIDDEN void sr_hle_log(int level, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 SR_HLE_HIDDEN void *sr_hle_guest(struct sr_hle_frame *frame, uint32_t guest,
                                  uint32_t size, bool write);
+SR_HLE_HIDDEN FILE *sr_hle_fopen(const char *path, const char *mode);
 SR_HLE_HIDDEN char *sr_hle_string(struct sr_hle_frame *frame, uint32_t guest);
 SR_HLE_HIDDEN char *sr_hle_string_precision(struct sr_hle_frame *frame, uint32_t guest,
                                           int precision);

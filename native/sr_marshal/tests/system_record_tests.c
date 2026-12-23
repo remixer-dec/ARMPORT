@@ -95,8 +95,8 @@ static void check_info(const uint8_t *bytes, const struct sysinfo *source) {
 }
 static void check_name(const uint8_t *bytes, const struct utsname *source) {
     const char *fields[]={source->sysname,source->nodename,source->release,
-        source->version,source->machine,source->domainname};
-    for(unsigned i=0;i<6;++i) assert(!memcmp(bytes+i*65,fields[i],65));
+        source->version,strcmp(source->machine,"aarch64")?source->machine:"armv8l",source->domainname};
+    for(unsigned i=0;i<6;++i) assert(!strcmp((const char *)bytes+i*65,fields[i]));
 }
 static void run_synthetic(unsigned which, int error) {
     unsigned size=which?390:64; guard(size);seed();

@@ -1749,6 +1749,8 @@ static int system_name_out(const struct utsname *s, uint8_t output[390]) {
         if (!memchr(fields[i], 0, 65)) return EIO;
         memcpy(output + i * 65, fields[i], 65);
     }
+    /* What an arm64 kernel tells a 32-bit process. */
+    if (!strcmp(s->machine, "aarch64")) memcpy(output + 4 * 65, "armv8l", 7);
     return 0;
 }
 

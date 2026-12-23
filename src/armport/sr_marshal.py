@@ -229,6 +229,8 @@ _MARSHAL_NATIVE_SOURCES: Final = (
     "sr_marshal_jni.c", "sr_marshal_wide.c", "sr_marshal_file.c", "sr_marshal_gl.c",
 )
 
+# Host calls the runtime answers for a few paths before the system does.
+_HOST_ENTRIES = {"fopen": "sr_hle_fopen"}
 _GL_MAPPING_SYMBOLS = GL_OWNED_POINTERS.keys() - {"glGetString"}
 _GL_CONTEXT_LIFETIMES = frozenset({
     "eglCreateContext", "eglDestroyContext", "eglMakeCurrent", "eglTerminate",
@@ -637,7 +639,7 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
         result_class = str(entry["return_class"])
         result_type = _host_type(prototype.return_type, result_class)
         alias = f"sr_marshal_import_{alias_index}"
-        lines.append(f"extern {result_type} {alias}({', '.join(host_types) or 'void'}) __asm__(\"{symbol}\");")
+        lines.append(f"extern {result_type} {alias}({', '.join(host_types) or 'void'}) __asm__(\"{_HOST_ENTRIES.get(symbol, symbol)}\");")
         lines.append("__attribute__((visibility(\"hidden\")))")
         lines.append(f"void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{")
         post: list[str] = []

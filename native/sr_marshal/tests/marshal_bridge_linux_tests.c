@@ -468,6 +468,8 @@ void sr_marshal_hostcall_fclose(struct sr_marshal_frame *);
 void sr_marshal_hostcall_fseek(struct sr_marshal_frame *);
 void sr_marshal_hostcall_fgetc(struct sr_marshal_frame *);
 void sr_marshal_hostcall_fputs(struct sr_marshal_frame *);
+FILE *sr_hle_fopen(const char *path, const char *mode);
+FILE *sr_hle_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 
 static int test_file_views(void) {
     char path[] = "/tmp/sr-file-view-XXXXXX";
