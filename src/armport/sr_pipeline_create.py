@@ -78,6 +78,7 @@ OPTIMIZATION_SUMMARIES = {
     "image-words": "Builds constants and call targets stored in the library's data into the code, so calls go direct.",
     "vfp-scalar-lanes": "Keeps common floating-point values in their own registers, avoiding packing and unpacking.",
     "writable-got-words": "Extends image-words to address tables that stay writable while the game runs.",
+    "noreturn-local-calls": "Turns calls to a function's own error-throwing code into plain jumps, since that code never comes back.",
 }
 # The practical cost of the options that have one; the page shows the exact disclaimer as a tooltip.
 OPTIMIZATION_NOTES = {
@@ -87,6 +88,7 @@ OPTIMIZATION_NOTES = {
     "image-words": "Mods can no longer change those constants.",
     "vfp-scalar-lanes": "Off until its effect on frequently used code is measured.",
     "writable-got-words": "Needs image-words. The game or a mod must never change those tables.",
+    "noreturn-local-calls": "A mod must never make that error-throwing code return.",
 }
 # Stage groups that build the Warband mod launcher from android-mod-starter; no other game can use them.
 _WARBAND_GROUPS = frozenset({"mod-release"})

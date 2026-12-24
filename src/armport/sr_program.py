@@ -545,6 +545,9 @@ class _Resolver:
     functions_by_ordinal: dict[int, _Function] = field(default_factory=dict)
     private_frame_owners: set[int] = field(default_factory=set)
     noreturn_entries: frozenset[int] = frozenset()
+    # noreturn-local-calls: owner ordinal -> proved non-returning local call targets.
+    noreturn_local_calls: bool = False
+    noreturn_calls: dict[int, frozenset[int]] = field(default_factory=dict)
 
     def build(self) -> None:
         self.functions_by_ordinal = {function.ordinal: function for function in self.functions}

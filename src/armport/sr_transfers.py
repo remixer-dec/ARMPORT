@@ -140,6 +140,7 @@ class ControlTransfers:
         trusted_returns: bool = False,
         compact_dispatch: bool = False,
         local_subroutines: frozenset[int] | set[int] = frozenset(),
+        noreturn_calls: frozenset[int] = frozenset(),
     ):
         self.resolver = resolver
         self.function = function
@@ -148,6 +149,8 @@ class ControlTransfers:
         self.trusted_returns = trusted_returns
         self.compact_dispatch = compact_dispatch
         self.local_subroutines = local_subroutines
+        # Proved non-returning local targets: a branch with the guest link value set.
+        self.noreturn_calls = noreturn_calls
         # rva -> proved indirect call target (image-words).
         self.image_calls: dict[int, Any] = {}
         self.labels = {pc.rva for pc in function.pcs}
@@ -257,6 +260,8 @@ class ControlTransfers:
             label = self.trap_stub(code, guest)
             return (f"{instruction} {label}",), f"trap:{code}"
         if is_call:
+            if target_rva in self.noreturn_calls:
+                return (f"b .Lg_{target_rva:08x}",), "local_noreturn_call"
             if target_rva not in resolver.entries:
                 owner = resolver.sole_owner(target_rva)
                 if owner is None:

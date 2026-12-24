@@ -33,7 +33,8 @@ from .sr_guest_optimizations import (
 )
 from .sr_map_records import OwnerRecords
 from .sr_memory_alignment import memory_alignment_guard
-from .sr_private_frames import local_subroutine_targets, require_compatible_private_continuations
+from .sr_private_frames import (local_subroutine_targets, noreturn_local_targets,
+                               require_compatible_private_continuations)
 from .sr_program import _Function, _Pc, _Resolver, _census_instance, continuation_symbol, entry_symbol
 from .sr_range_optimizer import count_instructions, legacy_optimizer_keywords, optimize_template
 from .sr_size_rewrites import (
@@ -150,6 +151,7 @@ class FunctionEmitter:
             compact_dispatch=self.region_v2,
             local_subroutines=(frozenset() if discover_only
                                else local_subroutine_targets(resolver, function)),
+            noreturn_calls=noreturn_local_targets(resolver, function),
         )
 
         self.engine_results = {}
@@ -211,7 +213,7 @@ class FunctionEmitter:
         external.update(function.catch_pads)
         # Opaque entries are enumerated by discovery or reject in dispatch.
         indirect = external.union(*function.jump_tables.values())
-        roots = external | transfers.local_subroutines
+        roots = external | transfers.local_subroutines | transfers.noreturn_calls
         self.facts.analyze(roots, roots | indirect)
         transfers.image_calls = self.facts.image_calls
 

@@ -367,7 +367,8 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 self.assertEqual(_direct_branch_target(word, 100), 100+displacement)
                 self.assertEqual(_direct_branch_target(word | 0x01000000, 100), 100+displacement)
 
-    def _product_fixture(self, root, start, words, returns, **emitter_options):
+    def _product_fixture(self, root, start, words, returns, *, plt=None, noreturn=False,
+                         **emitter_options):
         from armport.sr_contract import get_sr_contract
         from armport.sr_decode import decode
         from armport.sr_assembly import _attach_host_ranges
@@ -379,8 +380,9 @@ class SrStructuralVerifierTests(unittest.TestCase):
                for i,word in enumerate(words)]
         owner = _Function(0, 'fixture:owner', 'owner', start, 'arm', pcs,
                           [(start, 'arm', 'primary_function_entry')], returns=returns)
-        resolver = _Resolver(EmitLibrary('fixture',Path('x'),Path('x'),Path('x'),0x10000000), [owner], {}, {})
+        resolver = _Resolver(EmitLibrary('fixture',Path('x'),Path('x'),Path('x'),0x10000000), [owner], plt or {}, {})
         resolver.build()
+        resolver.noreturn_local_calls = noreturn
         census = {(pc.isa,pc.encoding.hex(),None): {
             'instance_key': {'isa':pc.isa,'encoding':pc.encoding.hex(),'it_cond':None},
             'form_key':{'base_mnemonic':decode(pc.isa,pc.encoding,0x10000000+pc.rva).mnemonic}}
@@ -866,6 +868,64 @@ class SrStructuralVerifierTests(unittest.TestCase):
             _audit_transfer_rules(leaf,emitted.records,text,v,
                                  require_product_bindings=True,private_frame=proved)
             self.assertGreater(v.total,0)
+
+    def test_noreturn_local_call_is_a_proved_branch_without_private_frame(self):
+        # Mono throw block: cmp; bleq throw; bx lr; throw: mov r1, lr; bl <import>; .word
+        start, throw = 0x1000, 0x100c
+        words = [0xe3500000, 0x0b000000, 0xe12fff1e, 0xe1a0100e, 0xeb0007fa]
+        plt = {0x3000: 'mono_arch_throw_corlib_exception'}
+        for noreturn in (False, True):
+            with self.subTest(noreturn=noreturn), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                owner, emitted, source, obj, entries, private = self._product_fixture(
+                    root, start, words, {start+8}, plt=plt, noreturn=noreturn)
+                transfers = {record['rva']: record.get('transfer') for record in emitted.records}
+                if not noreturn:
+                    self.assertEqual(private, {throw})
+                    self.assertEqual(transfers[start+4], 'local_call')
+                    continue
+                self.assertEqual(private, frozenset())
+                self.assertEqual(transfers[start+4], 'local_noreturn_call')
+                self.assertNotIn('.Lsr_local_call_return_', emitted.text)
+                self.assertNotIn(f'sr_f_{0x10000000+throw:08x}', {row['symbol'] for row in entries})
+                v = _Violations()
+                _audit_object(obj, emitted.records, entries, v, owner.function_id, owner, 0x10000000)
+                proved = _audit_transfer_rules(owner, emitted.records, emitted.text, v,
+                                               require_product_bindings=True,
+                                               noreturn_calls=frozenset({throw}))
+                self.assertIn(start+4, proved)
+                self.assertEqual(v.total, 0, v.first)
+                unproved = _Violations()
+                _audit_transfer_rules(owner, emitted.records, emitted.text, unproved,
+                                      require_product_bindings=True)
+                self.assertIn('product_transfer_binding', unproved.counts)
+
+    def test_noreturn_local_target_rejects_any_way_back(self):
+        from armport.sr_private_frames import noreturn_local_targets
+        from armport.sr_program import EmitLibrary, _Function, _Pc, _Resolver
+        plt = {0x3000: 'mono_arch_throw_corlib_exception', 0x3010: 'setjmp'}
+        tails = {
+            'import_then_data': ([0xe1a0100e, 0xeb0007fa], {0x100c}),
+            'returns': ([0xe1a0100e, 0xe12fff1e], set()),
+            'falls_off_without_call': ([0xe1a0100e, 0xe1a00000], set()),
+            'branches_back': ([0xe1a0100e, 0xeafffffa], set()),
+            'leaves_owner': ([0xe1a0100e, 0xea000400], set()),
+            'setjmp_owner': ([0xe1a0100e, 0xeb0007fe], set()),
+        }
+        for name, (tail, expected) in tails.items():
+            with self.subTest(name):
+                words = [0xe3500000, 0x0b000000, 0xe12fff1e, *tail]
+                pcs = [_Pc(0x1000+4*i, 'A32', 4, word.to_bytes(4, 'little'), None, 'owned_packet')
+                       for i, word in enumerate(words)]
+                owner = _Function(0, 'fixture:owner', 'owner', 0x1000, 'arm', pcs,
+                                  [(0x1000, 'arm', 'primary_function_entry')], returns={0x1008})
+                resolver = _Resolver(EmitLibrary('fixture', Path('x'), Path('x'), Path('x'), 0x10000000),
+                                     [owner], plt, {})
+                resolver.build()
+                self.assertEqual(noreturn_local_targets(resolver, owner), frozenset())
+                resolver.noreturn_local_calls = True
+                resolver.noreturn_calls.clear()
+                self.assertEqual(noreturn_local_targets(resolver, owner), expected)
 
     def test_unrecorded_return_requires_exact_activation_and_dispatch_binding(self):
         with tempfile.TemporaryDirectory() as temporary:

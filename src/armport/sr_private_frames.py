@@ -133,6 +133,93 @@ def _detached_code(resolver: _Resolver, function: _Function) -> set[int]:
     return unproved - active if past else set()
 
 
+_NORETURN_FRAGMENT_PCS: Final = 64
+
+
+def noreturn_local_targets(resolver: _Resolver, function: _Function) -> frozenset[int]:
+    """Local call targets (noreturn-local-calls) whose code never returns to its caller.
+
+    Mono's throw blocks are reached by BL<cond> and end in a call to the
+    throwing helper followed by data. Every path from such a target stays in
+    this owner and ends in a call whose next PC is not decoded code, so no
+    return frame is needed: the caller branches there with the guest link
+    value set. Any return, exit, indirect or nested local call rejects the
+    target. The proof uses decoded control flow only.
+    """
+    if not resolver.noreturn_local_calls or function.catch_owner or function.terminal_indirect:
+        return frozenset()
+    cached = resolver.noreturn_calls.get(function.ordinal)
+    if cached is not None:
+        return cached
+    by_rva = {pc.rva: pc for pc in function.pcs}
+    contract = get_sr_contract()
+    flow: dict[int, tuple[int, ...] | None] = {}  # control PC -> successors, None = rejects
+    candidates: set[int] = set()
+    for pc in function.pcs:
+        guest = resolver.guest(pc.rva)
+        instance = TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {})
+        try:
+            context = TemplateContext(guest, contract, guest_pc=guest, decoded=pc.decoded)
+            if context.decode(instance).control is None:
+                continue
+            template = control_template(instance, context)
+        except (UnsupportedEncoding, ControlUnsupported):
+            flow[pc.rva] = None
+            continue
+        after = pc.rva + pc.size
+        is_call = template.links or pc.rva in function.call_branches or pc.rva in function.indirect_call_idioms
+        if template.elided:
+            flow[pc.rva] = (after,) if not is_call and after in by_rva else None
+            continue
+        if template.static_target is None:
+            flow[pc.rva] = None
+            continue
+        target = ((template.static_target & ~1) - resolver.library.image_base) & 0xffffffff
+        if is_call:
+            if target in by_rva:
+                isa = resolver.pc_isa.get(target)
+                if (isa is not None and (isa != 'A32') == bool(template.static_target & 1)
+                        and target not in resolver.entries
+                        and resolver.sole_owner(target) == function.ordinal):
+                    candidates.add(target)
+                flow[pc.rva] = None
+            elif resolver.plt.get(target) in _SETJMP_MASK:
+                # Discovery adds its catch pad later: keep the owner's proof stable.
+                resolver.noreturn_calls[function.ordinal] = frozenset()
+                return frozenset()
+            else:
+                # Its return, if any, falls into the next PC or off the code.
+                flow[pc.rva] = (after,) if after in by_rva else ()
+        elif target in by_rva:
+            flow[pc.rva] = (target, after) if template.condition is not None else (target,)
+        else:
+            flow[pc.rva] = None
+    proved = set()
+    for target in candidates:
+        pending, seen = [target], set()
+        while pending and len(seen) <= _NORETURN_FRAGMENT_PCS:
+            rva = pending.pop()
+            if rva in seen:
+                continue
+            seen.add(rva)
+            if rva not in flow:
+                following = rva + by_rva[rva].size
+                if following not in by_rva:
+                    break
+                pending.append(following)
+                continue
+            successors = flow[rva]
+            if successors is None or any(next_rva not in by_rva for next_rva in successors):
+                break
+            pending.extend(successors)
+        else:
+            if not pending:
+                proved.add(target)
+    result = frozenset(proved)
+    resolver.noreturn_calls[function.ordinal] = result
+    return result
+
+
 def local_subroutine_targets(resolver: _Resolver, function: _Function, *,
                             diagnostics: dict[str, Any] | None = None) -> set[int]:
     """Prove a closed owner for private, non-AAPCS static subroutine calls.
@@ -152,6 +239,7 @@ def local_subroutine_targets(resolver: _Resolver, function: _Function, *,
     if function.catch_owner or function.terminal_indirect:
         return reject('catch_or_restore_frame',function)
     targets = set()
+    noreturn = noreturn_local_targets(resolver, function)
     detached = _detached_code(resolver, function)
     contract = get_sr_contract()
     pending, visited = [function], set()
@@ -189,7 +277,7 @@ def local_subroutine_targets(resolver: _Resolver, function: _Function, *,
                     if resolver.plt.get(target) in _SETJMP_MASK:
                         return reject('returns_twice_call',current,pc.rva)
                     if (current is function and same_mode and target in labels
-                            and target not in resolver.entries
+                            and target not in resolver.entries and target not in noreturn
                             and resolver.sole_owner(target) == function.ordinal):
                         targets.add(target)
                 elif not same_mode:

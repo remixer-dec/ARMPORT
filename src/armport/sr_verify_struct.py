@@ -45,6 +45,7 @@ from .sr_emitter import LONG_BRANCH_GUEST_BYTES
 from .sr_transfers import CATCH_POP_LINES, CONTEXT_RETURN, LINKED_JUMP, RESTORE_PROOFS
 from .sr_private_frames import (
     local_subroutine_targets,
+    noreturn_local_targets,
     require_compatible_private_continuations,
     uses_private_call_frame,
 )
@@ -90,7 +91,8 @@ _EH_SECTION: Final = ".data.rel.ro.sr_eh"
 _CATCH_EXITS: Final = frozenset({"return", "tail", "tail_import", "dispatch_jump", "dispatch_jump_or_return", "continuation"})
 _PRODUCT_PREFIX_TRANSFERS: Final = frozenset(
     {"call", "call_fallthrough_entry", "dispatch_call", "dispatch_jump", "local", "continuation",
-     "dispatch_jump_or_return", "local_call", "local_subroutine_return", "tail", "image_call"}
+     "dispatch_jump_or_return", "local_call", "local_noreturn_call", "local_subroutine_return", "tail",
+     "image_call"}
 )
 _R_AARCH64_JUMP26: Final = 282
 _R_AARCH64_CALL26: Final = 283
@@ -224,6 +226,8 @@ def _verify_structural_function(task, context):
                 function.catch_pads.setdefault(int(records[index + 1]["rva"]), "setjmp")
         private_targets = (frozenset(local_subroutine_targets(resolver, function))
                            if resolver is not None else frozenset())
+        noreturn_calls = (noreturn_local_targets(resolver, function)
+                          if resolver is not None else frozenset())
         private_frame = resolver is not None and uses_private_call_frame(resolver, function)
         if resolver is not None:require_compatible_private_continuations(resolver,function)
         image_calls = None
@@ -251,6 +255,7 @@ def _verify_structural_function(task, context):
             stack_alignment=stack_alignment,
             size_options=size_options,
             image_calls=image_calls,
+            noreturn_calls=noreturn_calls,
         )
         source_pcs = {pc.rva: pc for pc in function.pcs}
         _audit_reentry(records, source, violations, function_id,
@@ -538,6 +543,9 @@ def verify_structural_library(
     attach_landing_pads(library, functions)
     resolver = _Resolver(library, functions, plt, shared)
     resolver.build()
+    declared = (read_json(summary_path).get('guest_optimizations') or {}) if summary_path.is_file() else {}
+    resolver.noreturn_local_calls = (isinstance(declared, Mapping)
+                                     and 'noreturn-local-calls' in declared.get('enabled', ()))
     for function in functions:
         local_subroutine_targets(resolver, function)
     map_contract = _instruction_map_contract(
@@ -1333,7 +1341,7 @@ def _audit_product_transfer_relocations(
                      and all(not item[2] for item in local_relocations))
         elif transfer == 'local_subroutine_return':
             valid = not local_relocations
-        elif transfer == "local":
+        elif transfer in ("local", "local_noreturn_call"):
             # A regional entry can itself be a guest branch. Its independently
             # bound enable guard has GOT relocations before the local transfer.
             region = record.get('engine_region', {})
@@ -1433,6 +1441,7 @@ def _expected_product_control_lines(
     source_index: _SourceControlIndex | None = None,
     size_options: frozenset[str] = frozenset(),
     image_calls: Mapping[int, Any] | None = None,
+    noreturn_calls: frozenset[int] = frozenset(),
 ) -> tuple[str, ...] | None:
     """Regenerate the exact binding, applying only declared rewrites."""
 
@@ -1440,7 +1449,8 @@ def _expected_product_control_lines(
     index = source_index or _SourceControlIndex.for_function(function)
     lines = _template_control_lines(function, record, product_entries, local_subroutines, tail_targets,
                                    private_frame=private_frame, source_index=index,
-                                   size_options=size_options, image_calls=image_calls)
+                                   size_options=size_options, image_calls=image_calls,
+                                   noreturn_calls=noreturn_calls)
     from .sr_guest_optimizations import STACK_RULE
     from .sr_size_rewrites import BODY_RULES, RULE_OPTIONS, apply_body_rules
     rules = record.get('engine_lowering', {}).get('rules', ())
@@ -1499,6 +1509,7 @@ def _template_control_lines(
     *, private_frame: bool | None = None, source_index: _SourceControlIndex | None = None,
     size_options: frozenset[str] = frozenset(),
     image_calls: Mapping[int, Any] | None = None,
+    noreturn_calls: frozenset[int] = frozenset(),
 ) -> tuple[str, ...] | None:
     """Rebuild one prefix-only binding from decoded semantics and packet facts."""
 
@@ -1541,7 +1552,7 @@ def _template_control_lines(
     transfer_lines: tuple[str, ...]
     proof = function.terminal_indirect.get(rva)
     long_form = True
-    if transfer in {"call", "local", "continuation", "local_call", "tail"}:
+    if transfer in {"call", "local", "continuation", "local_call", "local_noreturn_call", "tail"}:
         if template.static_target is None:
             return None
         target_guest = template.static_target & ~1
@@ -1558,6 +1569,12 @@ def _template_control_lines(
             transfer_lines = ('sub sp, sp, #16', 'stp w10, w27, [sp]',
                               f'adrp x17, {resume}', f'add x17, x17, :lo12:{resume}',
                               'str x17, [sp, #8]', f'b .Lg_{target_rva:08x}', f'{resume}:')
+        elif transfer == 'local_noreturn_call':
+            if not is_call or target_pc is None or target_rva not in noreturn_calls or (
+                (target_pc.isa != 'A32') != bool(template.static_target & 1)
+            ):
+                return None
+            transfer_lines = (f'b .Lg_{target_rva:08x}',)
         elif transfer == "call":
             symbol = entry_symbol(target_guest)
             if not is_call or symbol not in product_entries:
@@ -1746,6 +1763,7 @@ def _image_call_proofs(library, resolver, function, declared, entries):
     roots.update(int(row['rva']) for row in entries if isinstance(row.get('rva'), int))
     roots.update(function.catch_pads)
     roots.update(local_subroutine_targets(resolver, function))
+    roots.update(noreturn_local_targets(resolver, function))
     roots.update(rva for rva in resolver.entries if rva in labels)
     *_, calls = fold_function(function, resolver, words, entries=roots, aapcs_calls=True)
     return {function.pcs[i].rva: proof for i, proof in calls.items()}
@@ -1886,6 +1904,7 @@ def _audit_transfer_rules(
     private_frame: bool | None = None,
     size_options: frozenset[str] = frozenset(),
     image_calls: Mapping[int, Any] | None = None,
+    noreturn_calls: frozenset[int] = frozenset(),
 ) -> frozenset[int]:
     private_frame = bool(local_subroutines) if private_frame is None else private_frame
     by_rva = {int(record["rva"]): record for record in records}
@@ -1911,7 +1930,7 @@ def _audit_transfer_rules(
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
                 stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index,
-                size_options=size_options, image_calls=image_calls,
+                size_options=size_options, image_calls=image_calls, noreturn_calls=noreturn_calls,
             )
             actual = _product_body_lines(body, record)
             if (expected is not None and actual != expected
@@ -1959,7 +1978,7 @@ def _audit_transfer_rules(
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
                 stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index,
-                size_options=size_options, image_calls=image_calls)
+                size_options=size_options, image_calls=image_calls, noreturn_calls=noreturn_calls)
             if expected is None or _product_body_lines(body, record) != expected:
                 violations.add('return_binding', function.function_id, f'rva=0x{rva:x}')
             else:
@@ -1969,7 +1988,7 @@ def _audit_transfer_rules(
         body = body_at(rva)
         transfer = str(record.get("transfer", "")) if record else ""
         if (rva in getattr(function, "call_branches", ())
-                and transfer in {"call", "local_call"}):
+                and transfer in {"call", "local_call", "local_noreturn_call"}):
             # An extracted B edge can also be a proved MOV LR, PC / B
             # call idiom.  The emitter gives that call proof precedence over
             # the generic tail classification.  Require its independently
@@ -1996,7 +2015,7 @@ def _audit_transfer_rules(
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
                 stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index,
-                size_options=size_options, image_calls=image_calls)
+                size_options=size_options, image_calls=image_calls, noreturn_calls=noreturn_calls)
             valid = expected is not None and _product_body_lines(body, record) == expected
         else:
             actual = {int(value, 16) for value in re.findall(

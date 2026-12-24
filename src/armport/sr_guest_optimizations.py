@@ -113,6 +113,13 @@ OPTION_PROPERTIES = {
         'size+speed', mods='breaking', requires=frozenset({'image-words'}),
         disclaimer='R_ARM_RELATIVE slots of a .got outside PT_GNU_RELRO also fold: '
                    'the program or a mod must never rewrite its own GOT.'),
+    'noreturn-local-calls': OptionProperties(
+        'size+speed', mods='breaking',
+        disclaimer='A call into a fragment of the same function whose every path ends '
+                   'in a call followed by data (Mono\'s exception throw blocks) '
+                   'becomes a branch with the guest return address set, without a '
+                   'return frame. A patch that makes such a fragment return continues '
+                   'at an undefined host address.'),
 }
 OPTIMIZATIONS = frozenset(OPTION_PROPERTIES)
 DEFAULT_OPTIMIZATIONS = frozenset(name for name, item in OPTION_PROPERTIES.items() if item.default)

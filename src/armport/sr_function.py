@@ -75,7 +75,7 @@ from .sr_guest_optimizations import (
     STACK_RULE,
 )
 from .sr_map_records import MapRecords, OwnerRecords, _share_record_values
-from .sr_private_frames import PRIVATE_CALL_FRAME_POLICY, local_subroutine_targets
+from .sr_private_frames import PRIVATE_CALL_FRAME_POLICY, local_subroutine_targets, noreturn_local_targets
 from .sr_program import (
     EmitLibrary,
     _Function,
@@ -455,7 +455,9 @@ def _prepare_emission_flags(resolver, guest_flag_boundary, load_workers, report,
     apsr = liveness == 'apsr'
     report(phase=f'{name} decode', progress=19.0, total=total_functions,
            cpus_active=load_workers, cpus_total=load_workers)
-    local_of = lambda function: local_subroutine_targets(resolver, function)
+    # Both kinds of local call target are entered with every guest flag live.
+    local_of = lambda function: (local_subroutine_targets(resolver, function)
+                                 | noreturn_local_targets(resolver, function))
     flag_decoded = {
         function.ordinal: [pc.decoded if isinstance(pc.decoded, Decoded) else None
                            for pc in function.pcs]
@@ -1066,6 +1068,7 @@ def emit_library(
            progress=0.6, total=len(functions))
     resolver = _Resolver(library, functions, plt, shared)
     resolver.build()
+    resolver.noreturn_local_calls = 'noreturn-local-calls' in guest_optimizations
     report(phase="prepare source decodes",
            progress=0.8, total=len(functions))
     decode_started = time.monotonic()
