@@ -556,6 +556,7 @@ def create_pipeline(pipelines_root: Path, apk_value: str, proposal: dict[str, An
             "PROFILE": relative(profile_path),
             "QUALIFICATION_RUNNER_LIBRARY": proposal.get("runner_library") or proposal["runtime_owner"],
             "GUEST_OPTIMIZATIONS": optimizations,
+            **({"CSHARP_STRIP": "on"} if proposal.get("csharp_strip") else {}),
             "LIBRARIES": [
                 {"key": item["tag"], "kind": "product", "name": item["name"], "image_name": item["name"],
                  "base": hex(int(item["guest_base"])),

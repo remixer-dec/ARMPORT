@@ -46,7 +46,8 @@
     "OPT_B2_WORKERS": "{half_cpus}",
     "OPT_DETERMINISM_WORKERS": "{half_cpus}",
     "QUALIFICATION_RUNNER_LIBRARY": "",
-    "FEATURE_VARIANTS": "none"
+    "FEATURE_VARIANTS": "none",
+    "CSHARP_STRIP": "off"
   },
   "env_vars": {
     "REMOTE_BUILD_HOST": "ARMPORT_WORKER_HOST",
@@ -236,6 +237,8 @@
         "{REMOTE_BUILD_HOST}",
         "--cache-root",
         "{CACHE}/mono-aot",
+        "--strip-framework",
+        "{CSHARP_STRIP}",
         "-o",
         "{dir}/csharp"
       ],
@@ -250,7 +253,7 @@
           }
         ]
       },
-      "description": "Turns the game's C# code into ordinary ARM32 code ahead of time, using the Mono library the game ships, so it can be translated like the rest. Needs the phone connected over ADB; nothing is installed on it.",
+      "description": "Turns the game's C# code into ordinary ARM32 code ahead of time, using the Mono library the game ships, so it can be translated like the rest. With CSHARP_STRIP on, framework methods the game cannot reach are emptied first, so they compile to a few instructions. Needs the phone connected over ADB; nothing is installed on it.",
       "where": {
         "build": "mono-aot"
       },

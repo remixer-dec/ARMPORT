@@ -20,7 +20,7 @@ import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from armport import mono_aot
+from armport import csharp_strip, mono_aot
 from armport.apk_libraries import armv7_library_entries
 from armport.errors import InputError
 from armport.io import write_json
@@ -56,10 +56,19 @@ def game_files(apk: Path, mono: str) -> tuple[bytes, dict[str, bytes]]:
         return archive.read(libraries[mono]), assemblies
 
 
-def content_key(mono: bytes, assemblies: dict[str, bytes]) -> str:
+def native_callers(apk: Path, mono: bytes) -> list[bytes]:
+    """The libraries that call C# by name: Mono and, when the APK has it, the engine."""
+
+    with zipfile.ZipFile(apk) as archive:
+        libraries = armv7_library_entries(archive)
+        return [mono, *([archive.read(libraries["libunity.so"])] if "libunity.so" in libraries else [])]
+
+
+def content_key(mono: bytes, assemblies: dict[str, bytes], *, stripped: bool = False) -> str:
     digest = hashlib.sha256()
     parts = [("launcher", LAUNCHER.read_bytes()), ("builder", Path(mono_aot.__file__).read_bytes()), ("mono", mono),
-             ("script", compile_script("libmono.so").encode()), *sorted(assemblies.items())]
+             ("script", compile_script("libmono.so").encode()), *sorted(assemblies.items()),
+             *([("strip", Path(csharp_strip.__file__).read_bytes())] if stripped else [])]
     for name, data in parts:
         digest.update(f"{name}\0{len(data)}\0".encode() + hashlib.sha256(data).digest())
     return digest.hexdigest()
@@ -195,17 +204,25 @@ def main() -> int:
     parser.add_argument("--mono", required=True, help="the APK's Mono library")
     parser.add_argument("--remote-host")
     parser.add_argument("--cache-root", type=Path, required=True)
+    parser.add_argument("--strip-framework", choices=("on", "off"), default="off",
+                        help="empty the framework methods the game cannot reach before compiling")
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     args = parser.parse_args()
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
     mono, assemblies = game_files(args.apk, args.mono)
-    key = content_key(mono, assemblies)
+    strip = args.strip_framework == "on"
+    key = content_key(mono, assemblies, stripped=strip)
     kept = args.cache_root.resolve() / key
     reused = (kept / "report.json").is_file()
     if not reused:
         workflow = WorkflowProgress(output / "progress.json", campaign="C# to ARM code",
-                                    stages=("launcher", "send", "compile", "receive", "link"))
+                                    stages=(*(("strip",) if strip else ()), "launcher", "send", "compile", "receive",
+                                            "link"))
+        emptied = {}
+        if strip:
+            with workflow.stage("strip"):
+                assemblies, emptied = csharp_strip.strip_framework(assemblies, native_callers(args.apk, mono))
         with workflow.stage("launcher"):
             launcher = build_launcher(RemoteBuilder.from_env(host=args.remote_host, error_code="SR_MONO_AOT_REMOTE"), key)
         phone = Phone(AdbMcp(), key)
@@ -224,6 +241,7 @@ def main() -> int:
             write_json(building / "report.json", {
                 "decision": "PASS", "key": key, "mono_library": args.mono, "assemblies": methods, **summary,
                 "methods_without_code": sum(item["methods"] - item["compiled"] for item in methods.values()),
+                **({"framework_methods_emptied": emptied} if strip else {}),
             })
             building.rename(kept)
         phone.shell(f"rm -rf {phone.root}")
