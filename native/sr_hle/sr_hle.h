@@ -21,6 +21,11 @@ struct sr_hle_frame {
 
 _Static_assert(sizeof(struct sr_hle_frame) == 48, "SR-D2/D3 thunk frame ABI");
 
+/* Generated for games that find system functions with dlsym; ends with a null name. */
+struct sr_hle_host_lookup { const char *name; void (*bridge)(void); };
+extern const struct sr_hle_host_lookup sr_hle_host_lookups[]
+    __attribute__((weak, visibility("hidden")));
+
 /* These are contract outcomes consumed by the generated thunk epilogue. */
 #define SR_HLE_OK 0U
 #define SR_HLE_FORMAT_UNSUPPORTED SR_TRAP_IMPORT_UNIMPLEMENTED
@@ -57,6 +62,7 @@ enum sr_hle_operation {
     SR_HLE_OP_SYSCALL = 21,
     SR_HLE_OP_VSNPRINTF = 22,
     SR_HLE_OP_VSPRINTF = 23,
+    SR_HLE_OP_EGLGETPROCADDRESS = 24,
 };
 
 /* Every accepted D1 HLE_NATIVE symbol has one hidden helper with this ABI. */
@@ -67,6 +73,7 @@ SR_HLE_HELPER(calloc);
 SR_HLE_HELPER(dlclose);
 SR_HLE_HELPER(dlopen);
 SR_HLE_HELPER(dlsym);
+SR_HLE_HELPER(eglGetProcAddress);
 SR_HLE_HELPER(fcntl);
 SR_HLE_HELPER(fprintf);
 SR_HLE_HELPER(free);

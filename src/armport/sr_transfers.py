@@ -361,6 +361,8 @@ class ControlTransfers:
         # exact saved guest return binds it to this host activation; every
         # other target still passes through the normal dispatch admission.
         # Compare without changing guest NZCV, including the ISA low bit.
+        if uses_private_call_frame(self.resolver, function):
+            return self.local_subroutine_return(pc, guest, proved=False), "local_jump_dispatch_or_return"
         other = f".Lsr_jump_dispatch_{pc.rva:08x}"
         return (
             *RETURN_CHECK,
@@ -382,14 +384,15 @@ class ControlTransfers:
             return None
         return (f"bl {entry_symbol(resolver.guest(target_rva))}",)
 
-    def local_subroutine_return(self, pc: _Pc, guest: int) -> tuple[str, ...]:
+    def local_subroutine_return(self, pc: _Pc, guest: int, *, proved: bool = True) -> tuple[str, ...]:
         """Return only through a dynamically active, stack-matched local call.
 
         Private records occupy aligned 16-byte slots below the owner's ordinary
         32-byte frame. Root return drops them only after restoring guest SP;
         an inner/ancestor local return must match both its saved guest link and
         guest SP. Every host destination was captured by the emitted call site.
-        All checks preserve guest NZCV and registers.
+        All checks preserve guest NZCV and registers. An exit without a return
+        proof that matches no record leaves through the dispatcher.
         """
         root = f".Lsr_local_root_return_{pc.rva:08x}"
         scan = f".Lsr_local_return_scan_{pc.rva:08x}"
@@ -425,7 +428,8 @@ class ControlTransfers:
             "add x12, x12, #16",
             f"b {scan}",
             f"{fail}:",
-            *self.trap_lines("SR_RET_MISMATCH", guest),
+            *(self.trap_lines("SR_RET_MISMATCH", guest) if proved
+              else ("mov sp, x29", FRAME_LOAD, "b sr_dispatch_jump")),
         )
 
     def jump_table(self, pc: _Pc, guest: int, targets: Sequence[int]) -> tuple[str, ...]:

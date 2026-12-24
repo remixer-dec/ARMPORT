@@ -63,10 +63,29 @@ def _catalog() -> dict[str, Prototype]:
         one("android/configuration.h", "int32_t", "AConfiguration *", name)
     for name in ("AConfiguration_getLanguage", "AConfiguration_getCountry"):
         one("android/configuration.h", "void", "AConfiguration *|char *", name)
-    for name in ("AInputEvent_getType", "AInputEvent_getSource"):
+    for name in ("AInputEvent_getType", "AInputEvent_getSource", "AInputEvent_getDeviceId"):
         one("android/input.h", "int32_t", "const AInputEvent *", name)
-    for name in ("AKeyEvent_getAction", "AKeyEvent_getKeyCode"):
+    for name in ("AKeyEvent_getAction", "AKeyEvent_getKeyCode", "AKeyEvent_getFlags", "AKeyEvent_getScanCode",
+                 "AKeyEvent_getMetaState", "AKeyEvent_getRepeatCount", "AMotionEvent_getFlags",
+                 "AMotionEvent_getMetaState", "AMotionEvent_getButtonState", "AMotionEvent_getEdgeFlags"):
         one("android/input.h", "int32_t", "const AInputEvent *", name)
+    for name in ("AKeyEvent_getDownTime", "AKeyEvent_getEventTime", "AMotionEvent_getDownTime",
+                 "AMotionEvent_getEventTime"):
+        one("android/input.h", "int64_t", "const AInputEvent *", name)
+    for name in ("AMotionEvent_getXOffset", "AMotionEvent_getYOffset", "AMotionEvent_getXPrecision",
+                 "AMotionEvent_getYPrecision"):
+        one("android/input.h", "float", "const AInputEvent *", name)
+    one("android/input.h", "size_t", "const AInputEvent *", "AMotionEvent_getHistorySize")
+    one("android/input.h", "int32_t", "const AInputEvent *|size_t", "AMotionEvent_getToolType")
+    one("android/input.h", "int64_t", "const AInputEvent *|size_t", "AMotionEvent_getHistoricalEventTime")
+    for name in ("RawX", "RawY", "Pressure", "Size", "TouchMajor", "TouchMinor", "ToolMajor", "ToolMinor",
+                 "Orientation"):
+        one("android/input.h", "float", "const AInputEvent *|size_t", "AMotionEvent_get" + name)
+    for name in ("RawX", "RawY", "X", "Y", "Pressure", "Size", "TouchMajor", "TouchMinor", "ToolMajor", "ToolMinor",
+                 "Orientation"):
+        one("android/input.h", "float", "const AInputEvent *|size_t|size_t", "AMotionEvent_getHistorical" + name)
+    one("android/input.h", "float", "const AInputEvent *|int32_t|size_t|size_t", "AMotionEvent_getHistoricalAxisValue")
+    one("android/input.h", "int32_t", "AInputQueue *", "AInputQueue_hasEvents")
     one("android/input.h", "int32_t", "const AInputEvent *", "AMotionEvent_getAction")
     one("android/input.h", "size_t", "const AInputEvent *", "AMotionEvent_getPointerCount")
     one("android/input.h", "int32_t", "const AInputEvent *|size_t", "AMotionEvent_getPointerId")
@@ -79,12 +98,19 @@ def _catalog() -> dict[str, Prototype]:
     one("android/input.h", "int32_t", "AInputQueue *|AInputEvent *", "AInputQueue_preDispatchEvent")
     one("android/input.h", "void", "AInputQueue *|AInputEvent *|int", "AInputQueue_finishEvent")
     one("android/looper.h", "ALooper *", "int", "ALooper_prepare")
+    one("android/looper.h", "ALooper *", "", "ALooper_forThread")
+    for name in ("ALooper_wake", "ALooper_acquire", "ALooper_release"):
+        one("android/looper.h", "void", "ALooper *", name)
     one("android/looper.h", "int", "ALooper *|int|int|int|ALooper_callbackFunc|void *", "ALooper_addFd")
     one("android/looper.h", "int", "int|int *|int *|void **", "ALooper_pollAll")
     one("android/native_activity.h", "void", "ANativeActivity *", "ANativeActivity_finish")
-    for name in ("ANativeWindow_getWidth", "ANativeWindow_getHeight"):
+    for name in ("ANativeWindow_acquire", "ANativeWindow_release"):
+        one("android/native_window.h", "void", "ANativeWindow *", name)
+    for name in ("ANativeWindow_getWidth", "ANativeWindow_getHeight", "ANativeWindow_getFormat"):
         one("android/native_window.h", "int32_t", "ANativeWindow *", name)
     one("android/native_window.h", "int32_t", "ANativeWindow *|int32_t|int32_t|int32_t", "ANativeWindow_setBuffersGeometry")
+    one("android/native_window.h", "int32_t", "ANativeWindow *|void *|void *", "ANativeWindow_lock")
+    one("android/native_window.h", "int32_t", "ANativeWindow *", "ANativeWindow_unlockAndPost")
     one("android/storage_manager.h", "AStorageManager *", "", "AStorageManager_new")
     one("android/storage_manager.h", "void", "AStorageManager *", "AStorageManager_delete")
     one("android/storage_manager.h", "void", "AStorageManager *|const char *|const char *|AStorageManager_obbCallbackFunc|void *", "AStorageManager_mountObb")
@@ -97,6 +123,9 @@ def _catalog() -> dict[str, Prototype]:
     # EGL 1.4 and GLES2.  EGL's pointer-valued tokens are handles, never guest pointers.
     egl = "EGL/egl.h"
     one(egl, "EGLDisplay", "EGLNativeDisplayType", "eglGetDisplay")
+    one(egl, "void *", "const char *", "eglGetProcAddress")
+    for name in ("eglGetSystemTimeFrequencyNV", "eglGetSystemTimeNV"):
+        one("EGL/eglext.h", "uint64_t", "", name)
     one(egl, "EGLBoolean", "EGLDisplay|EGLint *|EGLint *", "eglInitialize")
     one(egl, "EGLBoolean", "EGLDisplay|EGLConfig *|EGLint|EGLint *", "eglGetConfigs")
     one(egl, "EGLBoolean", "EGLDisplay|EGLConfig|EGLint|EGLint *", "eglGetConfigAttrib")
@@ -193,6 +222,28 @@ def _catalog() -> dict[str, Prototype]:
     ):
         for symbol in symbols.split():
             one(gl, result_type, parameters, symbol)
+
+    # Extensions of that time that games fetch with eglGetProcAddress. Every one
+    # is in the NDK's libGLESv2, where the bridge of a name links to it.
+    for result_type, parameters, symbols in (
+        ("void", "GLenum|GLsizei|const GLenum *", "glDiscardFramebufferEXT"),
+        ("void", "GLuint", "glBindVertexArrayOES glFinishFenceNV"),
+        ("void", "GLsizei|const GLuint *", "glDeleteVertexArraysOES glDeleteFencesNV"),
+        ("void", "GLsizei|GLuint *", "glGenVertexArraysOES glGenFencesNV"),
+        ("GLboolean", "GLuint", "glIsVertexArrayOES glIsFenceNV glTestFenceNV"),
+        ("void", "GLuint|GLenum", "glSetFenceNV"),
+        ("void", "GLuint|GLenum|GLint *", "glGetFenceivNV"),
+        ("void", "GLenum|GLsizei|GLenum|GLsizei|GLsizei", "glRenderbufferStorageMultisampleIMG"),
+        ("void", "GLenum|GLenum|GLenum|GLuint|GLint|GLsizei", "glFramebufferTexture2DMultisampleIMG"),
+        ("void", "GLuint|GLsizei|GLsizei *|GLenum *|void *", "glGetProgramBinaryOES"),
+        ("void", "GLuint|GLenum|const void *|GLint", "glProgramBinaryOES"),
+        ("void", "GLboolean", "glCoverageMaskNV"),
+        ("void", "GLenum", "glCoverageOperationNV"),
+        ("void", "GLuint|GLuint|GLuint|GLuint|GLbitfield", "glStartTilingQCOM"),
+        ("void", "GLbitfield", "glEndTilingQCOM"),
+    ):
+        for symbol in symbols.split():
+            one("GLES2/gl2ext.h", result_type, parameters, symbol)
 
     # OpenGL ES 1.1 state, fixed-function arrays and the OES framebuffer
     # extension. Every array argument has a fixed size below 64 bytes.
@@ -479,12 +530,15 @@ _HLE_OPERATIONS = {
     "syscall": 21,
     "vsnprintf": 22,
     "vsprintf": 23,
+    "eglGetProcAddress": 24,
 }
 
 _MARSHAL_OPERATIONS: Final = {
     "accept": "SR_MARSHAL_OP_ACCEPT",
     "bind": "SR_MARSHAL_OP_BIND",
     "clock_gettime": "SR_MARSHAL_OP_CLOCK_GETTIME",
+    "ANativeWindow_lock": "SR_MARSHAL_OP_ANATIVEWINDOW_LOCK",
+    "ANativeWindow_unlockAndPost": "SR_MARSHAL_OP_ANATIVEWINDOW_UNLOCK_AND_POST",
     "connect": "SR_MARSHAL_OP_CONNECT",
     "eglGetConfigs": "SR_MARSHAL_OP_EGL_GET_CONFIGS",
     "glShaderSource": "SR_MARSHAL_OP_GL_SHADER_SOURCE",

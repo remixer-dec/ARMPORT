@@ -104,7 +104,7 @@ static uint8_t java_exception;
 static int array_checks(uint32_t object, uint32_t method);
 static int void_empty_id, void_args_id;
 static unsigned void_calls;
-static int void_checks(uint32_t clazz, uint32_t object, uint32_t method);
+static int void_checks(uint32_t clazz, uint32_t object);
 
 static const struct sr_image_descriptor image = {
     .name = "libfmodex.so", .guest_base = IMAGE_BASE, .span = 0x10000,
@@ -303,6 +303,7 @@ ARRAY_HOST_REGION(7, double, d)
 static void *fake_lookup(void *env, void *clazz, const char *name, const char *descriptor) {
     if (env != current_env() || clazz != &class_object || *name == 0 || *descriptor == 0) abort();
     ++lookup_calls;
+    if (strcmp(descriptor, "(I") == 0) return NULL; /* the VM raises NoSuchMethodError */
     if (strcmp(name, "pause_app") == 0) return &pause_id;
     if (strcmp(name, "void_empty") == 0) return &void_empty_id;
     if (strcmp(name, "void_args") == 0) return &void_args_id;
@@ -335,6 +336,9 @@ static void *fake_field_lookup(void *env, void *clazz, const char *name, const c
     if (env != current_env() || clazz != &class_object) abort();
     ++field_lookups;
     if (strcmp(name, "missing") == 0) return NULL;
+    const char *malformed[] = {"V", "II", "L;", "[", "[V", "Lbroken", "(I)I"};
+    for (unsigned i = 0; i < sizeof(malformed) / sizeof(*malformed); ++i)
+        if (strcmp(sig, malformed[i]) == 0) return NULL;
     const char *type = strchr(field_types, *sig == '[' ? 'L' : *sig);
     if (type == NULL) abort();
     return &field_ids[type - field_types];
@@ -385,7 +389,7 @@ static int32_t fake_detach(void *vm) { (void)vm; detached = 1; return 0; }
 static uint32_t get32(uint32_t address) { uint32_t value; memcpy(&value, window + address, 4); return value; }
 static void put64(uint32_t address, uint64_t value) { memcpy(window + address, &value, 8); }
 
-static int void_checks(uint32_t clazz, uint32_t object, uint32_t method) {
+static int void_checks(uint32_t clazz, uint32_t object) {
     struct sr_marshal_frame f = {.window = window, .core = {activity_env, clazz, 0x77000, 0x77100}};
     strcpy((char *)window + 0x77000, "void_empty"); strcpy((char *)window + 0x77100, "()V");
     sr_rt_export_jni_dispatch(&f, 33); CHECK(f.status == 0 && f.result[0] != 0);
@@ -400,14 +404,17 @@ static int void_checks(uint32_t clazz, uint32_t object, uint32_t method) {
     f.core[1] = clazz; f.core[2] = 0x77000; f.core[3] = 0x77100;
     sr_rt_export_jni_dispatch(&f, 33); CHECK(f.status == 0);
     uint32_t args = f.result[0]; f.core[1] = object; f.core[2] = args;
+    f.core[3] = 0x73000; /* the method's own type decides, not the call's */
+    sr_rt_export_jni_dispatch(&f, 36);
+    CHECK(f.status == 0 && f.result[0] == 0 && void_calls == 4); --void_calls;
     f.core[3] = (uint32_t)-123; f.guest_sp = 0x71000;
     sr_rt_export_jni_dispatch(&f, 61); CHECK(f.status == 0);
     f.core[3] = 0x72004; sr_rt_export_jni_dispatch(&f, 62); CHECK(f.status == 0);
     f.core[3] = 0x73000; sr_rt_export_jni_dispatch(&f, 63); CHECK(f.status == 0 && void_calls == 6);
     unsigned calls = void_calls;
-    uint32_t bad[] = {clazz, method, UINT32_MAX,
+    uint32_t bad[] = {clazz, UINT32_MAX,
         sr_marshal_handle_create(&void_args_id, SR_HANDLE_JMETHOD_ID, SR_LIFETIME_PROCESS)};
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
         f.core[2] = bad[i]; sr_rt_export_jni_dispatch(&f, 63);
         CHECK(f.status == SR_TRAP_HANDLE_INVALID && void_calls == calls); f.status = 0;
     }
@@ -486,6 +493,13 @@ static int array_checks(uint32_t object, uint32_t method) {
     arrays[4].length = 0; f.core[2] = f.core[3] = 0;
     sr_rt_export_jni_dispatch(&f, 171); CHECK(f.status == 0 && f.result[0] == 0);
     sr_rt_export_jni_dispatch(&f, 203); CHECK(f.status == 0 && !java_exception);
+    /* The buffer of an empty range may be null or anything else. */
+    const uint32_t unused[] = {0, UINT32_MAX - 1};
+    for (unsigned i = 0; i < 2; ++i) {
+        put32(0x75000, unused[i]);
+        sr_rt_export_jni_dispatch(&f, 203); CHECK(f.status == 0 && !java_exception);
+        sr_rt_export_jni_dispatch(&f, 211); CHECK(f.status == 0 && !java_exception);
+    }
     return 0;
 }
 
@@ -528,8 +542,10 @@ static int instance_field_checks(uint32_t clazz, uint32_t object, uint32_t metho
     sr_rt_export_jni_dispatch(&f, 95); CHECK(f.status == 0 && f.result[0] == 0);
     /* Type/kind/static mismatches and bad stack spans fail before host effects. */
     unsigned reads = field_reads, writes = field_writes;
-    f.core[2] = ids[5]; sr_rt_export_jni_dispatch(&f, 95);
-    CHECK(f.status == SR_TRAP_HANDLE_INVALID && field_reads == reads); f.status = 0;
+    f.core[2] = ids[5]; sr_rt_export_jni_dispatch(&f, 96); /* read as the int it is */
+    CHECK(f.status == 0 && f.result[0] == UINT32_C(0x80001234) && field_reads == ++reads);
+    sr_rt_export_jni_dispatch(&f, 110);
+    CHECK(f.status == SR_TRAP_HANDLE_INVALID && field_writes == writes); f.status = 0;
     f.core[2] = method; sr_rt_export_jni_dispatch(&f, 100);
     CHECK(f.status == SR_TRAP_HANDLE_INVALID && field_reads == reads); f.status = 0;
     f.core[2] = sr_marshal_handle_create(&field_ids[0], SR_HANDLE_JFIELD_ID, SR_LIFETIME_PROCESS);
@@ -549,7 +565,7 @@ static int instance_field_checks(uint32_t clazz, uint32_t object, uint32_t metho
     const char *bad[] = {"V", "II", "L;", "[", "[V", "Lbroken", "(I)I"};
     for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
         strcpy((char *)window + 0x75100, bad[i]); sr_rt_export_jni_dispatch(&f, 94);
-        CHECK(f.status == SR_TRAP_HANDLE_INVALID && field_lookups == lookups); f.status = 0;
+        CHECK(f.status == 0 && f.result[0] == 0 && field_lookups == lookups + i + 1);
     }
     /* Static fields of every type are part of the universal surface. */
     strcpy((char *)window + 0x75100, "I"); sr_rt_export_jni_dispatch(&f, 144);
@@ -617,12 +633,9 @@ static int activity_jni_checks(uint32_t activity) {
     strcpy((char *)window + 0x70300, "(I");
     f.core[1] = clazz; f.core[2] = 0x70100; f.core[3] = 0x70300;
     unsigned lookups = lookup_calls; sr_rt_export_jni_dispatch(&f, 33);
-    CHECK(f.status == SR_TRAP_HANDLE_INVALID && lookup_calls == lookups); f.status = 0;
+    CHECK(f.status == 0 && f.result[0] == 0 && lookup_calls == lookups + 1);
     strcpy((char *)window + 0x70300, "(I)V");
     sr_rt_export_jni_dispatch(&f, 33); CHECK(f.status == 0);
-    f.core[2] = f.result[0]; f.core[1] = get32(activity + 12);
-    sr_rt_export_jni_dispatch(&f, 34);
-    CHECK(f.status == SR_TRAP_HANDLE_INVALID && method_calls == 3); f.status = 0;
     strcpy((char *)window + 0x70100, "FIELD"); strcpy((char *)window + 0x70200, "Ljava/lang/Object;");
     f.core[1] = clazz; f.core[2] = 0x70100; f.core[3] = 0x70200;
     sr_rt_export_jni_dispatch(&f, 144); CHECK(f.status == 0);
@@ -637,9 +650,18 @@ static int activity_jni_checks(uint32_t activity) {
     uint32_t utf = f.result[0];
     CHECK(strcmp((char *)window + utf, "independent UTF bytes") == 0);
     f.core[2] = utf + 1; sr_rt_export_jni_dispatch(&f, 170);
-    CHECK(f.status == SR_TRAP_HANDLE_INVALID && utf_releases == 0); f.status = 0;
+    CHECK(f.status == SR_TRAP_HANDLE_INVALID && utf_releases == 1); f.status = 0;
     f.core[2] = utf; sr_rt_export_jni_dispatch(&f, 170);
     CHECK(f.status == 0 && utf_releases == 1);
+    sr_rt_export_jni_dispatch(&f, 170); CHECK(f.status == SR_TRAP_HANDLE_INVALID); f.status = 0;
+    f.core[2] = 0; sr_rt_export_jni_dispatch(&f, 170); CHECK(f.status == 0);
+    /* A null string has no characters. */
+    f.core[1] = 0; f.result[0] = 1; sr_rt_export_jni_dispatch(&f, 169);
+    CHECK(f.status == 0 && f.result[0] == 0);
+    f.core[1] = object;
+    /* A game that never releases its strings only leaks them. */
+    f.core[2] = 0;
+    for (unsigned i = 0; i < 100; ++i) { sr_rt_export_jni_dispatch(&f, 169); CHECK(f.status == 0); }
     sr_rt_export_jni_dispatch(&f, 146); CHECK(f.status == SR_TRAP_HANDLE_INVALID); f.status = 0;
     f.core[0] = activity_env + 4; f.core[1] = 0x70000;
     sr_rt_export_jni_dispatch(&f, 6); CHECK(f.status == SR_TRAP_HANDLE_INVALID); f.status = 0;
@@ -658,7 +680,7 @@ static int activity_jni_checks(uint32_t activity) {
     sr_rt_export_jni_dispatch(&f, 262);
     CHECK(f.status == 0 && (int32_t)f.result[0] == -3 && get32(0x74000) == 0);
     CHECK(array_checks(object, method) == 0);
-    CHECK(void_checks(clazz, object, method) == 0);
+    CHECK(void_checks(clazz, object) == 0);
     return 0;
 }
 
@@ -708,17 +730,18 @@ static void *jni_worker(void *arg) {
     if (f.status || !f.result[0]) return (void *)1;
     uint32_t global=f.result[0];
     f.core[1]=global; sr_rt_export_jni_dispatch(&f,23);
-    if (f.status!=SR_TRAP_HANDLE_INVALID) return (void *)1;
-    f.status=0; sr_rt_export_jni_dispatch(&f,22);
+    if (f.status || sr_marshal_handle_resolve(global,SR_HANDLE_JCLASS)==NULL) return (void *)1;
+    sr_rt_export_jni_dispatch(&f,22);
     if (f.status || sr_marshal_handle_resolve(global,SR_HANDLE_JCLASS)!=NULL) return (void *)1;
+    sr_rt_export_jni_dispatch(&f,22); /* deleting twice is harmless */
+    if (f.status) return (void *)1;
     pthread_t consumer; void *result;
     if (pthread_create(&consumer,NULL,jni_consumer,&clazz) ||
         pthread_join(consumer,&result) || result) return (void *)1;
     if (sr_marshal_handle_resolve(clazz,SR_HANDLE_JCLASS)!=&class_object) return (void *)1;
     /* Local/global deletes cannot retire the other kind of reference. */
     f.core[1]=clazz; sr_rt_export_jni_dispatch(&f,22);
-    if (f.status!=SR_TRAP_HANDLE_INVALID) return (void *)1;
-    f.status=0;
+    if (f.status || sr_marshal_handle_resolve(clazz,SR_HANDLE_JCLASS)==NULL) return (void *)1;
     f.core[0] = activity_vm; sr_rt_export_jni_dispatch(&f, 261);
     if (sr_marshal_handle_resolve(clazz,SR_HANDLE_JCLASS)!=NULL) return (void *)1;
     if (f.status != 0 || f.result[0] != 0) return (void *)1;
@@ -850,10 +873,17 @@ int main(void) {
     resource_callback(&callbacks, 7, &activity, &native_window);
     resource_callback(&callbacks, 11, &activity, &native_queue);
     CHECK(window_token != first_window && queue_token != first_queue);
+    /* The game may keep both pointers and use them outside any native entry. */
     struct sr_marshal_frame outside = {.window = window, .core = {activity_env, 0x70000}};
     sr_rt_export_jni_dispatch(&outside, 6);
-    CHECK(outside.status == SR_TRAP_HANDLE_INVALID);
+    CHECK(outside.status == 0 && outside.result[0] != 0);
+    outside.core[1] = outside.result[0]; sr_rt_export_jni_dispatch(&outside, 23);
+    CHECK(outside.status == 0);
     ((void (*)(struct host_activity *))callbacks.slots[4])(&activity);
+    /* They outlive the activity. */
+    outside.core[0] = activity_vm; outside.core[1] = 0x74000; outside.core[2] = 0x10006;
+    sr_rt_export_jni_dispatch(&outside, 262);
+    CHECK(outside.status == 0 && outside.result[0] == 0 && get32(0x74000) == activity_env);
     CHECK(sr_marshal_handle_resolve(window_token, SR_HANDLE_ANATIVE_WINDOW) == NULL);
     CHECK(sr_marshal_handle_resolve(queue_token, SR_HANDLE_AINPUT_QUEUE) == NULL);
     CHECK(global_retains == global_releases && pause_calls == 1);

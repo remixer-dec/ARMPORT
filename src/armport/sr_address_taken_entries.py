@@ -10,6 +10,8 @@ from __future__ import annotations
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_GRP_CALL, CS_GRP_JUMP
 from capstone import arm
 
+from .extract_isa import starts_a32_function
+
 
 def decode_a32(pcs):
     """Decode the A32 instructions of one owner, keyed by address."""
@@ -24,9 +26,20 @@ def decode_a32(pcs):
     return instructions
 
 
+def _links_next(ins):
+    return (ins is not None and ins.mnemonic == 'mov' and len(ins.operands) == 2
+            and ins.operands[0].reg == arm.ARM_REG_LR
+            and ins.operands[1].type == arm.ARM_OP_REG and ins.operands[1].reg == arm.ARM_REG_PC)
+
+
 def pic_pointer_escapes(pcs, read_word, indirect_calls=(), *, instructions=None):
     if instructions is None:
         instructions = decode_a32(pcs)
+    # MOV LR,PC then a write to PC is a call wherever it appears, also in code
+    # whose walk recorded no call idioms.
+    indirect_calls = {*indirect_calls, *(
+        address for address, ins in instructions.items()
+        if arm.ARM_REG_PC in ins.regs_access()[1] and _links_next(instructions.get(address - 4)))}
     leaders = {ins.operands[0].imm & ~1 for ins in instructions.values()
                if (ins.group(CS_GRP_CALL) or ins.group(CS_GRP_JUMP))
                and ins.operands and ins.operands[0].type == arm.ARM_OP_IMM}
@@ -195,3 +208,69 @@ def pic_pointer_escapes(pcs, read_word, indirect_calls=(), *, instructions=None)
             escape(before.get(arm.ARM_REG_R0), address, 'return')
             values, slots = {}, {}
     return rows
+
+
+CORE_REGISTERS = {**{f'r{n}': n for n in range(13)}, 'sb': 9, 'sl': 10, 'fp': 11, 'ip': 12,
+                  'sp': 13, 'lr': 14, 'pc': 15}
+
+CAPSTONE_CORE = {**{getattr(arm, f'ARM_REG_R{n}'): n for n in range(13)},
+                 arm.ARM_REG_SP: 13, arm.ARM_REG_LR: 14, arm.ARM_REG_PC: 15}
+
+
+def formed_pointers(rows, read_word):
+    """{address: pc} of every address that A32 code computes from its own PC.
+
+    ``rows`` are (address, word, written register numbers) of one function in
+    address order. Unlike `pic_pointer_escapes` this follows them in that order
+    without regard to control flow, so it misses no use but may pair a constant
+    with the wrong one. Callers must check what the address points to.
+    """
+    values, slots, found = {}, {}, {}  # number, whether PC is part of it
+    for address, word, written in rows:
+        form, rd, rn, rm = word >> 20 & 0xff, word >> 12 & 15, word >> 16 & 15, word & 15
+        source = dict(values)
+        source[15] = (address + 8, True)
+        result = None
+        offset = (word & 0xfff) if word & 1 << 23 else -(word & 0xfff)
+        if word & 0x0f700000 == 0x05100000:  # LDR rd, [rn, #offset]
+            if rn == 15:
+                constant = read_word(address + 8 + offset)
+                result = None if constant is None else (constant, False)
+            else:
+                result = slots.get((rn, offset))
+        elif word & 0x0f700000 == 0x05000000:  # STR rd, [rn, #offset]
+            if rd in values:
+                slots[rn, offset] = values[rd]
+            else:
+                slots.pop((rn, offset), None)
+        elif word & 0x0fe00ff0 == 0x00800000 and rn in source and rm in source:  # ADD rd, rn, rm
+            result = source[rn][0] + source[rm][0], source[rn][1] or source[rm][1]
+        elif form & 0xfe in (0x24, 0x28) and rn in source:  # SUB/ADD rd, rn, #immediate
+            turn = (word >> 8 & 15) * 2
+            value = ((word & 255) >> turn | (word & 255) << 32 - turn) & 0xffffffff
+            result = source[rn][0] + (value if form & 0xfe == 0x28 else -value), source[rn][1]
+        elif word & 0x0fef0ff0 == 0x01a00000:  # MOV rd, rm
+            result = source.get(rm)
+        elif form == 0x30:  # MOVW
+            result = rn << 12 | word & 0xfff, False
+        elif form == 0x34 and rd in source:  # MOVT
+            result = source[rd][0] & 0xffff | (rn << 12 | word & 0xfff) << 16, source[rd][1]
+        for register in written:
+            values.pop(register, None)
+        if word & 0x0f000000 == 0x0b000000 or word & 0x0ffffff0 == 0x012fff30:  # BL, BLX
+            for register in (0, 1, 2, 3, 12, 14):
+                values.pop(register, None)
+        if result is not None and rd != 15:
+            values[rd] = result = result[0] & 0xffffffff, result[1]
+            if result[1] and rd != 14:  # LR holds where a call returns to
+                found.setdefault(result[0], address)
+    return found
+
+
+def names_a_function(word, previous):
+    """Whether a computed address is a function's: its word saves the return
+    address, or the word before it leaves the function there."""
+    return starts_a32_function(word) or (
+        previous in (0xe12fff1e, 0xe1a0f00e, 0xe49df004)  # BX lr, MOV pc, lr, LDR pc, [sp], #4
+        or previous & 0xffff8000 == 0xe8bd8000            # POP {..., pc}
+        or previous >> 24 == 0xea)                        # B

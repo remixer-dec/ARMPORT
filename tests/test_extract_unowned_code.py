@@ -167,3 +167,41 @@ class EqualLinkCallTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConstantsAfterNoreturnTests(unittest.TestCase):
+    """The assumed end of a function can lie past others that only a pointer names."""
+
+    ABORT = BASE + 0x80
+
+    def walk(self, *tail):
+        code = [
+            0xE92D4010,                              # 00 push {r4, lr}
+            0xE59F0004,                              # 04 ldr r0, [pc, #4] (10)
+            0xEB00001C,                              # 08 bl abort
+            0xE1A00000,                              # 0c nop, never reached
+            0x00012345,                              # 10 the constant
+            *tail,
+        ]
+        size = len(code) * 4
+        body = b"".join(map(word, code)).ljust(0x100, b"\0")
+        return CandidateWalk(
+            elf=_Elf(body), symbol=symbol(BASE, size, False), mappings=[], relocations={},
+            address_relocations={}, address_names={}, capstone=capstone, arm_const=arm,
+            executable_sections=[(1, BASE, BASE + len(body), ".text")], symbol_by_address={},
+            known_noreturn_addresses={self.ABORT},
+        ).run()
+
+    def regions(self, *tail):
+        return [(item["offset"], item["size"], item["kind"])
+                for item in self.walk(*tail).evidence["regions"] if item["offset"] >= 0x14]
+
+    def test_leftover_constants_are_data(self):
+        self.assertEqual(self.regions(0x00054321, 0x00000007), [(0x14, 8, "data")])
+
+    def test_a_following_function_is_left_unexplained(self):
+        for prologue in (0xE92D4038, 0xE92D5FF0, 0xE52DE004, 0xE52DB004):
+            with self.subTest(hex(prologue)):
+                self.assertEqual(self.regions(0x00054321, prologue, 0xE12FFF1E),
+                                 [(0x14, 4, "data"), (0x18, 8, "unexplained")])
+                self.assertEqual(self.regions(prologue, 0xE12FFF1E), [(0x14, 8, "unexplained")])

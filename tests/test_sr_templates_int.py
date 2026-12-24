@@ -132,6 +132,20 @@ class SrIntegerTemplateTests(unittest.TestCase):
         self.assertEqual(observation.core[0], 0x80000001)
         self.assertEqual(observation.nzcv, 0xB)
 
+    def test_a32_constants_with_any_rotation(self) -> None:
+        core = [0] * 15
+        core[1] = 0x28
+        for raw, family, nzcv, result, flags in (
+            ("040c81e2", "add", 0xA, 0x428, 0xA),    # add r0, r1, #4, 24
+            ("010b81e2", "add", 0xA, 0x428, 0xA),    # add r0, r1, #1, 22: the usual form
+            ("8004e0e3", "mvn", 0x0, 0x7FFFFFFF, 0x0),  # mvn r0, #0x80, 8
+            ("8004b0e3", "mov", 0x1, 0x80000000, 0xB),  # movs r0, #0x80, 8: carry is bit 31
+            ("280f51e3", "cmp", 0x0, 0, 0x8),        # cmp r1, #0x28, 30
+        ):
+            with self.subTest(raw=raw):
+                seen = self._execute(_instance(raw, family), tuple(core), nzcv)
+                self.assertEqual((seen.core[0], seen.nzcv), (result, flags))
+
     def test_predication_commits_only_when_condition_passes(self) -> None:
         core = [0] * 15
         core[0], core[1] = 7, 9

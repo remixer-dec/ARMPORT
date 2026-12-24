@@ -234,6 +234,7 @@ void sr_rt_hle_dispatch(struct sr_hle_frame *frame, uint32_t operation) {
     case SR_HLE_OP_SYSCALL: sr_hle_syscall(frame); break;
     case SR_HLE_OP_VSNPRINTF: sr_hle_vsnprintf(frame); break;
     case SR_HLE_OP_VSPRINTF: sr_hle_vsprintf(frame); break;
+    case SR_HLE_OP_EGLGETPROCADDRESS: sr_hle_eglGetProcAddress(frame); break;
     default: sr_hle_fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); break;
     }
 }

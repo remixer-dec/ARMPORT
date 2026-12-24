@@ -1078,6 +1078,92 @@ static void dispatch_egl_get_configs(struct sr_marshal_frame *frame) {
     frame->result[0] = result; frame->result[1] = 0;
 }
 
+/* A window's pixels live outside the guest window: the game draws into a copy
+ * that is stored when it posts. A lock keeps the pixels of the last frame, so
+ * the copy starts from them. */
+struct sr_host_window_buffer {
+    int32_t width, height, stride, format;
+    void *bits;
+    uint32_t reserved[6];
+};
+struct sr_guest_window_buffer {
+    int32_t width, height, stride, format;
+    uint32_t bits, reserved[6];
+};
+_Static_assert(sizeof(struct sr_guest_window_buffer) == 44, "ANativeWindow_Buffer in ARM32");
+extern int32_t sr_host_window_lock(void *, struct sr_host_window_buffer *, int32_t *)
+    __asm__("ANativeWindow_lock") __attribute__((weak));
+extern int32_t sr_host_window_post(void *) __asm__("ANativeWindow_unlockAndPost") __attribute__((weak));
+static struct sr_window_lock { void *window, *bits; uint32_t guest; size_t size; } window_locks[4];
+static pthread_mutex_t window_locks_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static size_t window_pixel_bytes(int32_t format) {
+    switch (format) {
+    case 1: case 2: case 0x2b: return 4;  /* RGBA_8888, RGBX_8888, RGBA_1010102 */
+    case 3: return 3;                     /* RGB_888 */
+    case 4: return 2;                     /* RGB_565 */
+    case 0x16: return 8;                  /* RGBA_FP16 */
+    default: return 0;
+    }
+}
+
+static void dispatch_window_lock(struct sr_marshal_frame *frame) {
+    __typeof__(&sr_host_window_lock) lock = (__typeof__(lock))sr_hle_import_target(
+        "ANativeWindow_lock", (void *)&sr_host_window_lock);
+    if (lock == NULL) { fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return; }
+    void *window = sr_rt_marshal_handle_resolve(frame, frame->core[0], SR_HANDLE_ANATIVE_WINDOW);
+    void *output = guest_span(frame, frame->core[1], sizeof(struct sr_guest_window_buffer), 1);
+    int32_t *bounds = frame->core[2] == 0 ? NULL : guest_span(frame, frame->core[2], 16, 1);
+    if (frame->status != 0) return;
+    if (window == NULL || output == NULL) { fail(frame, SR_TRAP_HANDLE_INVALID); return; }
+    struct sr_host_window_buffer host = {0};
+    struct sr_window_lock *slot = NULL;
+    pthread_mutex_lock(&window_locks_lock);
+    for (size_t i = 0; i < sizeof(window_locks) / sizeof(*window_locks) && slot == NULL; ++i)
+        if (window_locks[i].window == NULL) slot = &window_locks[i];
+    int32_t result = slot == NULL ? -ENOMEM : lock(window, &host, bounds);
+    if (slot != NULL && result == 0) {
+        size_t size = window_pixel_bytes(host.format);
+        if (host.stride <= 0 || host.height <= 0 || host.bits == NULL) size = 0;
+        else size *= (size_t)host.stride * (size_t)host.height;
+        *slot = (struct sr_window_lock){window, host.bits, size == 0 ? 0 : sr_rt_heap_malloc(size), size};
+        uint8_t *pixels = slot->guest == 0 ? NULL : guest_span(frame, slot->guest, size, 1);
+        if (pixels != NULL) memcpy(pixels, host.bits, size);
+        else {
+            if (slot->guest != 0) sr_rt_heap_free(slot->guest);
+            *slot = (struct sr_window_lock){0};
+            if (sr_host_window_post != NULL) (void)sr_host_window_post(window);
+            result = -EINVAL;
+        }
+    }
+    if (result == 0) {
+        struct sr_guest_window_buffer guest = {host.width, host.height, host.stride, host.format, slot->guest, {0}};
+        memcpy(output, &guest, sizeof(guest));
+    }
+    pthread_mutex_unlock(&window_locks_lock);
+    frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+}
+
+static void dispatch_window_post(struct sr_marshal_frame *frame) {
+    __typeof__(&sr_host_window_post) post = (__typeof__(post))sr_hle_import_target(
+        "ANativeWindow_unlockAndPost", (void *)&sr_host_window_post);
+    if (post == NULL) { fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return; }
+    void *window = sr_rt_marshal_handle_resolve(frame, frame->core[0], SR_HANDLE_ANATIVE_WINDOW);
+    if (frame->status != 0) return;
+    if (window == NULL) { fail(frame, SR_TRAP_HANDLE_INVALID); return; }
+    pthread_mutex_lock(&window_locks_lock);
+    for (size_t i = 0; i < sizeof(window_locks) / sizeof(*window_locks); ++i) {
+        struct sr_window_lock *slot = &window_locks[i];
+        if (slot->window != window) continue;
+        const uint8_t *pixels = guest_span(frame, slot->guest, slot->size, 0);
+        if (pixels != NULL) memcpy(slot->bits, pixels, slot->size);
+        sr_rt_heap_free(slot->guest);
+        *slot = (struct sr_window_lock){0};
+    }
+    pthread_mutex_unlock(&window_locks_lock);
+    frame->result[0] = (uint32_t)post(window); frame->result[1] = 0;
+}
+
 union aligned_marshal_storage {
     max_align_t alignment;
     uint8_t bytes[128];
@@ -2614,6 +2700,10 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
         dispatch_sockaddr(frame, operation); return;
     case SR_MARSHAL_OP_EGL_GET_CONFIGS:
         dispatch_egl_get_configs(frame); return;
+    case SR_MARSHAL_OP_ANATIVEWINDOW_LOCK:
+        dispatch_window_lock(frame); return;
+    case SR_MARSHAL_OP_ANATIVEWINDOW_UNLOCK_AND_POST:
+        dispatch_window_post(frame); return;
     case SR_MARSHAL_OP_GL_SHADER_SOURCE:
         dispatch_gl_shader_source(frame); return;
     case SR_MARSHAL_OP_FGETS:

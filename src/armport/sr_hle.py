@@ -35,7 +35,7 @@ def build_sr_hle_linux_gate(output: Path, *, defines: tuple[str, ...] = ()) -> P
         "-fno-builtin", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror",
         "-pthread", *(f"-D{value}" for value in defines), "-I", str(runtime), "-I", str(native),
         *(str(native / source) for source in HLE_SOURCES),
-        str(native / "tests" / "hle_linux_tests.c"), "-Wl,--wrap=dlopen", "-ldl", "-o", str(output),
+        str(native / "tests" / "hle_linux_tests.c"), "-Wl,--wrap=dlopen", "-rdynamic", "-ldl", "-o", str(output),
     ]
     completed = subprocess.run(command, check=False, capture_output=True, text=True)
     if completed.returncode:

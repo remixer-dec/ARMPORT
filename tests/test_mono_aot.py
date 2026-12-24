@@ -17,7 +17,7 @@ from armport.extract_models import _Mapping, _Symbol
 from armport.extract import _attach_mono_handlers
 from armport.extract_mono_aot import Handlers, _clauses, encoded_value, exception_handlers, mono_switch, switch_tables
 from armport.extract_walk import CandidateWalk
-from armport.mono_aot import MONO_LIBRARY, build_library, literal_words, relocatable_listing
+from armport.mono_aot import MONO_LIBRARY, build_library, discarded_loads, literal_words, relocatable_listing
 
 # A method with a three-case switch, one that ends by raising, one with a
 # finally and a catch handler, a linkage entry, a trampoline table and helpers.
@@ -65,6 +65,11 @@ method_addresses:
 shared_trampoline:
 \t.long 0xe1a0400d, 0xe89d5fff, 0xe28dd038, 0xe12fff1e, 0xead11678
 \t.size shared_trampoline,.-shared_trampoline
+\t.globl shared_value_trampoline
+\t.type shared_value_trampoline,#function
+shared_value_trampoline:
+\t.long 0xe1a0400d, 0xe89d5fff, 0xe1a0000c, 0xe28dd038, 0xe12fff1e, 0xead11678
+\t.size shared_value_trampoline,.-shared_value_trampoline
 \t.globl shared_trampoline_p
 \t.type shared_trampoline_p,#object
 shared_trampoline_p:
@@ -192,7 +197,7 @@ class CompiledLibraryTests(unittest.TestCase):
         self.assertIsNone(result.error)
         table, = result.evidence["jump_tables"]
         self.assertEqual((table["kind"], table["target_offsets"]), ("mono_aot_switch", [52, 56, 60]))
-        self.assertEqual(self.summary["functions"], 10)
+        self.assertEqual(self.summary["functions"], 11)
 
     def test_other_format_version_proves_no_switch(self):
         elf = self.build("67")
@@ -229,6 +234,7 @@ class CompiledLibraryTests(unittest.TestCase):
         elf = self.build()
         for name, expected in {
             "shared_trampoline.Game": {12: "terminal_a32_caller_context_return"},
+            "shared_value_trampoline.Game": {16: "terminal_a32_caller_context_return"},
             "specific_trampolines_1.Game": {12: "terminal_a32_linked_jump_with_inline_argument"},
             "imt_thunks_0.Game": {8: "terminal_a32_stored_stack_slot_jump"},
             "restore_context.Game": {28: "exact_mono_a32_restore_context_v1"},
@@ -240,6 +246,15 @@ class CompiledLibraryTests(unittest.TestCase):
 
 
 class RecordTests(unittest.TestCase):
+    def test_only_discarded_loads_are_null_checks(self):
+        load, own, call, use, end = 0xE595E000, 0xE59BE000, 0xEB000000, 0xE1A0000E, 0xE12FFF1E
+        for words, found in (((load, 0xE3550000, call), [0]), ((load, 0xE8BD8000), [0]), ((load, use, call), []),
+                             ((load, 0x0B000000, use), []), ((own, call), []), ((load, end), []), ((load,), [])):
+            with self.subTest([hex(word) for word in words]):
+                code = b"".join(word.to_bytes(4, "little") for word in words)
+                self.assertEqual(discarded_loads(code, 0x1000, set()), [0x1000 + 4 * index for index in found])
+        self.assertEqual(discarded_loads(load.to_bytes(4, "little") * 2, 0x1000, {0x1004}), [])
+
     def test_encoded_values(self):
         for data, value in ((b"\x7f", 127), (b"\x81\x02", 258), (b"\xc0\x01\x00\x00", 65536),
                             (b"\xff\xff\xff\xff\xfe", 0xFFFFFFFE)):

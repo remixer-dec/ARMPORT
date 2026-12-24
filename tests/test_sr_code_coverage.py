@@ -7,8 +7,9 @@ import tempfile
 import unittest
 
 from armport.errors import InputError
-from armport.sr_code_coverage import (missing_code, named_code, require_complete,
-                                     require_resolved_jumps, untranslated_jumps)
+from armport.sr_code_coverage import (FormedPointers, loaded_constants, missing_code, named_code,
+                                     require_complete, require_translated_code, untranslated_code)
+from armport.sr_decode import decode
 
 SOURCE = """.syntax unified
 .arm
@@ -47,6 +48,40 @@ class CodeCoverageTests(unittest.TestCase):
         self.assertEqual(sorted(named), [start, start + 4])
         self.assertIn("code pointer", named[start + 4])
 
+    def test_a_computed_function_address_needs_a_translation(self):
+        source = """.syntax unified
+.arm
+.text
+use: ldr r0, literal
+add r0, pc, r0
+ldr r1, literal+4
+add r1, pc, r1
+bx lr
+literal: .word callback-(use+12)
+.word table-(use+20)
+callback: push {r4, lr}
+pop {r4, pc}
+table: .word 7
+"""
+        root = self.image.parent
+        (root / "b.s").write_text(source)
+        for command in (["as", "-o", root / "b.o", root / "b.s"],
+                        ["ld", "-shared", "-o", root / "libb.so", root / "b.o"]):
+            subprocess.run([f"arm-linux-gnueabihf-{command[0]}", *map(str, command[1:])],
+                           check=True, capture_output=True)
+        formed = FormedPointers(root / "libb.so")
+        section = next(i for i, (base, _, code) in enumerate(formed.sections) if code)
+        base = formed.sections[section][0]
+
+        def packet(offset, count):
+            return {"source_isa": "arm", "instructions": [{"offset": 4 * i} for i in range(count)],
+                    "extraction_evidence": {"boundary": {"section_index": section, "section_offset": offset}}}
+
+        formed.add_packet(packet(0, 5))
+        self.assertEqual(formed.missing(), {base + 0x1C: f"code pointer formed at 0x{base + 4:x}"})
+        formed.add_packet(packet(0x1C, 2))
+        self.assertEqual(formed.missing(), {})
+
     def test_missing_function_stops_with_its_name(self):
         named = sorted(named_code(self.image))
         require_complete(self.image, named, code="GAP")
@@ -61,16 +96,22 @@ class CodeCoverageTests(unittest.TestCase):
         with self.assertRaises(InputError):
             require_complete(self.image, [], code="GAP", accepted=("first",))
 
-    def test_only_jumps_in_proved_code_stop_the_build(self):
+    def test_only_traps_in_proved_code_stop_the_build(self):
         row = {"guest_pc": 0x1000, "function": "liba.so:0:caller", "ownership": "owned_packet",
                "transfer": "trap:SR_UNOWNED"}
-        self.assertEqual(untranslated_jumps([
+        self.assertEqual(untranslated_code([
             {**row, "ownership": "fallback_lookup_qualified"}, {**row, "transfer": "direct"},
-            {**row, "transfer": "trap:SR_UNSUPPORTED_INSTANCE"}]), [])
-        jumps = untranslated_jumps([row])
-        with self.assertRaisesRegex(InputError, "GAP: liba.so has 1 jumps.*0x1000 in caller"):
-            require_resolved_jumps("liba.so", jumps, code="GAP")
-        require_resolved_jumps("liba.so", jumps, code="GAP", accepted=("caller",))
+            {**row, "transfer": "template"}]), [])
+        self.assertEqual(len(untranslated_code([{**row, "transfer": "trap:SR_UNSUPPORTED_INSTANCE"}])), 1)
+        jumps = untranslated_code([row])
+        # ldr r3, [pc, #0x28] and vldr d0, [pc, #8] read their constants; ldr r3, [r1, #4] does not.
+        constants = loaded_constants([*(decode("A32", bytes.fromhex(raw), 0x1000) for raw in
+                                        ("28309fe5", "020b9fed", "043091e5")), "not an instruction", None])
+        self.assertEqual(constants, {0x1030, 0x1010, 0x1014})
+        self.assertEqual(untranslated_code([{**row, "guest_pc": 0x1030}], constants), [])
+        with self.assertRaisesRegex(InputError, "GAP: liba.so has 1 untranslated.*0x1000 in caller"):
+            require_translated_code("liba.so", jumps, code="GAP")
+        require_translated_code("liba.so", jumps, code="GAP", accepted=("caller",))
 
 
 if __name__ == "__main__":

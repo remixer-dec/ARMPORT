@@ -33,7 +33,7 @@ from elftools.elf.elffile import ELFFile
 
 from .errors import InputError, ToolchainError
 from .io import read_json, read_jsonl, stable_digest, tree_identity, write_json
-from .sr_code_coverage import require_complete, require_resolved_jumps
+from .sr_code_coverage import require_complete, require_translated_code
 from .sr_thunkgen import load_thunk_plan
 from .sr_product import (exports_translated_entries, image_guest_code, load_product_profile, profile_from_manifest,
                          product_link_order, render_android_product_config,
@@ -415,8 +415,10 @@ def render_library_tables(
         require_complete(image.source, {guest - image.guest_base for guest in entries},
                          code="SR_MODULE_DISPATCH_GAP", accepted=image.accepted_untranslated)
         if image.emit_dir is not None:
-            require_resolved_jumps(
-                image.name, read_json(image.emit_dir / "emit-summary.json").get("untranslated_jumps", ()),
+            emission = read_json(image.emit_dir / "emit-summary.json")
+            require_translated_code(
+                # Emissions from before instructions counted list only jumps.
+                image.name, emission.get("untranslated_code", emission.get("untranslated_jumps", ())),
                 code="SR_MODULE_DISPATCH_GAP", accepted=image.accepted_untranslated)
     table = [
         item

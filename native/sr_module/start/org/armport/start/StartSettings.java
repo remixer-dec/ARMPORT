@@ -42,6 +42,7 @@ public final class StartSettings extends Application {
             config = new JSONObject(new String(bytes, 0, length, "UTF-8"));
             display();
             apply(saved());
+            if (config.optBoolean("development")) PushedLibraries.load(this);
         } catch (Exception failure) {
             throw new IllegalStateException("start screen settings", failure);
         }

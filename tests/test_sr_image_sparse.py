@@ -186,7 +186,7 @@ class SparseImageTests(unittest.TestCase):
             (emit / "functions").mkdir()
             (emit / "function-table.json").write_text(json.dumps({"functions": []}))
             (emit / "entries.jsonl").write_text("")
-            (emit / "emit-summary.json").write_text(json.dumps({"untranslated_jumps": []}))
+            (emit / "emit-summary.json").write_text(json.dumps({"untranslated_code": []}))
             payloads = root / "tables"
             payloads.mkdir()
             library = ModuleLibrary("lib.so", emit, (ModuleImage("lib.so", srimg, source, BASE, emit, "omit"),))

@@ -55,7 +55,7 @@ from typing import Any, Final
 
 from .errors import InputError, ToolchainError
 from .io import sha256_files, stable_digest, write_json
-from .sr_code_coverage import untranslated_jumps
+from .sr_code_coverage import loaded_constants, untranslated_code
 from .sr_assembly import (
     _assemble_all,
     _attach_owner_host_ranges,
@@ -1238,7 +1238,8 @@ def emit_library(
         "fallback_lookup_pcs": sum(1 for record in map_records if record["ownership"] != "owned_packet"),
         "entries": Counter(entry["kind"] for entry in entries),
         "transfers": dict(sorted(counters.items())),
-        "untranslated_jumps": untranslated_jumps(map_records),
+        "untranslated_code": untranslated_code(
+            map_records, loaded_constants(pc.decoded for function in functions for pc in function.pcs)),
         "prepared_decode": decode_counts,
         "identity_scope": "pc-local-rewrites-before-cross-pc-lowering-v1",
         "template_internal_errors": {

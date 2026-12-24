@@ -26,7 +26,8 @@ from .extract_elf import (
 from .extract_function import _extract_function
 from .extract_instructions import _a32_immediate_control_target
 from .extract_models import _DecodeRejected, _Symbol
-from .sr_address_taken_entries import pic_pointer_escapes
+from .extract_isa import starts_a32_function
+from .sr_address_taken_entries import CORE_REGISTERS, formed_pointers, pic_pointer_escapes
 from .sr_program import INDIRECT_CALL_KINDS
 
 
@@ -155,6 +156,14 @@ class CallbackRecoveryIndex:
         for proof in pic_pointer_escapes(pcs, self.read_word, indirect):
             self.escapes.setdefault(proof['pointer'], []).append(
                 dict(proof, caller=packet['function_id']))
+        if mode == 'arm':
+            rows = ((pc.rva, int.from_bytes(pc.encoding, 'little'),
+                     [CORE_REGISTERS[name] for name in row.get('registers_written', ()) if name in CORE_REGISTERS])
+                    for pc, row in zip(pcs, packet['instructions']))
+            for pointer, at in formed_pointers(rows, self.read_word).items():
+                if pointer not in self.escapes and starts_a32_function(self.read_word(pointer) or 0):
+                    self.escapes[pointer] = [dict(pointer=pointer, escape_pc=at, escape_kind='formed',
+                                                  caller=packet['function_id'])]
 
     def _add_branches(self, packet, pcs, start, size):
         """Record the calls and proved tail branches that leave this function."""

@@ -153,6 +153,17 @@ SR_API uint32_t eglGetConfigs(void *display, void **configs, int32_t capacity, i
     return 1;
 }
 
+struct test_window_buffer { int32_t width, height, stride, format; void *bits; uint32_t reserved[6]; };
+static uint16_t test_pixels[2 * 4];
+static int test_window_format = 4, test_window_posts;
+SR_API int32_t ANativeWindow_lock(void *window, struct test_window_buffer *buffer, int32_t *bounds) {
+    if (window == NULL) return -1;
+    *buffer = (struct test_window_buffer){3, 2, 4, test_window_format, test_pixels, {0}};
+    if (bounds != NULL) bounds[2] = 3;
+    return 0;
+}
+SR_API int32_t ANativeWindow_unlockAndPost(void *window) { ++test_window_posts; return window == NULL; }
+
 static struct sr_marshal_frame frame(void) {
     struct sr_marshal_frame value;
     memset(&value, 0, sizeof(value));
@@ -429,6 +440,36 @@ static int test_callbacks_stdio_egl_and_multibyte(void) {
     f = frame(); f.core[0] = 0x4330; f.core[1] = 'B'; f.core[2] = 0x4320;
     sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_WCRTOMB);
     CHECK(f.status == 0 && f.result[0] == 1 && memory[0x4330] == 'B');
+    return 0;
+}
+
+/* The game draws into a copy of the window's pixels and posting stores it. */
+static int test_window_pixels(void) {
+    int window_object;
+    uint32_t window = sr_marshal_handle_create(&window_object, SR_HANDLE_ANATIVE_WINDOW, SR_LIFETIME_BORROWED);
+    test_pixels[5] = 0x1234;
+    for (unsigned frames = 1; frames <= 6; ++frames) {
+        struct sr_marshal_frame f = frame();
+        f.core[0] = window; f.core[1] = 0x4500; f.core[2] = 0x4540;
+        sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_ANATIVEWINDOW_LOCK);
+        CHECK(f.status == 0 && f.result[0] == 0 && get_u32(0x4500) == 3 && get_u32(0x4504) == 2);
+        CHECK(get_u32(0x4508) == 4 && get_u32(0x450c) == 4 && get_u32(0x4548) == 3);
+        uint16_t *pixels = (uint16_t *)(memory + get_u32(0x4510));
+        CHECK(pixels[5] == (frames == 1 ? 0x1234 : frames - 1));
+        pixels[5] = (uint16_t)frames; CHECK(test_pixels[5] != frames);
+        f = frame(); f.core[0] = window;
+        sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_ANATIVEWINDOW_UNLOCK_AND_POST);
+        CHECK(f.status == 0 && f.result[0] == 0 && test_pixels[5] == frames && test_window_posts == (int)frames);
+    }
+    /* An unknown pixel format is an ordinary failure and leaves nothing locked. */
+    test_window_format = 0x7fff;
+    struct sr_marshal_frame f = frame(); f.core[0] = window; f.core[1] = 0x4500;
+    sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_ANATIVEWINDOW_LOCK);
+    CHECK(f.status == 0 && (int32_t)f.result[0] < 0 && test_window_posts == 7);
+    test_window_format = 4;
+    f = frame(); f.core[0] = 0; f.core[1] = 0x4500;
+    sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_ANATIVEWINDOW_LOCK);
+    CHECK(f.status == SR_TRAP_HANDLE_INVALID);
     return 0;
 }
 
@@ -1030,6 +1071,7 @@ int main(void) {
     CHECK(test_netdb_graphs() == 0);
     CHECK(test_vector_and_message_io() == 0);
     CHECK(test_callbacks_stdio_egl_and_multibyte() == 0);
+    CHECK(test_window_pixels() == 0);
     CHECK(test_width_results() == 0);
 #ifdef SR_TEST_GL_OWNED_DISPATCH
     CHECK(test_gl_owned_dispatch() == 0);

@@ -11,7 +11,8 @@ import multiprocessing
 from capstone import CS_GRP_CALL, CS_GRP_JUMP
 from capstone import arm
 
-from .sr_address_taken_entries import decode_a32, pic_pointer_escapes
+from .sr_address_taken_entries import (CAPSTONE_CORE, decode_a32, formed_pointers, names_a_function,
+                                       pic_pointer_escapes)
 
 # AAPCS core-register positions for callback-bearing C interfaces.
 CALLBACK_ARGUMENTS = {
@@ -98,14 +99,18 @@ _SCAN = None
 def _scan_functions(bounds):
     """Return callback and escape rows for one slice of the bound functions."""
     functions, imports, read_word = _SCAN
-    proofs, escapes = [], []
+    proofs, escapes, formed = [], [], {}
     for function in functions[slice(*bounds)]:
         instructions = decode_a32(function.pcs)
         proofs.extend(callback_arguments(function.pcs, imports, read_word,
                                          instructions=instructions))
         escapes.extend(pic_pointer_escapes(function.pcs, read_word,
                        getattr(function, 'indirect_call_idioms', ()), instructions=instructions))
-    return proofs, escapes
+        words = {pc.rva: int.from_bytes(pc.encoding, 'little') for pc in function.pcs if pc.isa == 'A32'}
+        formed.update(formed_pointers(
+            ((address, words[address], [CAPSTONE_CORE[r] for r in ins.regs_access()[1] if r in CAPSTONE_CORE])
+             for address, ins in sorted(instructions.items())), read_word))
+    return proofs, escapes, formed
 
 
 def _scan_all(functions, imports, read_word, workers):
@@ -122,8 +127,9 @@ def _scan_all(functions, imports, read_word, workers):
                 results = list(pool.imap(_scan_functions, chunks))
     finally:
         _SCAN = None
-    return ([row for proofs, _ in results for row in proofs],
-            [row for _, escapes in results for row in escapes])
+    return ([row for proofs, _, _ in results for row in proofs],
+            [row for _, escapes, _ in results for row in escapes],
+            {address: at for _, _, formed in results for address, at in formed.items()})
 
 
 def bind_callback_entries(functions, imports, sections, *, executable_sections=None,
@@ -140,7 +146,7 @@ def bind_callback_entries(functions, imports, sections, *, executable_sections=N
             if offset >= 0 and offset + 4 <= len(data) and not address % 4:
                 return int.from_bytes(data[offset:offset+4], 'little')
         return None
-    proofs, escapes = _scan_all(functions, imports, read_word, workers)
+    proofs, escapes, formed = _scan_all(functions, imports, read_word, workers)
     for row in proofs:
         pointer = row['pointer']
         address, mode = pointer & ~1, 'thumb' if pointer & 1 else 'arm'
@@ -183,4 +189,14 @@ def bind_callback_entries(functions, imports, sections, *, executable_sections=N
         if not any(rva == address and isa == mode for rva, isa, _ in owner.entries):
             owner.entries.append((address, mode, 'address_taken_entry'))
     proofs.extend(escapes)
+    # Code that only a pointer reaches can lie inside the extent of the
+    # function before it. Calling it still needs an entry of its own.
+    for address in sorted(formed):
+        matches = owners.get(address, ())
+        if len(matches) != 1 or matches[0][1].isa != 'A32' or address % 4:
+            continue
+        owner = matches[0][0]
+        if (names_a_function(read_word(address) or 0, read_word(address - 4) or 0)
+                and not any(rva == address for rva, _, _ in owner.entries)):
+            owner.entries.append((address, 'arm', 'address_taken_entry'))
     return proofs

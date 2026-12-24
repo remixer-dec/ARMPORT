@@ -66,12 +66,14 @@ static void *env_ref = &host_env, *vm_ref = &host_vm;
 #define ENV (&host_env)
 #define VM (&host_vm)
 static int app_class, self_object, string_object, static_method, static_field, int_array;
+static int reflected_method, reflected_constructor, reflected_field, constructor_class, constructor_method;
+static int method_types, constructor_types, class_of_member;
 static int32_t static_int = 41, array_values[4] = {1, 2, 3, 4};
 static uint8_t direct_bytes[8] = {9, 9, 9, 9, 9, 9, 9, 9};
 static int direct_buffer;
 static const char *registered_name, *registered_signature;
 static void *registered_pointer;
-static unsigned globals, global_deletes, set_regions;
+static unsigned globals, global_deletes, set_regions, bad_ranges;
 static int32_t static_call_argument;
 
 static int32_t vm_get_env(void *vm, void **env, int32_t version) {
@@ -86,11 +88,14 @@ static void *env_new_local(void *env, void *object) { (void)env; return object; 
 static void *env_find_class(void *env, const char *name) {
     (void)env;
     if (strcmp(name, "example/App") == 0) return &app_class;
+    if (strcmp(name, "java/lang/reflect/Constructor") == 0) return &constructor_class;
     if (strcmp(name, "[I") == 0) return &int_array + 1;  /* the [I class */
     return NULL;
 }
 static uint8_t env_instance_of(void *env, void *object, void *clazz) {
-    (void)env; return object == &int_array && clazz == &int_array + 1;
+    (void)env;
+    return clazz == &constructor_class ? object == &reflected_constructor :
+        object == &int_array && clazz == &int_array + 1;
 }
 static uint8_t env_same(void *env, void *a, void *b) { (void)env; return a == b; }
 static void env_clear(void *env) { (void)env; }
@@ -119,7 +124,7 @@ static void *env_static_field_id(void *env, void *clazz, const char *name, const
         &static_field : NULL;
 }
 static int32_t env_get_static_int(void *env, void *clazz, void *field) {
-    if (env != ENV || clazz != &app_class || field != &static_field) abort();
+    if (env != ENV || (clazz != &app_class && clazz != NULL) || field != &static_field) abort();
     return static_int;
 }
 static void env_set_static_int(void *env, void *clazz, void *field, int32_t value) {
@@ -127,7 +132,9 @@ static void env_set_static_int(void *env, void *clazz, void *field, int32_t valu
     static_int = value;
 }
 static void *env_new_int_array(void *env, int32_t length) { (void)env; return length == 4 ? &int_array : NULL; }
-static int32_t env_array_length(void *env, void *array) { (void)env; return array == &int_array ? 4 : -1; }
+static int32_t env_array_length(void *env, void *array) { (void)env; 
+    return array == &int_array ? 4 : array == &method_types ? 2 : array == &constructor_types ? 1 : -1;
+}
 static void env_get_int_region(void *env, void *array, int32_t start, int32_t count, int32_t *buffer) {
     if (env != ENV || array != &int_array || start != 0 || count != 4) abort();
     memcpy(buffer, array_values, sizeof(array_values));
@@ -139,6 +146,56 @@ static void env_set_int_region(void *env, void *array, int32_t start, int32_t co
 }
 static void *env_direct_address(void *env, void *buffer) {
     (void)env; return buffer == &direct_buffer ? direct_bytes : NULL;
+}
+/* Reflected members: boolean check(int, String) with static_method's ID, the
+ * constructor (long), and static int count. */
+static const char *const type_names[] = {"boolean", "int", "java.lang.String", "long"};
+static int member_ids[6];
+static const char *const member_names[] = {"getName", "getType", "getModifiers", "getReturnType",
+                                           "getParameterTypes"};
+static unsigned open_names;
+static void *env_object_class(void *env, void *object) { (void)env; (void)object; return &class_of_member; }
+static void *env_member_method(void *env, void *clazz, const char *name, const char *signature) {
+    (void)env; (void)signature;
+    if (clazz != &class_of_member) abort();
+    for (unsigned i = 0; i < 5; ++i) if (strcmp(name, member_names[i]) == 0) return &member_ids[i];
+    abort();
+}
+static void *env_call_object_a(void *env, void *object, void *method, const uint64_t *values) {
+    (void)env; (void)values;
+    if (method == &member_ids[0]) return object;  /* a type's name is the type itself here */
+    if (method == &member_ids[1] && object == &reflected_field) return (void *)&type_names[1];
+    if (method == &member_ids[3] && object == &reflected_method) return (void *)&type_names[0];
+    if (method == &member_ids[4])
+        return object == &reflected_method ? &method_types : &constructor_types;
+    abort();
+}
+static int32_t env_call_int_a(void *env, void *object, void *method, const uint64_t *values) {
+    (void)env; (void)values;
+    if (object != &reflected_field || method != &member_ids[2]) abort();
+    return 9;  /* public static */
+}
+static const char *env_text(void *env, void *string, uint8_t *copy) {
+    (void)env; (void)copy; ++open_names; return *(const char *const *)string;
+}
+static void env_release_text(void *env, void *string, const char *text) {
+    (void)env; if (text != *(const char *const *)string) abort();
+    --open_names;
+}
+static void *env_types_element(void *env, void *types, int32_t index) {
+    (void)env;
+    return (void *)(types == &constructor_types ? &type_names[3] : &type_names[1 + index]);
+}
+static void *env_from_reflected(void *env, void *member) {
+    (void)env;
+    return member == &reflected_method ? (void *)&static_method :
+        member == &reflected_constructor ? (void *)&constructor_method : (void *)&static_field;
+}
+static int32_t env_text_length(void *env, void *string) { (void)env; (void)string; return 7; }
+static void env_text_region(void *env, void *string, int32_t start, int32_t count, uint16_t *buffer) {
+    (void)env; (void)string;
+    if (start < 0 || count < 0 || start + count > 7) { ++bad_ranges; return; }
+    for (int32_t i = 0; i < count; ++i) buffer[i] = (uint16_t)("boolean"[start + i]);
 }
 static int64_t env_direct_capacity(void *env, void *buffer) {
     (void)env; return buffer == &direct_buffer ? 8 : -1;
@@ -238,6 +295,29 @@ static int guest_add(struct sr_guest_call *call) {
     GUEST_CHECK(status == 0 && address != 0 && window[address] == 9);
     window[address + 1] = 77;
     GUEST_CHECK(jni(230, direct, 0, 0, 0, &status) == address && direct_bytes[1] == 9);
+    /* FromReflectedMethod/Field: the same IDs as a lookup by descriptor. */
+    uint32_t member = sr_marshal_handle_create(&reflected_method, SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
+    uint32_t reflected = jni(7, member, 0, 0, 0, &status);
+    GUEST_CHECK(status == 0 && reflected != 0);
+    put32(0x70a00, 8); put32(0x70a08, 0);
+    GUEST_CHECK(jni(119, clazz, reflected, 0x70a00, 0, &status) == 1 && status == 0 && static_call_argument == 8);
+    member = sr_marshal_handle_create(&reflected_constructor, SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
+    GUEST_CHECK(jni(7, member, 0, 0, 0, &status) != 0 && status == 0);
+    member = sr_marshal_handle_create(&reflected_field, SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
+    GUEST_CHECK(jni(8, member, 0, 0, 0, &status) == field && status == 0 && open_names == 0);
+    /* Android ignores the class of a static call, also when it was released. */
+    GUEST_CHECK(jni(150, 0, field, 0, 0, &status) == 42 && status == 0);
+    /* What Android answers with null, zero or an exception never stops the game. */
+    GUEST_CHECK(jni(167, 0, 0, 0, 0, &status) == 0 && status == 0);
+    GUEST_CHECK(jni(5, 0, 0, 0, 0, &status) == 0 && status == 0);
+    GUEST_CHECK(jni(232, 0, 0, 0, 0, &status) == 0 && status == 0);
+    GUEST_CHECK(jni(215, clazz, 0, 0, 0, &status) == 0 && status == 0);
+    uint32_t text = sr_marshal_handle_create(&string_object, SR_HANDLE_JSTRING, SR_LIFETIME_JNI_LOCAL);
+    put32(0x70b00, 0x70c00); jni(220, text, 1, 3, 0x70b00, &status);
+    GUEST_CHECK(status == 0 && memcmp(window + 0x70c00, "o\0o\0l\0\0", 7) == 0);
+    jni(220, text, 5, 3, 0x70b00, &status); GUEST_CHECK(status == 0 && bad_ranges == 1);
+    put32(0x70b00, 0); jni(220, text, 7, 0, 0x70b00, &status); GUEST_CHECK(status == 0);
+    jni(220, text, 0, 7, 0x70b00, &status); GUEST_CHECK(status == SR_TRAP_HANDLE_INVALID);
     uint64_t sum = (uint64_t)stack[0] + ((uint64_t)stack[1] << 32) + (uint64_t)(int64_t)(int32_t)call->arguments[2];
     call->result[0] = (uint32_t)sum;
     call->result[1] = (uint32_t)(sum >> 32);
@@ -260,6 +340,13 @@ int main(void) {
     window = calloc(1, WINDOW_SIZE);
     if (window == NULL) return 1;
     (void)env_ref; (void)vm_ref;
+    env_table[7] = env_table[8] = (void *)env_from_reflected; env_table[5] = (void *)env_clear;
+    env_table[31] = (void *)env_object_class; env_table[33] = (void *)env_member_method;
+    env_table[36] = (void *)env_call_object_a; env_table[51] = (void *)env_call_int_a;
+    env_table[164] = (void *)env_text_length; env_table[167] = (void *)env_find_class;
+    env_table[169] = (void *)env_text; env_table[170] = (void *)env_release_text;
+    env_table[173] = (void *)env_types_element; env_table[220] = (void *)env_text_region;
+    env_table[232] = (void *)env_text_length;
     vm_table[6] = (void *)vm_get_env;
     env_table[6] = (void *)env_find_class; env_table[17] = (void *)env_clear;
     env_table[21] = (void *)env_new_global; env_table[22] = (void *)env_delete_global;

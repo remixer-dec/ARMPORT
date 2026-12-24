@@ -8,7 +8,7 @@ from typing import Any, Final
 from .errors import InputError
 from .sr_contract import get_sr_contract
 from .sr_decode import UnsupportedEncoding
-from .sr_program import _Function, _Resolver
+from .sr_program import _Function, _Pc, _Resolver
 from .sr_template_core import TemplateContext, TemplateInstance
 from .sr_templates_ctl import ControlUnsupported, control_template
 
@@ -25,6 +25,112 @@ def require_current_frame_policy(summary: Mapping[str, Any]) -> None:
 # Guest symbols lowered inline by the caller (contract returns_twice); the
 # value is the signal-mask flag bionic passes for the alias, None = keep r1.
 _SETJMP_MASK: Final = {"sigsetjmp": None, "setjmp": 1, "_setjmp": 0}
+
+
+def _stack_change(pc: _Pc) -> int:
+    """Bytes a push, pop or SP adjustment adds to SP, 0 for any other instruction."""
+    raw = int.from_bytes(pc.encoding, "little")
+    if pc.isa == "A32":
+        if raw & 0x0FFF0000 in (0x092D0000, 0x08BD0000):
+            size = 4 * (raw & 0xFFFF).bit_count()
+            return size if raw & 0x0FFF0000 == 0x08BD0000 else -size
+        if raw & 0x0FFF0FFF in (0x052D0004, 0x049D0004):
+            return 4 if raw & 0x0FFF0FFF == 0x049D0004 else -4
+        if raw & 0x0FFFF000 in (0x028DD000, 0x024DD000):
+            turn = 2 * (raw >> 8 & 15)
+            value = ((raw & 0xFF) >> turn | (raw & 0xFF) << (32 - turn)) & 0xFFFF_FFFF
+            return value if raw & 0x0FFFF000 == 0x028DD000 else -value
+        return 0
+    if len(pc.encoding) == 2:
+        if raw & 0xF600 == 0xB400:
+            size = 4 * (raw & 0x1FF).bit_count()
+            return size if raw & 0x0800 else -size
+        if raw & 0xFF00 == 0xB000:
+            return -4 * (raw & 0x7F) if raw & 0x80 else 4 * (raw & 0x7F)
+        return 0
+    first, second = raw & 0xFFFF, raw >> 16
+    if first in (0xE92D, 0xE8BD):
+        size = 4 * second.bit_count()
+        return size if first == 0xE8BD else -size
+    return 0
+
+
+def _pops_pc(pc: _Pc) -> bool:
+    raw = int.from_bytes(pc.encoding, "little")
+    if pc.isa == "A32":
+        return raw & 0x0FFF8000 == 0x08BD8000 or raw & 0x0FFFFFFF == 0x049DF004
+    if len(pc.encoding) == 2:
+        return raw & 0xFF00 == 0xBD00
+    return raw & 0xFFFF == 0xE8BD and bool(raw >> 31)
+
+
+def _runs_from(target: int, by_rva: Mapping[int, _Pc],
+               flow: Mapping[int, tuple[int | None, bool]]) -> tuple[set[int], bool]:
+    """The PCs a called fragment runs in this owner, and whether it returns past its caller.
+
+    A fragment that pops its caller's frame and return address ends the
+    caller's activation too. ``flow`` maps each control PC to its target in
+    this owner, or None, and to whether the next PC can follow it.
+    """
+    pending, seen, past = [(target, 0)], set(), False
+    while pending and len(seen) < 65536:
+        rva, height = pending.pop()
+        pc = by_rva.get(rva)
+        if pc is None or (rva, height) in seen:
+            continue
+        seen.add((rva, height))
+        after = height + _stack_change(pc)
+        if not _pops_pc(pc):
+            height = after
+        elif after > 0:
+            past = True
+        jump, follows = flow.get(rva, (None, True))
+        if jump is not None:
+            pending.append((jump, height))
+        if follows:
+            pending.append((rva + pc.size, height))
+    return {rva for rva, _height in seen}, past
+
+
+def _detached_code(resolver: _Resolver, function: _Function) -> set[int]:
+    """PCs no proved path reaches that never run while a private call is active.
+
+    Extraction proves no exits for such code, which would reject its whole
+    owner. It leaves through ordinary checks, so an owner whose helpers return
+    past their caller can still use private records. Other owners stay
+    rejected: ordinary frames are right for them.
+    """
+    unproved = {pc.rva for pc in function.pcs if pc.ownership != 'owned_packet'}
+    if not unproved:
+        return set()
+    by_rva = {pc.rva: pc for pc in function.pcs}
+    flow: dict[int, tuple[int | None, bool]] = {}
+    calls: dict[int, bool] = {}  # target -> called by proved code; the rest may be data
+    for pc in function.pcs:
+        guest = resolver.guest(pc.rva)
+        instance = TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {})
+        try:
+            context = TemplateContext(guest, get_sr_contract(), guest_pc=guest, decoded=pc.decoded)
+            if context.decode(instance).control is None:
+                continue
+            template = control_template(instance, context)
+        except (UnsupportedEncoding, ControlUnsupported):
+            flow[pc.rva] = (None, False)
+            continue
+        target = None
+        if template.static_target is not None:
+            target = ((template.static_target & ~1) - resolver.library.image_base) & 0xffffffff
+            target = target if target in by_rva else None
+        is_call = template.links or pc.rva in function.call_branches or pc.rva in function.indirect_call_idioms
+        if is_call and target is not None and target not in resolver.entries:
+            calls[target] = calls.get(target, False) or pc.rva not in unproved
+        flow[pc.rva] = (None if is_call else target, is_call or template.condition is not None)
+    active, past = set(), False
+    for target, proved in calls.items():
+        reached, returns_past = _runs_from(target, by_rva, flow)
+        active |= reached
+        past |= proved and returns_past
+    return unproved - active if past else set()
 
 
 def local_subroutine_targets(resolver: _Resolver, function: _Function, *,
@@ -46,6 +152,7 @@ def local_subroutine_targets(resolver: _Resolver, function: _Function, *,
     if function.catch_owner or function.terminal_indirect:
         return reject('catch_or_restore_frame',function)
     targets = set()
+    detached = _detached_code(resolver, function)
     contract = get_sr_contract()
     pending, visited = [function], set()
     while pending:
@@ -66,10 +173,14 @@ def local_subroutine_targets(resolver: _Resolver, function: _Function, *,
                     continue
                 template = control_template(instance, context)
             except (UnsupportedEncoding, ControlUnsupported):
+                if current is function and pc.rva in detached:
+                    continue
                 return reject('unsupported_control',current,pc.rva)
             if template.elided and pc.rva + pc.size in labels:
                 continue
             is_call = template.links or pc.rva in current.call_branches or pc.rva in current.indirect_call_idioms
+            if current is function and pc.rva in detached and not is_call:
+                continue
             if template.static_target is not None:
                 target = ((template.static_target & ~1) - resolver.library.image_base) & 0xffffffff
                 isa = resolver.pc_isa.get(target)

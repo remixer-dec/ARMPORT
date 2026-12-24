@@ -67,6 +67,9 @@ RESIDUAL_MNEMONICS: Final = ("fldmiax", "fstmiax", "it", "movs", "nop", "udf", *
 # excluded: an unimplemented translator form is not an architectural fault.
 _ABSENT_COPROCESSORS: Final = frozenset({0, 1})
 SR_GUEST_UNDEFINED_BRK: Final = 0x8021
+# The ARMv6 barriers, MCR p15, 0, Rt, c7, CRm, opc2 (keyed by CRm and opc2),
+# which code built for ARMv6 still uses on ARMv7.
+_CP15_BARRIERS: Final = {(10, 5): "dmb sy", (10, 4): "dsb sy", (5, 4): "isb sy"}
 
 _INVERSE: Final = {
     "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs", "mi": "pl", "pl": "mi",
@@ -426,6 +429,8 @@ def emit_residual(instance: TemplateInstance, context: TemplateContext) -> Templ
             result = TemplateResult(lines=("nop",))
         elif decoded.mnemonic == "mov" and decoded.setflags:
             result = _residual_movs(decoded)
+        elif decoded.mnemonic == "mcr" and (barrier := _cp15_barrier(decoded)):
+            result = TemplateResult(lines=(barrier,), memory_effects=frozenset({"barrier"}))
         elif decoded.mnemonic in {"fldmiax", "fstmiax"}:
             result = _residual_fldmx(decoded, context)
         else:
@@ -433,6 +438,13 @@ def emit_residual(instance: TemplateInstance, context: TemplateContext) -> Templ
     except ControlUnsupported:
         return emit_unsupported_trap(instance, context)
     return wrap_condition_skip(result, condition, context)
+
+
+def _cp15_barrier(decoded: Decoded) -> str | None:
+    fields = dict(decoded.operands[0].fields)  # type: ignore[union-attr]
+    if (fields["coproc"], fields["opc1"], fields["crn"]) != (15, 0, 7) or fields["rt"] == 15:
+        return None
+    return _CP15_BARRIERS.get((fields["crm"], fields["opc2"]))
 
 
 def _residual_movs(decoded: Decoded) -> TemplateResult:

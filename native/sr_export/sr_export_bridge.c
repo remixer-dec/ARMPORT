@@ -175,11 +175,6 @@ struct sr_d5_activity_state {
     uint32_t guest_activity;
     uint32_t guest_callbacks;
     uint32_t allocation;
-    uint32_t jni_allocation;
-    uint32_t guest_env;
-    uint32_t guest_vm;
-    struct sr_d5_jni_slot jni_slots[SR_JNI_TABLE_SLOTS + SR_JAVA_VM_TABLE_SLOTS];
-    uint32_t jni_slot_count;
     uint32_t clazz_handle;
     uint32_t asset_handle;
     uint32_t window_handle;
@@ -217,20 +212,26 @@ int sr_rt_export_activity_wait_created(uint32_t guest_activity) {
     return waited;
 }
 
+/* Android has one JavaVM per process and game code keeps its pointers in
+ * globals, so every entry hands out the same JavaVM and JNIEnv. They are
+ * published once and never freed; calls use the calling thread's own env. */
+static struct {
+    void *vm;
+    uint32_t guest_env, guest_vm;
+    int ready, bound;
+} sr_d5_process;
+static pthread_mutex_t sr_d5_process_lock = PTHREAD_MUTEX_INITIALIZER;
+
 struct sr_d5_jni_state {
     void *env;
     void *vm;
-    uint32_t guest_env;
-    uint32_t guest_vm;
-    uint32_t allocation;
     uint32_t direct_token;
     uint32_t direct_guest;
     unsigned attached;
 };
 
 static _Thread_local struct sr_d5_jni_state sr_d5_jni;
-static int sr_d5_jni_prepare(void *, const struct sr_d5_jni_slot *, uint32_t,
-                             uint32_t *, uint32_t *);
+static int sr_d5_jni_prepare(void *, const struct sr_d5_jni_slot *, uint32_t);
 
 static void sr_d5_fail(void) {
     abort();
@@ -352,8 +353,8 @@ static int sr_d5_activity_guest_copy(struct sr_d5_activity_state *state) {
     if ((activity->clazz != NULL && state->clazz_handle == 0) ||
         (activity->asset_manager != NULL && state->asset_handle == 0)) return ENOMEM;
     sr_d5_put32(guest, 0, state->guest_callbacks);
-    sr_d5_put32(guest, 4, state->guest_vm);
-    sr_d5_put32(guest, 8, state->guest_env);
+    sr_d5_put32(guest, 4, sr_d5_process.guest_vm);
+    sr_d5_put32(guest, 8, sr_d5_process.guest_env);
     sr_d5_put32(guest, 12, state->clazz_handle);
     sr_d5_put32(guest, 24, (uint32_t)activity->sdk_version);
     sr_d5_put32(guest, 28, sr_d5_host_guest_pointer(activity->instance));
@@ -432,9 +433,7 @@ static int sr_d5_activity_invoke(struct sr_d5_activity_state *state,
     if (target == 0) return 0;
     uint32_t arguments[4] = {state->guest_activity, argument, 0, 0};
     struct sr_d5_jni_state previous = sr_d5_jni;
-    sr_d5_jni = (struct sr_d5_jni_state){.env = state->host->env,
-        .vm = state->host->vm,
-        .guest_env = state->guest_env, .guest_vm = state->guest_vm};
+    sr_d5_jni = (struct sr_d5_jni_state){.env = state->host->env, .vm = state->host->vm};
     sr_marshal_local_frame_push();
     int status = sr_d5_call_target(state->tables, target, arguments, result);
 #if defined(__ANDROID__)
@@ -486,7 +485,6 @@ static void sr_d5_callback_simple(struct sr_d5_host_activity *activity, unsigned
             (void)sr_marshal_handle_release(state->window_handle, SR_HANDLE_ANATIVE_WINDOW);
         if (state->queue_handle != 0)
             (void)sr_marshal_handle_release(state->queue_handle, SR_HANDLE_AINPUT_QUEUE);
-        if (state->jni_allocation != 0) sr_rt_heap_free(state->jni_allocation);
         (void)sr_marshal_handle_release(state->clazz_handle, SR_HANDLE_JOBJECT);
         (void)sr_marshal_handle_release(state->asset_handle, SR_HANDLE_AASSET_MANAGER);
         sr_rt_heap_free(state->allocation);
@@ -558,14 +556,7 @@ void sr_rt_export_activity_jni(const struct sr_runtime_tables *tables,
     struct sr_d5_jni_state previous = sr_d5_jni;
     if (state == NULL || slot_count > SR_JNI_TABLE_SLOTS + SR_JAVA_VM_TABLE_SLOTS ||
         (slot_count != 0 && slots == NULL)) sr_d5_fail();
-    if (slot_count != 0) memcpy(state->jni_slots, slots, slot_count * sizeof(*slots));
-    state->jni_slot_count = slot_count;
-    if (sr_d5_jni_prepare(activity->env, slots, slot_count,
-                          &state->jni_allocation, &state->guest_env) != 0) sr_d5_fail();
-    state->guest_vm = sr_d5_jni.guest_vm;
-    /* Activity-owned table memory lasts until onDestroy. It is not a worker
-       attachment allocation and must not be freed by a nested VM call. */
-    sr_d5_jni.allocation = 0;
+    if (sr_d5_jni_prepare(activity->env, slots, slot_count) != 0) sr_d5_fail();
     if (sr_d5_activity_guest_copy(state) != 0) sr_d5_fail();
     pthread_mutex_lock(&sr_d5_activity_lock);
     state->creator = pthread_self();
@@ -661,8 +652,7 @@ static void *sr_d5_jni_resolve(uint32_t token,
 }
 
 static int sr_d5_jni_prepare(void *env, const struct sr_d5_jni_slot *slots,
-                             uint32_t slot_count, uint32_t *allocation,
-                             uint32_t *env_object) {
+                             uint32_t slot_count) {
     void *vm = NULL;
     int32_t (*get_vm)(void *, void **) = sr_d5_jni_function(env, 219);
     if (get_vm == NULL || get_vm(env, &vm) != 0 || vm == NULL) return EINVAL;
@@ -679,21 +669,35 @@ static int sr_d5_jni_prepare(void *env, const struct sr_d5_jni_slot *slots,
             vm_slots[slot - 256] = slots[index].guest_address;
         } else return EINVAL;
     }
-    *allocation = sr_rt_heap_malloc(SR_D5_JNI_BYTES);
-    if (*allocation == 0) return ENOMEM;
-    struct sr_jni_guest_table_layout layout;
-    int status = sr_marshal_jni_tables(sr_d5_window() + *allocation,
-                                       SR_D5_JNI_BYTES, *allocation,
-                                       env_slots, vm_slots, &layout);
-    if (status != 0) {
-        sr_rt_heap_free(*allocation);
-        *allocation = 0;
-        return status;
+    int status = 0;
+    pthread_mutex_lock(&sr_d5_process_lock);
+    if (!sr_d5_process.ready) {
+        uint32_t allocation = sr_rt_heap_malloc(SR_D5_JNI_BYTES);
+        struct sr_jni_guest_table_layout layout;
+        status = allocation == 0 ? ENOMEM :
+            sr_marshal_jni_tables(sr_d5_window() + allocation, SR_D5_JNI_BYTES, allocation,
+                                  env_slots, vm_slots, &layout);
+        if (status == 0) {
+            sr_d5_process.vm = vm;
+            sr_d5_process.guest_env = layout.env_object;
+            sr_d5_process.guest_vm = layout.vm_object;
+            __atomic_store_n(&sr_d5_process.ready, 1, __ATOMIC_RELEASE);
+        } else if (allocation != 0) sr_rt_heap_free(allocation);
+    } else {
+        /* A library built with more JNI functions than the first one adds them. */
+        uint8_t *window = sr_d5_window();
+        uint8_t *env_table = window + sr_d5_get32(window + sr_d5_process.guest_env, 0);
+        uint8_t *vm_table = window + sr_d5_get32(window + sr_d5_process.guest_vm, 0);
+        for (uint32_t slot = 0; slot < SR_JNI_TABLE_SLOTS; ++slot)
+            if (env_slots[slot] != 0 && sr_d5_get32(env_table, 4U * slot) == 0)
+                sr_d5_put32(env_table, 4U * slot, env_slots[slot]);
+        for (uint32_t slot = 0; slot < SR_JAVA_VM_TABLE_SLOTS; ++slot)
+            if (vm_slots[slot] != 0 && sr_d5_get32(vm_table, 4U * slot) == 0)
+                sr_d5_put32(vm_table, 4U * slot, vm_slots[slot]);
     }
-    sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = vm, .guest_env = layout.env_object,
-        .guest_vm = layout.vm_object, .allocation = *allocation};
-    *env_object = layout.env_object;
-    return 0;
+    pthread_mutex_unlock(&sr_d5_process_lock);
+    if (status == 0) sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = vm};
+    return status;
 }
 
 int32_t sr_rt_export_jni(const struct sr_runtime_tables *tables,
@@ -704,15 +708,13 @@ int32_t sr_rt_export_jni(const struct sr_runtime_tables *tables,
     if (sr_rt_enter(tables) != 0) return -1;
     struct sr_d5_jni_state previous = sr_d5_jni;
     sr_marshal_local_frame_push();
-    uint32_t jni_allocation = 0, guest_env = 0;
     void *direct_host = NULL;
     uint32_t direct_guest = 0;
     size_t direct_size = 0;
     uint32_t self = sr_marshal_handle_create(
         object, SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
     if (object != NULL && self == 0) goto failure;
-    if (sr_d5_jni_prepare(env, slots, slot_count, &jni_allocation, &guest_env) != 0)
-        goto failure;
+    if (sr_d5_jni_prepare(env, slots, slot_count) != 0) goto failure;
     uint32_t third = (uint32_t)value;
     if (kind == SR_D5_JNI_PROCESS) {
         void *buffer = (void *)value;
@@ -742,21 +744,19 @@ int32_t sr_rt_export_jni(const struct sr_runtime_tables *tables,
         }
     }
     {
-        uint32_t arguments[4] = {guest_env, self, third, 0};
+        uint32_t arguments[4] = {sr_d5_process.guest_env, self, third, 0};
         uint32_t result[2] = {0, 0};
         int status = sr_d5_call(tables, target_rva, arguments, result);
         if (status != 0) goto failure;
         if (direct_size != 0)
             memcpy(direct_host, sr_d5_window() + direct_guest, direct_size);
         if (direct_guest != 0) sr_rt_heap_free(direct_guest);
-        sr_rt_heap_free(jni_allocation);
         sr_d5_jni = previous;
         sr_marshal_local_frame_pop();
         return (int32_t)result[0];
     }
 failure:
     if (direct_guest != 0) sr_rt_heap_free(direct_guest);
-    if (jni_allocation != 0) sr_rt_heap_free(jni_allocation);
     sr_d5_jni = previous;
     sr_marshal_local_frame_pop();
     return -1;
@@ -777,19 +777,20 @@ struct sr_d5_method {
     char result;
     char arguments[SR_D5_METHOD_ARGS];
 };
-static struct sr_d5_method sr_d5_methods[1024];
+#define SR_D5_MEMBER_CAPACITY 4096U
+static struct sr_d5_method sr_d5_methods[SR_D5_MEMBER_CAPACITY];
 static pthread_mutex_t sr_d5_method_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Field IDs retain their lookup type and instance/static mode. A field handle
  * is never an untyped host pointer that can be passed to an arbitrary accessor. */
 struct sr_d5_field { void *host; uint32_t token; char type; uint8_t is_static; };
-static struct sr_d5_field sr_d5_fields[1024];
+static struct sr_d5_field sr_d5_fields[SR_D5_MEMBER_CAPACITY];
 static pthread_mutex_t sr_d5_field_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint32_t sr_d5_field_token(void *host, char type, uint8_t is_static) {
     uint32_t token = 0;
     pthread_mutex_lock(&sr_d5_field_lock);
-    for (unsigned i = 0; i < 1024; ++i) {
+    for (unsigned i = 0; i < SR_D5_MEMBER_CAPACITY; ++i) {
         struct sr_d5_field *record = &sr_d5_fields[i];
         if (record->token != 0) {
             if (record->host == host && record->type == type && record->is_static == is_static) {
@@ -807,23 +808,24 @@ static uint32_t sr_d5_field_token(void *host, char type, uint8_t is_static) {
     return token;
 }
 
-static const struct sr_d5_field *sr_d5_field_resolve(uint32_t token, char type,
-                                                   uint8_t is_static) {
+/* Android does not compare the accessor with the field's type. */
+static const struct sr_d5_field *sr_d5_field_resolve(uint32_t token, uint8_t is_static) {
     const struct sr_d5_field *field = sr_marshal_handle_resolve(token, SR_HANDLE_JFIELD_ID);
     uintptr_t address = (uintptr_t)field, base = (uintptr_t)sr_d5_fields;
     if (address < base || address - base >= sizeof(sr_d5_fields) ||
         (address - base) % sizeof(*field) != 0) return NULL;
-    return field->token == token && field->host != NULL && field->type == type &&
+    return field->token == token && field->host != NULL &&
            field->is_static == is_static ? field : NULL;
 }
 
 static const char *sr_d5_guest_string(uint32_t address) {
     if (address == 0) return NULL;
-    for (uint32_t length = 0; length < 65536; ++length) {
-        if ((uint64_t)address + length > UINT32_MAX ||
-            !sr_rt_window_readable(address + length, 1)) return NULL;
-        if (sr_d5_window()[address + length] == 0)
+    for (uint64_t at = address; at <= UINT32_MAX;) {
+        uint32_t span = SR_WINDOW_GRANULE - ((uint32_t)at & (SR_WINDOW_GRANULE - 1));
+        if (!sr_rt_window_readable((uint32_t)at, span)) return NULL;
+        if (memchr(sr_d5_window() + at, 0, span) != NULL)
             return (const char *)sr_d5_window() + address;
+        at += span;
     }
     return NULL;
 }
@@ -866,7 +868,7 @@ static int sr_d5_method_descriptor(const char *descriptor, struct sr_d5_method *
 static uint32_t sr_d5_method_token(void *host, const struct sr_d5_method *parsed) {
     uint32_t token = 0;
     pthread_mutex_lock(&sr_d5_method_lock);
-    for (unsigned i = 0; i < 1024; ++i) {
+    for (unsigned i = 0; i < SR_D5_MEMBER_CAPACITY; ++i) {
         struct sr_d5_method *record = &sr_d5_methods[i];
         if (record->token != 0) {
             if (record->host == host && record->count == parsed->count &&
@@ -887,12 +889,13 @@ static uint32_t sr_d5_method_token(void *host, const struct sr_d5_method *parsed
     return token;
 }
 
-static const struct sr_d5_method *sr_d5_method_resolve(uint32_t token, char result) {
+/* Android runs the method whatever Call<Type>Method names; its own type decides. */
+static const struct sr_d5_method *sr_d5_method_resolve(uint32_t token) {
     const struct sr_d5_method *method = sr_marshal_handle_resolve(token, SR_HANDLE_JMETHOD_ID);
     uintptr_t address = (uintptr_t)method, base = (uintptr_t)sr_d5_methods;
     if (address < base || address - base >= sizeof(sr_d5_methods) ||
         (address - base) % sizeof(*method) != 0) return NULL;
-    return method->token == token && method->host != NULL && method->result == result ? method : NULL;
+    return method->token == token && method->host != NULL ? method : NULL;
 }
 
 static int sr_d5_argument_word(struct sr_marshal_frame *frame, uint32_t word,
@@ -912,8 +915,17 @@ static int sr_d5_instance_field(struct sr_marshal_frame *frame, uint32_t slot,
     uint32_t getter = is_static ? 145 : 95, setter_base = is_static ? 154 : 104;
     int setter = slot >= setter_base;
     char type = "LZBCSIJFD"[slot - (setter ? setter_base : getter)];
-    const struct sr_d5_field *field = sr_d5_field_resolve(frame->core[2], type, is_static);
-    if (object == NULL || field == NULL) return EINVAL;
+    const struct sr_d5_field *field = sr_d5_field_resolve(frame->core[2], is_static);
+    /* The class of a static access is ignored, even a released one. */
+    if ((object == NULL && !is_static) || field == NULL) return EINVAL;
+    if (field->type != type) {
+        int wide = type == 'J' || type == 'D', field_wide = field->type == 'J' || field->type == 'D';
+        if (setter && (wide != field_wide || (type == 'L') != (field->type == 'L'))) return EINVAL;
+        type = field->type;
+        function = sr_d5_jni_function(env, (setter ? setter_base : getter) +
+                                      (uint32_t)(strchr("LZBCSIJFD", type) - "LZBCSIJFD"));
+        if (function == NULL) return EINVAL;
+    }
     uint32_t low = 0, high = 0;
     if (setter) {
         /* Fixed-prototype ARM32 JNI uses the base AAPCS. Wide arguments skip
@@ -1021,10 +1033,6 @@ static int sr_d5_method_arguments(struct sr_marshal_frame *frame,
     return 0;
 }
 
-/* Keep copies paired with their originating JNI reference until explicit release. */
-struct sr_d5_utf_copy { uint32_t guest, token; void *env, *string; const char *host; };
-static _Thread_local struct sr_d5_utf_copy sr_d5_utf_copies[64];
-
 /* Check the Java runtime type before invoking an array-only host entry. Local
  * class references are released immediately and never retained across threads. */
 static int sr_d5_array_type(void *env, void *object, const char *descriptor) {
@@ -1068,9 +1076,10 @@ static int sr_d5_array(struct sr_marshal_frame *frame, uint32_t slot,
      * when the invalid range cannot designate any guest memory. */
     int valid = start >= 0 && count >= 0 && (int64_t)start + count <= length;
     uint64_t size = valid ? (uint64_t)(uint32_t)count * widths[index] : 0;
-    if (valid && (buffer == 0 || size > UINT32_MAX ||
-        !(setter ? sr_rt_window_readable(buffer, size ? (uint32_t)size : 1) :
-                   sr_rt_window_writable(buffer, size ? (uint32_t)size : 1)))) return EINVAL;
+    /* An empty range needs no buffer: games pass null for an empty array. */
+    if (size != 0 && (buffer == 0 || size > UINT32_MAX ||
+        !(setter ? sr_rt_window_readable(buffer, (uint32_t)size) :
+                   sr_rt_window_writable(buffer, (uint32_t)size)))) return EINVAL;
     /* A host allocation keeps native element alignment valid even for an
      * unaligned ARM32 buffer. No LP64 pointer is exposed to translated code. */
     void *native = calloc(1, size ? (size_t)size : 8);
@@ -1104,18 +1113,10 @@ static int sr_d5_array(struct sr_marshal_frame *frame, uint32_t slot,
 #define SR_D5_COPY_MAGIC UINT32_C(0x314a5253)  /* "SRJ1" */
 #define SR_D5_COPY_HEADER 16U
 #define SR_D5_COPY_UTF16 8U
+#define SR_D5_COPY_UTF8 9U
 
 static struct sr_d5_surface *sr_d5_surfaces[SR_D5_SURFACE_CAPACITY];
 static uint32_t sr_d5_surface_count;
-/* One process JavaVM/JNIEnv facade, published once. Guest code may cache
- * either pointer globally and use it from any attached thread. */
-static struct {
-    void *vm;
-    uint32_t allocation, guest_env, guest_vm;
-    int ready;
-} sr_d5_process;
-static pthread_mutex_t sr_d5_process_lock = PTHREAD_MUTEX_INITIALIZER;
-
 /* Java-owned direct buffers live outside the guest window. They are staged
  * for the current native entry and written back when it returns. */
 struct sr_d5_staged { void *host; uint32_t guest, size; };
@@ -1136,58 +1137,40 @@ void sr_rt_export_surface_register(struct sr_d5_surface *surface) {
     pthread_mutex_unlock(&sr_d5_process_lock);
 }
 
-static int sr_d5_process_facade(uint32_t guest, int want_vm, void **vm, uint32_t *guest_env) {
-    if (guest == 0 || !__atomic_load_n(&sr_d5_process.ready, __ATOMIC_ACQUIRE)) return 0;
-    if (guest != (want_vm ? sr_d5_process.guest_vm : sr_d5_process.guest_env)) return 0;
-    if (vm != NULL) *vm = sr_d5_process.vm;
-    if (guest_env != NULL) *guest_env = sr_d5_process.guest_env;
-    return 1;
-}
-
 static int sr_d5_process_bind(void *env) {
-    if (__atomic_load_n(&sr_d5_process.ready, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&sr_d5_process.bound, __ATOMIC_ACQUIRE)) return 0;
+    struct sr_d5_surface *owner = NULL;
     pthread_mutex_lock(&sr_d5_process_lock);
-    int status = 0;
-    if (!sr_d5_process.ready) {
-        struct sr_d5_surface *owner = NULL;
-        for (uint32_t i = 0; i < sr_d5_surface_count && owner == NULL; ++i)
-            if (sr_d5_surfaces[i]->slot_count != 0) owner = sr_d5_surfaces[i];
-        struct sr_d5_jni_state saved = sr_d5_jni;
-        uint32_t allocation = 0, guest_env = 0;
-        if (owner == NULL) status = ENOENT;
-        else if (sr_rt_enter(owner->tables) != 0) status = EINVAL;
-        else status = sr_d5_jni_prepare(env, owner->slots, owner->slot_count,
-                                        &allocation, &guest_env);
-        if (status == 0) {
-            sr_d5_process.vm = sr_d5_jni.vm;
-            sr_d5_process.allocation = allocation;
-            sr_d5_process.guest_env = sr_d5_jni.guest_env;
-            sr_d5_process.guest_vm = sr_d5_jni.guest_vm;
-            __atomic_store_n(&sr_d5_process.ready, 1, __ATOMIC_RELEASE);
-        }
-        sr_d5_jni = saved;
-    }
+    for (uint32_t i = 0; i < sr_d5_surface_count && owner == NULL; ++i)
+        if (sr_d5_surfaces[i]->slot_count != 0) owner = sr_d5_surfaces[i];
     pthread_mutex_unlock(&sr_d5_process_lock);
-    if (status != 0) sr_rt_log(SR_LOG_ERROR, "JNI facade bind failed: error=%d", status);
+    struct sr_d5_jni_state saved = sr_d5_jni;
+    int status = owner == NULL ? ENOENT : sr_rt_enter(owner->tables) != 0 ? EINVAL :
+        sr_d5_jni_prepare(env, owner->slots, owner->slot_count);
+    sr_d5_jni = saved;
+    if (status == 0) __atomic_store_n(&sr_d5_process.bound, 1, __ATOMIC_RELEASE);
+    else sr_rt_log(SR_LOG_ERROR, "JNI facade bind failed: error=%d", status);
     return status;
 }
 
-/* A thread already attached to the VM (outside any native entry) may use a
- * cached process JNIEnv. Adoption lasts until the guest detaches it. */
-static void sr_d5_thread_adopt(uint32_t guest_env) {
-    void *vm = NULL, *env = NULL;
-    if (!sr_d5_process_facade(guest_env, 0, &vm, NULL)) return;
-    int32_t (*get_env)(void *, void **, int32_t) = sr_d5_jni_function(vm, 6);
-    if (get_env == NULL || get_env(vm, &env, 0x10006) != 0 || env == NULL) return;
-    sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = vm,
-        .guest_env = sr_d5_process.guest_env, .guest_vm = sr_d5_process.guest_vm, .attached = 1};
+/* The calling thread's own environment, or null when the VM does not know the
+ * thread. A thread's environment does not change until it detaches. */
+static void *sr_d5_host_env(void) {
+    void *env = NULL;
+    int32_t (*get_env)(void *, void **, int32_t) = sr_d5_jni_function(sr_d5_process.vm, 6);
+    return get_env != NULL && get_env(sr_d5_process.vm, &env, 0x10006) == 0 ? env : NULL;
+}
+
+/* A thread the VM already knows may use JNI outside any native entry, with a
+ * JNIEnv the game kept. This lasts until the guest detaches the thread. */
+static void sr_d5_thread_adopt(void *env) {
+    sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = sr_d5_process.vm, .attached = 1};
     sr_marshal_local_frame_push();
 }
 
 static void sr_d5_scope_enter(void *env, struct sr_d5_jni_state *previous, uint32_t *mark) {
     *previous = sr_d5_jni;
-    sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = sr_d5_process.vm,
-        .guest_env = sr_d5_process.guest_env, .guest_vm = sr_d5_process.guest_vm};
+    sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = sr_d5_process.vm};
     *mark = sr_d5_staged_count;
     ++sr_d5_native_depth;
     sr_marshal_local_frame_push();
@@ -1336,16 +1319,17 @@ static int sr_d5_call_family(struct sr_marshal_frame *frame, uint32_t slot, void
                              void *receiver) {
     static const char types[] = "LZBCSIJFDV";
     uint32_t base = slot >= 114 ? 114 : slot >= 64 ? 64 : 34;
-    uint32_t type_index = (slot - base) / 3, variant = (slot - base) % 3;
+    uint32_t variant = (slot - base) % 3;
     int nonvirtual = base == 64;
     uint32_t method_word = nonvirtual ? 3 : 2;
     void *clazz = nonvirtual ? sr_d5_jni_resolve(frame->core[2], NULL) : NULL;
-    const struct sr_d5_method *method = sr_d5_method_resolve(frame->core[method_word],
-                                                             types[type_index]);
+    const struct sr_d5_method *method = sr_d5_method_resolve(frame->core[method_word]);
+    if (method == NULL) return EINVAL;
+    uint32_t type_index = (uint32_t)(strchr(types, method->result) - types);
     void *a_function = sr_d5_jni_function(env, base + 3 * type_index + 2);
     union sr_d5_jvalue values[SR_D5_METHOD_ARGS];
-    if (receiver == NULL || (nonvirtual && clazz == NULL) || method == NULL ||
-        a_function == NULL ||
+    /* The method knows its class, so Android ignores the class of these calls. */
+    if ((receiver == NULL && base != 114) || a_function == NULL ||
         sr_d5_method_arguments(frame, method, variant, method_word + 1, values) != 0)
         return EINVAL;
 #define SR_D5_INVOKE(rtype) (nonvirtual ? \
@@ -1430,7 +1414,8 @@ static int sr_d5_register_natives(struct sr_marshal_frame *frame, void *env, voi
                                   void *clazz) {
     uint32_t methods = frame->core[2];
     int32_t count = (int32_t)frame->core[3];
-    if (clazz == NULL || count <= 0 || count > 4096 ||
+    if (clazz != NULL && count == 0) return 0;
+    if (clazz == NULL || count < 0 || count > 4096 ||
         !sr_rt_window_readable(methods, (uint32_t)count * 12U)) return EINVAL;
     struct sr_d5_host_method { const char *name, *signature; void *pointer; };
     struct sr_d5_host_method *host = calloc((size_t)count, sizeof(*host));
@@ -1469,6 +1454,89 @@ static int sr_d5_register_natives(struct sr_marshal_frame *frame, void *env, voi
     return 0;
 }
 
+/* Call a method of a host object by name, for the runtime's own use. */
+static void *sr_d5_host_call(void *env, void *object, const char *name, const char *descriptor,
+                             uint32_t slot, int32_t *number) {
+    void *clazz = ((void *(*)(void *, void *))sr_d5_jni_function(env, 31))(env, object);
+    if (clazz == NULL) return NULL;
+    void *method = ((void *(*)(void *, void *, const char *, const char *))
+                    sr_d5_jni_function(env, 33))(env, clazz, name, descriptor);
+    ((void (*)(void *, void *))sr_d5_jni_function(env, 23))(env, clazz);
+    union sr_d5_jvalue none = {0};
+    void *function = sr_d5_jni_function(env, slot);
+    if (method == NULL) return NULL;
+    if (number == NULL)
+        return ((void *(*)(void *, void *, void *, const union sr_d5_jvalue *))function)(
+            env, object, method, &none);
+    *number = ((int32_t (*)(void *, void *, void *, const union sr_d5_jvalue *))function)(
+        env, object, method, &none);
+    return object;
+}
+
+/* The descriptor letter of a java.lang.Class, or 0. Consumes the reference. */
+static char sr_d5_class_type(void *env, void *clazz) {
+    static const char *const names[] = {"boolean", "byte", "char", "short", "int", "long",
+                                        "float", "double", "void"};
+    char type = 0;
+    void *name = clazz == NULL ? NULL :
+        sr_d5_host_call(env, clazz, "getName", "()Ljava/lang/String;", 36, NULL);
+    const char *text = name == NULL ? NULL :
+        ((const char *(*)(void *, void *, uint8_t *))sr_d5_jni_function(env, 169))(env, name, NULL);
+    if (text != NULL) {
+        type = 'L';
+        for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+            if (strcmp(text, names[i]) == 0) type = "ZBCSIJFDV"[i];
+        ((void (*)(void *, void *, const char *))sr_d5_jni_function(env, 170))(env, name, text);
+    }
+    void (*release)(void *, void *) = sr_d5_jni_function(env, 23);
+    if (name != NULL) release(env, name);
+    if (clazz != NULL) release(env, clazz);
+    return type;
+}
+
+/* Unity finds methods with Java reflection and converts the result to an ID.
+ * The types an ID needs here come from the reflected member itself. */
+static int sr_d5_from_reflected(struct sr_marshal_frame *frame, uint32_t slot, void *env,
+                                void *function, void *member) {
+    if (member == NULL) return EINVAL;
+    void *host = ((void *(*)(void *, void *))function)(env, member);
+    if (host == NULL) return 0;
+    if (slot == 8) {
+        char type = sr_d5_class_type(env, sr_d5_host_call(env, member, "getType",
+                                                          "()Ljava/lang/Class;", 36, NULL));
+        int32_t modifiers = 0;
+        if (type == 0 || sr_d5_host_call(env, member, "getModifiers", "()I", 51, &modifiers) == NULL)
+            return EINVAL;
+        frame->result[0] = sr_d5_field_token(host, type, (modifiers & 8) != 0);
+        return frame->result[0] == 0 ? ENOMEM : 0;
+    }
+    struct sr_d5_method parsed = {.result = 'V'};
+    void *constructor = ((void *(*)(void *, const char *))sr_d5_jni_function(env, 6))(
+        env, "java/lang/reflect/Constructor");
+    if (constructor == NULL) return EINVAL;
+    void (*release)(void *, void *) = sr_d5_jni_function(env, 23);
+    uint8_t constructs = ((uint8_t (*)(void *, void *, void *))sr_d5_jni_function(env, 32))(
+        env, member, constructor);
+    release(env, constructor);
+    if (!constructs)
+        parsed.result = sr_d5_class_type(env, sr_d5_host_call(env, member, "getReturnType",
+                                                              "()Ljava/lang/Class;", 36, NULL));
+    void *types = sr_d5_host_call(env, member, "getParameterTypes", "()[Ljava/lang/Class;", 36, NULL);
+    if (parsed.result == 0 || types == NULL) return EINVAL;
+    int32_t count = ((int32_t (*)(void *, void *))sr_d5_jni_function(env, 171))(env, types);
+    int status = count < 0 || count > (int32_t)SR_D5_METHOD_ARGS ? EINVAL : 0;
+    for (int32_t i = 0; status == 0 && i < count; ++i) {
+        parsed.arguments[i] = sr_d5_class_type(env, ((void *(*)(void *, void *, int32_t))
+            sr_d5_jni_function(env, 173))(env, types, i));
+        if (parsed.arguments[i] == 0) status = EINVAL;
+    }
+    release(env, types);
+    if (status != 0) return status;
+    parsed.count = (uint8_t)count;
+    frame->result[0] = sr_d5_method_token(host, &parsed);
+    return frame->result[0] == 0 ? ENOMEM : 0;
+}
+
 /* The remaining JNIEnv functions. `object` is the resolved second argument;
  * slots whose second argument is a value resolve their own operands. */
 static int sr_d5_jni_generic(struct sr_marshal_frame *frame, uint32_t slot, void *env,
@@ -1476,6 +1544,7 @@ static int sr_d5_jni_generic(struct sr_marshal_frame *frame, uint32_t slot, void
     const uint32_t *core = frame->core;
     int value_first = slot == 18 || slot == 19 || slot == 26 || slot == 163 || slot == 172 ||
                       (slot >= 175 && slot <= 182) || slot == 219 || slot == 229;
+    if (slot == 232 && object == NULL) return 0;  /* JNIInvalidRefType */
     if (!value_first && core[1] != 0 && object == NULL) return EINVAL;
     if ((slot >= 183 && slot <= 198) || slot == 222 || slot == 223)
         return sr_d5_elements(frame, slot, env, object);
@@ -1515,7 +1584,7 @@ static int sr_d5_jni_generic(struct sr_marshal_frame *frame, uint32_t slot, void
         return 0;
     }
     case 19:  /* PushLocalFrame */
-        if ((int32_t)core[1] < 0) return EINVAL;
+        if ((int32_t)core[1] < 0) { frame->result[0] = (uint32_t)-1; return 0; }
         sr_marshal_local_frame_push();
         frame->result[0] = 0;
         return 0;
@@ -1540,7 +1609,7 @@ static int sr_d5_jni_generic(struct sr_marshal_frame *frame, uint32_t slot, void
         return sr_d5_result_local(frame, ((void *(*)(void *, void *))function)(env, object),
                                   SR_HANDLE_JOBJECT);
     case 28: case 29: case 30: {  /* NewObject, NewObjectV, NewObjectA */
-        const struct sr_d5_method *method = sr_d5_method_resolve(core[2], 'V');
+        const struct sr_d5_method *method = sr_d5_method_resolve(core[2]);
         void *a_function = sr_d5_jni_function(env, 30);
         union sr_d5_jvalue values[SR_D5_METHOD_ARGS];
         if (object == NULL || method == NULL || a_function == NULL ||
@@ -1602,35 +1671,34 @@ static int sr_d5_jni_generic(struct sr_marshal_frame *frame, uint32_t slot, void
     case 215:  /* RegisterNatives */
         return sr_d5_register_natives(frame, env, function, object);
     case 219:  /* GetJavaVM */
-        if (core[1] == 0 || !sr_rt_window_writable(core[1], 4) || sr_d5_jni.guest_vm == 0)
+        if (core[1] == 0 || !sr_rt_window_writable(core[1], 4))
             return EINVAL;
-        sr_d5_put32(sr_d5_window() + core[1], 0, sr_d5_jni.guest_vm);
+        sr_d5_put32(sr_d5_window() + core[1], 0, sr_d5_process.guest_vm);
         frame->result[0] = 0;
         return 0;
-    case 220: {  /* GetStringRegion(jstring, jsize, jsize, jchar *) */
+    case 220: case 221: {  /* GetStringRegion, GetStringUTFRegion(jstring, jsize, jsize, buffer) */
         uint32_t buffer;
-        int32_t length = (int32_t)core[3];
-        if (object == NULL || sr_d5_argument_word(frame, 4, &buffer) != 0 || length < 0 ||
-            length > 0x3fffffff ||
-            (length != 0 && !sr_rt_window_writable(buffer, (uint32_t)length * 2U))) return EINVAL;
-        ((void (*)(void *, void *, int32_t, int32_t, void *))function)(
-            env, object, (int32_t)core[2], length, sr_d5_window() + buffer);
-        return 0;
-    }
-    case 221: {  /* GetStringUTFRegion(jstring, jsize, jsize, char *) */
-        uint32_t buffer;
-        int32_t length = (int32_t)core[3];
-        if (object == NULL || sr_d5_argument_word(frame, 4, &buffer) != 0 || length < 0 ||
-            length > 0x0fffffff) return EINVAL;
-        char *temporary = calloc(1, (size_t)length * 3U + 1U);
+        int32_t start = (int32_t)core[2], count = (int32_t)core[3];
+        void *length_fn = sr_d5_jni_function(env, 164), *exception_fn = sr_d5_jni_function(env, 228);
+        if (object == NULL || length_fn == NULL || exception_fn == NULL ||
+            sr_d5_argument_word(frame, 4, &buffer) != 0) return EINVAL;
+        int32_t length = ((int32_t (*)(void *, void *))length_fn)(env, object);
+        /* A bad range leaves the buffer alone: the VM raises its exception. */
+        int valid = start >= 0 && count >= 0 && (int64_t)start + count <= length;
+        if (valid && count == 0 && buffer == 0) return 0;
+        size_t unit = slot == 220 ? 2U : 3U;
+        char *temporary = calloc(1, valid ? (size_t)(uint32_t)count * unit + 2U : 2U);
         if (temporary == NULL) return ENOMEM;
-        ((void (*)(void *, void *, int32_t, int32_t, char *))function)(
-            env, object, (int32_t)core[2], length, temporary);
-        size_t size = strlen(temporary) + 1;
-        int writable = sr_rt_window_writable(buffer, (uint32_t)size);
-        if (writable) memcpy(sr_d5_window() + buffer, temporary, size);
+        ((void (*)(void *, void *, int32_t, int32_t, void *))function)(
+            env, object, start, count, temporary);
+        size_t size = slot == 220 ? (size_t)(uint32_t)count * 2U : strlen(temporary) + 1U;
+        int status = 0;
+        if (valid && size != 0 && !((uint8_t (*)(void *))exception_fn)(env)) {
+            if (size > UINT32_MAX || !sr_rt_window_writable(buffer, (uint32_t)size)) status = EINVAL;
+            else memcpy(sr_d5_window() + buffer, temporary, size);
+        }
         free(temporary);
-        return writable ? 0 : EINVAL;
+        return status;
     }
     case 228:  /* ExceptionCheck */
         frame->result[0] = ((uint8_t (*)(void *))function)(env);
@@ -1652,9 +1720,23 @@ static int sr_d5_jni_generic(struct sr_marshal_frame *frame, uint32_t slot, void
         if (object == NULL) return EINVAL;
         frame->result[0] = (uint32_t)((int32_t (*)(void *, void *))function)(env, object);
         return 0;
+    case 5:  /* DefineClass: Android always returns null */
+        return 0;
+    case 7: case 8:  /* FromReflectedMethod, FromReflectedField */
+        return sr_d5_from_reflected(frame, slot, env, function, object);
+    case 9: {  /* ToReflectedMethod(jclass, jmethodID, jboolean) */
+        const struct sr_d5_method *method = sr_d5_method_resolve(core[2]);
+        if (object == NULL || method == NULL) return EINVAL;
+        return sr_d5_result_local(frame, ((void *(*)(void *, void *, void *, uint8_t))function)(
+            env, object, method->host, (uint8_t)core[3]), SR_HANDLE_JOBJECT);
+    }
+    case 12: {  /* ToReflectedField(jclass, jfieldID, jboolean) */
+        const struct sr_d5_field *field = sr_d5_field_resolve(core[2], core[3] != 0);
+        if (object == NULL || field == NULL) return EINVAL;
+        return sr_d5_result_local(frame, ((void *(*)(void *, void *, void *, uint8_t))function)(
+            env, object, field->host, (uint8_t)core[3]), SR_HANDLE_JOBJECT);
+    }
     default:
-        /* DefineClass and reflection conversions need a class loader or
-         * descriptor the guest never supplies. */
         sr_rt_log(SR_LOG_ERROR, "JNI unsupported: slot=%u", slot);
         return ENOTSUP;
     }
@@ -1709,7 +1791,7 @@ uint64_t sr_rt_export_native(struct sr_d5_surface *surface, uint32_t index, void
      * even register pair or 8-aligned stack, without back-filling r3. */
     uint32_t words[SR_D5_NATIVE_WORDS] = {0};
     uint32_t word = 2;
-    words[0] = sr_d5_jni.guest_env;
+    words[0] = sr_d5_process.guest_env;
     words[1] = sr_d5_jni_borrow(self, (native->flags & SR_D5_NATIVE_STATIC) ?
                                 SR_HANDLE_JCLASS : SR_HANDLE_JOBJECT);
     const char *cursor = native->descriptor;
@@ -1789,6 +1871,7 @@ static int sr_d5_jni_extra(struct sr_marshal_frame *frame, uint32_t slot) {
         return 0;
     }
     case 6: case 167: {
+        if (slot == 167 && token == 0) return 0;  /* NewStringUTF(NULL) is null */
         const char *text = sr_d5_guest_string(token);
         if (text == NULL) return EINVAL;
         void *result = ((void *(*)(void *, const char *))function)(env, text);
@@ -1814,13 +1897,12 @@ static int sr_d5_jni_extra(struct sr_marshal_frame *frame, uint32_t slot) {
         int is_method = slot == 33 || slot == 113;
         struct sr_d5_method parsed = {0};
         char type = 0;
-        if (is_method && sr_d5_method_descriptor(descriptor, &parsed) != 0) return EINVAL;
-        if (!is_method) {
-            const char *end = descriptor;
-            if (sr_d5_descriptor_type(&end, &type, 0) != 0 || *end != 0) return EINVAL;
-        }
+        const char *end = descriptor;
+        int bad = is_method ? sr_d5_method_descriptor(descriptor, &parsed) != 0 :
+            sr_d5_descriptor_type(&end, &type, 0) != 0 || *end != 0;
         void *result = ((void *(*)(void *, void *, const char *, const char *))function)(
             env, clazz, name, descriptor);
+        if (bad) return result == NULL ? 0 : EINVAL;  /* the VM raised its exception */
         frame->result[0] = result == NULL ? 0 : is_method ? sr_d5_method_token(result, &parsed) :
             sr_d5_field_token(result, type, slot == 144);
         return result != NULL && frame->result[0] == 0 ? ENOMEM : 0;
@@ -1830,62 +1912,43 @@ static int sr_d5_jni_extra(struct sr_marshal_frame *frame, uint32_t slot) {
         frame->result[0] = ((int32_t (*)(void *, void *))function)(env, object);
         return 0;
     case 169: {
+        if (token == 0) return 0;  /* GetStringUTFChars(NULL) is null */
         if (object == NULL || (frame->core[2] != 0 && !sr_rt_window_writable(frame->core[2], 1)))
             return EINVAL;
-        struct sr_d5_utf_copy *copy = NULL;
-        for (unsigned i = 0; i < 64; ++i) if (sr_d5_utf_copies[i].guest == 0) {
-            copy = &sr_d5_utf_copies[i]; break;
-        }
-        if (copy == NULL) return ENOMEM;
         void *release = sr_d5_jni_function(env, 170);
         if (release == NULL) return EINVAL;
         const char *result = ((const char *(*)(void *, void *, uint8_t *))function)(env, object, NULL);
         if (result == NULL) return 0;
         size_t size = strlen(result) + 1;
-        uint32_t guest = size > UINT32_MAX ? 0 : sr_rt_heap_malloc(size);
-        if (guest == 0) { ((void (*)(void *, void *, const char *))release)(env, object, result); return ENOMEM; }
-        memcpy(sr_d5_window() + guest, result, size);
-        *copy = (struct sr_d5_utf_copy){guest, token, env, object, result};
+        uint32_t guest = size > UINT32_MAX ? 0 : sr_d5_copy_alloc(SR_D5_COPY_UTF8, (uint32_t)size, 1);
+        if (guest != 0) memcpy(sr_d5_window() + guest, result, size);
+        ((void (*)(void *, void *, const char *))release)(env, object, result);
+        if (guest == 0) return ENOMEM;
         if (frame->core[2] != 0) sr_d5_window()[frame->core[2]] = 1;
         frame->result[0] = guest;
         return 0;
     }
-    case 170:
-        for (unsigned i = 0; i < 64; ++i) {
-            struct sr_d5_utf_copy *copy = &sr_d5_utf_copies[i];
-            if (copy->guest != 0 && copy->guest == frame->core[2] && copy->token == token && copy->env == env) {
-                ((void (*)(void *, void *, const char *))function)(env, copy->string, copy->host);
-                sr_rt_heap_free(copy->guest);
-                *copy = (struct sr_d5_utf_copy){0};
-                return 0;
-            }
-        }
-        return EINVAL;
+    case 170: {
+        uint32_t type, count;
+        if (frame->core[2] == 0) return 0;
+        if (sr_d5_copy_find(frame->core[2], &type, &count) != 0 || type != SR_D5_COPY_UTF8) return EINVAL;
+        sr_d5_copy_free(frame->core[2]);
+        return 0;
+    }
     default: return sr_d5_jni_generic(frame, slot, env, function, object);
     }
 }
 
 static int sr_d5_vm_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
-    void *vm = NULL;
-    uint32_t guest_env = 0, guest_vm = 0;
-    pthread_mutex_lock(&sr_d5_activity_lock);
-    for (unsigned i = 0; i < SR_D5_ACTIVITY_CAPACITY; ++i)
-        if (sr_d5_activities[i].live && sr_d5_activities[i].guest_vm == frame->core[0]) {
-            vm = sr_d5_activities[i].host->vm;
-            guest_env = sr_d5_activities[i].guest_env;
-            guest_vm = sr_d5_activities[i].guest_vm;
-            break;
-        }
-    pthread_mutex_unlock(&sr_d5_activity_lock);
-    if (vm == NULL && sr_d5_process_facade(frame->core[0], 1, &vm, &guest_env)) guest_vm = frame->core[0];
-    if (vm == NULL) return EINVAL;
+    if (!__atomic_load_n(&sr_d5_process.ready, __ATOMIC_ACQUIRE) ||
+        frame->core[0] != sr_d5_process.guest_vm) return EINVAL;
+    void *vm = sr_d5_process.vm;
     if (slot == 259) { frame->result[0] = (uint32_t)-1; return 0; }  /* DestroyJavaVM: JNI_ERR */
-    struct { uint32_t guest_env, guest_vm; } facade = {guest_env, guest_vm}, *state = &facade;
     void *function = sr_d5_jni_function(vm, slot - 256);
     if (function == NULL) return EINVAL;
     if (slot == 261) {
         frame->result[0] = ((int32_t (*)(void *))function)(vm);
-        if (frame->result[0] == 0 && sr_d5_jni.attached && sr_d5_jni.guest_vm == state->guest_vm) {
+        if (frame->result[0] == 0 && sr_d5_jni.attached) {
             sr_marshal_local_frame_pop();
             sr_d5_jni = (struct sr_d5_jni_state){0};
         }
@@ -1914,38 +1977,43 @@ static int sr_d5_vm_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     sr_d5_put32(sr_d5_window() + output, 0, 0);
     if (status != 0) return 0;
     if (env == NULL) return EINVAL;
-    if (sr_d5_jni.env != env || sr_d5_jni.guest_vm != state->guest_vm) {
-        if (sr_d5_jni.env != NULL) return EINVAL;
-        /* The guest table is a VM-scoped facade, never a native JNIEnv pointer.
-         * Share its stable address; dispatch uses this thread's native env.
-         * Unattached threads and foreign/forged guest tables still reject. */
-        sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = vm,
-            .guest_env = state->guest_env, .guest_vm = state->guest_vm, .attached = 1};
-        sr_marshal_local_frame_push();
+    if (sr_d5_jni.env != env) {
+        /* Java can detach and attach a thread again behind the game's back. */
+        if (sr_d5_jni.attached) sr_marshal_local_frame_pop();
+        else if (sr_d5_jni.env != NULL) return EINVAL;
+        sr_d5_thread_adopt(env);
     }
-    sr_d5_put32(sr_d5_window() + output, 0, sr_d5_jni.guest_env);
+    sr_d5_put32(sr_d5_window() + output, 0, sr_d5_process.guest_env);
     return 0;
 }
 
 void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     if (frame != NULL) { frame->result[0] = 0; frame->result[1] = 0; }
     if (frame != NULL && slot >= 259 && slot <= 263) {
-        if (sr_d5_vm_dispatch(frame, slot) != 0) frame->status = SR_TRAP_HANDLE_INVALID;
+        int error = sr_d5_vm_dispatch(frame, slot);
+        if (error != 0) {
+            sr_rt_log(SR_LOG_ERROR, "JavaVM reject: slot=%u error=%d vm=0x%08x expected=0x%08x output=0x%08x",
+                slot, error, frame->core[0], sr_d5_process.guest_vm, frame->core[1]);
+            frame->status = SR_TRAP_HANDLE_INVALID;
+        }
         return;
     }
-    if (frame != NULL && sr_d5_jni.env == NULL) sr_d5_thread_adopt(frame->core[0]);
-    if (frame == NULL || sr_d5_jni.env == NULL) {
-        if (frame != NULL) sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=%u reason=thread-not-attached env=0x%08x", slot, frame->core[0]);
-        if (frame != NULL) frame->status = SR_TRAP_HANDLE_INVALID;
-        return;
-    }
-    /* Activity and process facades share one trampoline set; either table is
-     * a valid name for this thread's native environment. */
-    if (frame->core[0] != sr_d5_jni.guest_env && !sr_d5_process_facade(frame->core[0], 0, NULL, NULL)) {
+    if (frame == NULL) return;
+    if (!__atomic_load_n(&sr_d5_process.ready, __ATOMIC_ACQUIRE) ||
+        frame->core[0] != sr_d5_process.guest_env) {
         sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=%u reason=environment-mismatch env=0x%08x expected=0x%08x",
-            slot, frame->core[0], sr_d5_jni.guest_env);
+            slot, frame->core[0], sr_d5_process.guest_env);
         frame->status = SR_TRAP_HANDLE_INVALID;
         return;
+    }
+    if (sr_d5_jni.env == NULL) {
+        void *env = sr_d5_host_env();
+        if (env == NULL) {
+            sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=%u reason=thread-not-attached", slot);
+            frame->status = SR_TRAP_HANDLE_INVALID;
+            return;
+        }
+        sr_d5_thread_adopt(env);
     }
     /* Weak globals are held strongly: a guest can never observe collection. */
     if (slot == 226) slot = SR_JNI_SLOT_NEW_GLOBAL_REF;
@@ -1961,8 +2029,8 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     if (slot != 21 && slot != 22 && slot != 23 && slot != 25 && slot != 230) {
         int error = sr_d5_jni_extra(frame, slot);
         if (error != 0) {
-            sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=%u reason=argument-contract error=%d token=0x%08x",
-                slot, error, frame->core[1]);
+            sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=%u reason=argument-contract error=%d token=0x%08x "
+                "arguments=0x%08x,0x%08x", slot, error, frame->core[1], frame->core[2], frame->core[3]);
             frame->status = SR_TRAP_HANDLE_INVALID;
         }
         return;
@@ -1970,6 +2038,12 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     uint32_t token = frame->core[1];
     enum sr_marshal_handle_kind object_kind = SR_HANDLE_JOBJECT;
     void *object = sr_d5_jni_resolve(token, &object_kind);
+    if (token != 0 && object == NULL && (slot == SR_JNI_SLOT_DELETE_GLOBAL_REF ||
+                                         slot == SR_JNI_SLOT_DELETE_LOCAL_REF)) {
+        /* Android only warns when a reference is deleted twice. */
+        sr_rt_log(SR_LOG_ERROR, "JNI delete of a released reference: slot=%u token=0x%08x", slot, token);
+        return;
+    }
     if (token != 0 && object == NULL) {
         frame->status = SR_TRAP_HANDLE_INVALID;
         return;
@@ -2009,8 +2083,8 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
         enum sr_marshal_lifetime lifetime = slot == SR_JNI_SLOT_DELETE_GLOBAL_REF ?
             SR_LIFETIME_JNI_GLOBAL : SR_LIFETIME_JNI_LOCAL;
         if (token != 0 && sr_marshal_handle_release_jni(token, object_kind, lifetime,
-                function, sr_d5_jni.env) != 0)
-            frame->status = SR_TRAP_HANDLE_INVALID;
+                function, sr_d5_jni.env) != 0)  /* wrong kind of reference: Android only warns */
+            sr_rt_log(SR_LOG_ERROR, "JNI delete of another reference kind: slot=%u token=0x%08x", slot, token);
         frame->result[0] = 0;
         frame->result[1] = 0;
         return;

@@ -1611,7 +1611,8 @@ def run_sr_marshal_linux_gate(output_dir: Path, *,
     if caller_entries:
         bridge_command += ['-Wl,--export-dynamic-symbol=sr_rt_marshal_dispatch_import',
                            '-Wl,--export-dynamic-symbol=glShaderSource',
-                           '-Wl,--export-dynamic-symbol=eglGetConfigs', '-DSR_TEST_CALLER_IMPORTS',
+                           '-Wl,--export-dynamic-symbol=eglGetConfigs',
+                           '-Wl,--export-dynamic-symbol=ANativeWindow_*', '-DSR_TEST_CALLER_IMPORTS',
                            '-DSR_TEST_IMPORT_DIRECTORY="'+str(output_dir.resolve())+'"']
     if pointer_entries:
         bridge_command.insert(1, "-DSR_TEST_POINTER_SLOTS")

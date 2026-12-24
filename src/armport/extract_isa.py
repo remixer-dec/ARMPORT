@@ -484,3 +484,12 @@ def _seed_confidence(source: str) -> str:
     if source in {"symbol", "zero_sized_symbol", "sized_symbol_entry"}:
         return "exact_symbol_table_entry"
     return "exact_structural_evidence"
+
+
+def starts_a32_function(word: int) -> bool:
+    """Whether an A32 word saves the return address or frame pointer on entry.
+
+    PUSH {..., lr}, STR lr, [sp, #-4]! and STR fp, [sp, #-4]!.
+    """
+
+    return word & 0xFFFFC000 == 0xE92D4000 or word in (0xE52DE004, 0xE52DB004)

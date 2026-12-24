@@ -190,7 +190,9 @@ sr_link_owner() {
         set -- "$@" "$output/objects/$owner/sr_e2_calls.o"
     fi
     if [ -f "$kit/native-integration.json" ]; then
-        for source in sr_marshal_calls.c sr_exports.c sr_exports.S sr_jni_calls.c sr_jni_thunks.S sr_jni_natives.c sr_gl_frontend_jni.c; do
+        for source in sr_marshal_calls.c sr_exports.c sr_exports.S sr_jni_calls.c sr_jni_thunks.S sr_jni_natives.c sr_gl_frontend_jni.c \
+                      sr_host_lookups.S sr_host_lookups.c sr_host_lookup_calls.c \
+                      sr_host_lookup_direct.c; do
             [ -f "$directory/$source" ] || continue
             object=$output/objects/$owner/$(printf '%s' "$source" | tr . _).o
             case "$source" in

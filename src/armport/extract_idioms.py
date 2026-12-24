@@ -599,6 +599,7 @@ def _last_code_words(entries: list[_Entry], count: int) -> list[tuple[int, int]]
 
 # STMDB sp!,{r0-r12,lr} and LDM sp,{r0-r12,lr}: every register a caller can observe.
 _SAVE_ALL, _LOAD_ALL = 0xE92D5FFF, 0xE89D5FFF
+_RESULT_FROM_IP = 0xE1A0000C  # MOV r0, ip
 
 
 def _a32_context_trampoline_exit(*, entries: list[_Entry], start: int, data_follows: bool) -> dict[str, Any] | None:
@@ -608,16 +609,20 @@ def _a32_context_trampoline_exit(*, entries: list[_Entry], start: int, data_foll
     ``BLX rN``; the word behind that call is an argument, so nothing returns to
     it and the call is a jump that sets LR. The shared one reloads all of the
     registers, LR included, which it never saved itself. Its ``BX lr`` then
-    returns for the function whose registers those are.
+    returns for the function whose registers those are. A helper that computes
+    a value moves it from its reloaded slot to r0 on the way.
     """
 
-    ending = _last_code_words(entries, 3)
+    ending = _last_code_words(entries, 4)
     address, word = ending[-1]
     first = next(_code_words(entries))
     if word & 0xFFFFFFF0 == 0xE12FFF30 and data_follows and first == (start, _SAVE_ALL):
         return {"proof": "terminal_a32_linked_jump_with_inline_argument"}
     if word == 0xE12FFF1E and first[1] != _SAVE_ALL and len(ending) > 2:
-        reload, adjust = ending[0], ending[1]
+        adjust = ending[-2]
+        reload = ending[-3]
+        if len(ending) > 3 and reload == (address - 8, _RESULT_FROM_IP):
+            reload = (ending[0][0] + 4, ending[0][1])
         if (
             reload == (address - 8, _LOAD_ALL) and adjust[0] == address - 4
             and adjust[1] & 0xFFFFF000 == 0xE28DD000

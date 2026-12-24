@@ -170,6 +170,15 @@ class BindingTests(unittest.TestCase):
         wfi = registry.emit(_instance("A32", "03f020e3", "wfi"), context)
         self.assertIsNotNone(wfi.trap_code)
 
+    def test_armv6_barriers(self) -> None:
+        for raw, line in (("ba3f07ee", "dmb sy"), ("9a3f07ee", "dsb sy"), ("953f07ee", "isb sy"),
+                          ("153f07ee", None),    # instruction cache maintenance is privileged
+                          ("bafa07ee", None)):  # PC as the operand
+            with self.subTest(raw=raw):
+                result = product_registry().emit(_instance("A32", raw, "mcr"),
+                                                 TemplateContext.create(1, guest_pc=0x10002000))
+                self.assertEqual(result.lines[0] if result.trap_code is None else None, line)
+
     def test_it_blocks_of_every_length_emit_a_nop(self) -> None:
         for raw in ("08bf", "04bf", "02bf", "01bf", "ccbf", "19bf", "e8bf"):
             with self.subTest(raw=raw):

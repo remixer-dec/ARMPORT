@@ -13,6 +13,7 @@
 #include <string.h>
 #include <net/if.h>
 #include <stddef.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -152,9 +153,20 @@ void sr_hle_dlclose(struct sr_hle_frame *frame) {
     sr_hle_sync_errno(frame, errno);
 }
 
+static uint32_t dl_bridge(const char *name) {
+    const struct sr_hle_host_lookup *item = sr_hle_host_lookups;
+    while (item != NULL && item->name != NULL && strcmp(item->name, name) != 0) ++item;
+    return item != NULL && item->name != NULL ? sr_rt_register_hostcall(item->bridge) : 0;
+}
+
 void sr_hle_dlsym(struct sr_hle_frame *frame) {
-    void *host = dl_handle_get(frame->core[0], false);
     char *name = sr_hle_string(frame, frame->core[1]);
+    if (frame->core[0] == 0) {
+        /* The handle of a dlopen that failed: Android finds nothing there. */
+        if (name != NULL) sr_hle_finish(frame, 0);
+        return;
+    }
+    void *host = dl_handle_get(frame->core[0], false);
     if (host == NULL) { sr_hle_fail(frame, SR_TRAP_HANDLE_INVALID); return; }
     if (name == NULL) return;
     void *symbol = dlsym(host, name);
@@ -172,9 +184,27 @@ void sr_hle_dlsym(struct sr_hle_frame *frame) {
         }
     }
     uint32_t guest = symbol != NULL ? sr_rt_host_to_guest(symbol) : 0;
-    if (symbol != NULL && guest == 0) { sr_hle_fail(frame, SR_TRAP_HANDLE_INVALID); return; }
+    if (symbol != NULL && guest == 0) guest = dl_bridge(name);
+    /* Callers of dlsym expect that a function may be missing. */
+    if (symbol != NULL && guest == 0)
+        sr_hle_log(SR_LOG_ERROR,"HLE dlsym has no bridge: symbol=%s",name);
     sr_hle_finish(frame, guest);
     sr_hle_sync_errno(frame, errno);
+}
+
+/* The driver decides whether a function exists; the game gets its bridge. */
+void sr_hle_eglGetProcAddress(struct sr_hle_frame *frame) {
+    char *name = sr_hle_string(frame, frame->core[0]);
+    if (name == NULL) return;
+    void *host = dlopen("libEGL.so", RTLD_NOW);
+    void *(*find)(const char *) = host == NULL ? NULL :
+        (void *(*)(const char *))dlsym(host, "eglGetProcAddress");
+    uint32_t guest = 0;
+    if (find != NULL && find(name) != NULL) {
+        guest = dl_bridge(name);
+        if (guest == 0) sr_hle_log(SR_LOG_ERROR, "HLE eglGetProcAddress has no bridge: symbol=%s", name);
+    }
+    sr_hle_finish(frame, guest);
 }
 
 static int open_needs_mode(int flags) {
@@ -429,7 +459,7 @@ void sr_hle_ioctl(struct sr_hle_frame *frame) {
         if (frame->status != SR_HLE_OK) return;
     } else {
         sr_hle_log(SR_LOG_ERROR, "HLE ioctl request 0x%lx has no declared payload", request);
-        sr_hle_fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
+        result = -1; errno = ENOTTY;
     }
     sr_hle_finish(frame, (uint32_t)result); sr_hle_sync_errno(frame, errno);
 }
@@ -445,6 +475,8 @@ enum {
     ARM_NR_SIGALTSTACK = 186, ARM_NR_GETUID32 = 199, ARM_NR_GETGID32 = 200,
     ARM_NR_GETEUID32 = 201, ARM_NR_GETEGID32 = 202, ARM_NR_GETTID = 224,
     ARM_NR_TKILL = 238, ARM_NR_FUTEX = 240, ARM_NR_TGKILL = 268,
+    ARM_NR_INOTIFY_INIT = 316, ARM_NR_INOTIFY_ADD_WATCH = 317, ARM_NR_INOTIFY_RM_WATCH = 318,
+    ARM_NR_INOTIFY_INIT1 = 360,
 };
 
 /* The guest's own record of its alternate stack. Guest handlers always run
@@ -599,8 +631,28 @@ long sr_hle_syscall_words(struct sr_hle_frame *frame, uint32_t number,
     case ARM_NR_EXIT:
         /* Exiting a host process from an imported syscall is never admitted. */
         sr_hle_fail(frame, SR_TRAP_SYSCALL_UNSUPPORTED); return -1;
+    /* Events read from the descriptor have the same layout in both ABIs. */
+    case ARM_NR_INOTIFY_INIT: result = inotify_init1(0); break;
+    case ARM_NR_INOTIFY_INIT1: result = inotify_init1((int)sr_hle_cursor_u32(cursor)); break;
+    case ARM_NR_INOTIFY_ADD_WATCH: {
+        int fd = (int)sr_hle_cursor_u32(cursor);
+        const char *path = sr_hle_string(frame, sr_hle_cursor_u32(cursor));
+        uint32_t mask = sr_hle_cursor_u32(cursor);
+        if (frame->status != SR_HLE_OK) return -1;
+        if (path == NULL) { errno = EFAULT; return -1; }
+        result = inotify_add_watch(fd, path, mask);
+        break;
+    }
+    case ARM_NR_INOTIFY_RM_WATCH: {
+        int fd = (int)sr_hle_cursor_u32(cursor);
+        result = inotify_rm_watch(fd, (int)sr_hle_cursor_u32(cursor));
+        break;
+    }
     default:
-        sr_hle_fail(frame, SR_TRAP_SYSCALL_UNSUPPORTED); return -1;
+        /* What a kernel without the call answers; callers must expect it. */
+        sr_hle_log(SR_LOG_ERROR, "HLE system call %u is not supported", number);
+        errno = ENOSYS;
+        return -1;
     }
     return result;
 }

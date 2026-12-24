@@ -407,7 +407,9 @@ enum sr_marshal_callback_kind {
     X(SIGSUSPEND, sigsuspend) \
     X(INFLATE_RESET, inflateReset) \
     X(DEFLATE_INIT2, deflateInit2_) X(DEFLATE, deflate) \
-    X(DEFLATE_RESET, deflateReset) X(DEFLATE_END, deflateEnd)
+    X(DEFLATE_RESET, deflateReset) X(DEFLATE_END, deflateEnd) \
+    X(ANATIVEWINDOW_LOCK, ANativeWindow_lock) \
+    X(ANATIVEWINDOW_UNLOCK_AND_POST, ANativeWindow_unlockAndPost)
 
 enum sr_marshal_operation {
     SR_MARSHAL_OP_ZERO = 0,

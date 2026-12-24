@@ -22,8 +22,11 @@ from elftools.elf.elffile import ELFFile
 from .errors import InputError, ToolchainError
 from .locks import acquire_lock
 from .io import read_json, write_json
+from .cil_imports import system_functions
 from .sr_boundary import load_boundary_ledger
 from .sr_exports import generate_export_kit, generate_jni_surface_kit
+from .sr_import_contracts import PROTOTYPES
+from .sr_host_lookups import game_lookups, imported_by, render_lookup_sources
 from .sr_guest_objects import guest_definitions, resolve_guest_objects, unsupported_syscalls
 from .sr_marshal import generate_marshal_kit
 from .io import tree_identity
@@ -244,6 +247,12 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
             raise InputError(f"SR_NATIVE_START_TEXT: {buffer['image']} has no buffer {buffer['symbol']}")
         start_text = address, size, buffer["char_bytes"]
     syscalls = unsupported_syscalls(apk, images)
+    declared = system_functions(apk) if "libmono.so" in images else set()
+    lookups = render_lookup_sources(game_lookups(apk, images) | (declared & PROTOTYPES.keys()), profile["runtime_owner"],
+                                    imported_by(plan, profile["runtime_owner"]),
+                                    error_strings=True, file_views=True)
+    if lookups:
+        owner["android_libraries"] = sorted({*owner["android_libraries"], "android"})
     compiler = shutil.which("gcc")
     if not compiler:
         raise ToolchainError("SR_NATIVE_COMPILER: AArch64 compiler required")
@@ -313,6 +322,8 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
                     for r in exports["jni_trampolines"] if r["owner"] == image]
                 manifest["tables"][image]["guest_ranges"].sort()
                 manifest["trampoline_slots"][image] += added
+            for name, source in lookups.items() if image == profile["runtime_owner"] else ():
+                (directory / name).write_text(source)
             names = list(exported.get(image, ()))
             if image == profile['runtime_owner'] and 'gl_buffer_shadows' in marshal:
                 names.append('Java_org_armport_runtime_SrEgl_nativeEvent')
@@ -348,6 +359,7 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
             "jni_surface": jni_surface, "jni_natives": len(exports.get("natives", exports.get("native_methods", []))),
             "exact_instruction_map_rows": sum(r[2] for r in tables.values()),
             "translated_objects": "PRESERVED", "provider_admission": "NOT_RUN", "guest_execution": "NOT_RUN",
+            "unavailable_csharp_functions": sorted(declared - PROTOTYPES.keys()),
             "unsupported_syscalls": {image: {str(number): names for number, names in sorted(numbers.items())}
                                      for image, numbers in syscalls.items()}}
         if 'gl_buffer_shadows' in marshal:

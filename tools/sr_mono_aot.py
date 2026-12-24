@@ -35,6 +35,8 @@ PUSH_BYTES, PULL_BYTES = 45_000, 1024 * 1024
 POLL_SECONDS, COMPILE_SECONDS = 5, 3600
 # A method Mono refuses stays without code, and the game stops if it is called.
 _COMPILED = re.compile(r"^Compiled (\d+) out of (\d+) methods", re.M)
+# Mono hands these out as the game runs and aborts when none are left.
+TRAMPOLINES = "ntrampolines=8192,nrgctx-trampolines=4096,nimt-trampolines=2048"
 _ASSEMBLY = re.compile(r"[A-Za-z0-9_.\-]+")
 
 
@@ -57,7 +59,7 @@ def game_files(apk: Path, mono: str) -> tuple[bytes, dict[str, bytes]]:
 def content_key(mono: bytes, assemblies: dict[str, bytes]) -> str:
     digest = hashlib.sha256()
     parts = [("launcher", LAUNCHER.read_bytes()), ("builder", Path(mono_aot.__file__).read_bytes()), ("mono", mono),
-             *sorted(assemblies.items())]
+             ("script", compile_script("libmono.so").encode()), *sorted(assemblies.items())]
     for name, data in parts:
         digest.update(f"{name}\0{len(data)}\0".encode() + hashlib.sha256(data).digest())
     return digest.hexdigest()
@@ -78,11 +80,14 @@ def compile_script(mono: str) -> str:
     return f"""cd "$(dirname "$0")" || exit 1
 echo $$ > pid
 export MONO_PATH=$PWD/m TMPDIR=$PWD HOME=$PWD
+# Otherwise a null reference is a memory fault that Mono turns into a C#
+# exception from its signal handler, which translated code cannot resume from.
+export MONO_DEBUG=explicit-null-checks
 chmod 700 launch
 mkdir -p s
 for file in m/*.dll; do
   name=${{file#m/}}; name=${{name%.dll}}
-  ./launch ./{mono} $PWD/m --aot=full,asmonly,outfile=$PWD/s/$name.s "$file" > s/$name.log 2>&1
+  ./launch ./{mono} $PWD/m --aot=full,asmonly,{TRAMPOLINES},outfile=$PWD/s/$name.s "$file" > s/$name.log 2>&1
   echo "launch exit $?" >> s/$name.log
   echo "$name" >> finished
 done

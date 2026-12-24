@@ -18,7 +18,7 @@ from .io import _jsonl_record, read_json, read_jsonl, sha256_file, write_gzip_js
 from .ownership import build_executable_ownership
 from .progress_reporting import ProgressReporter
 from .sr_boundary import BoundaryImage, survey_boundary_imports
-from .sr_code_coverage import is_accepted, missing_code, packet_entries
+from .sr_code_coverage import FormedPointers, is_accepted, missing_code, packet_entries
 from .sr_compact_index import publish_compact_index
 from .sr_forms import run_sr_form_census
 from .sr_static_stage_cache import STATIC_CACHE, StaticStageCache
@@ -78,9 +78,10 @@ def _untranslated_code(source, packets, rejected, accepted=()):
     """What the product would lack: rejected functions and code no packet enters."""
     with source.open('rb') as handle:
         addresses = [int(section['sh_addr']) for section in ELFFile(handle).iter_sections()]
-    entries = set()
+    entries, formed = set(), FormedPointers(source)
     for packet in packets:
         entries |= packet_entries(packet, addresses)
+        formed.add_packet(packet)
     rows, seen = [], set()
     for item in rejected:
         boundary = (item.get('entry_evidence') or {}).get('boundary') or {}
@@ -91,7 +92,8 @@ def _untranslated_code(source, packets, rejected, accepted=()):
         seen.add(address)
         rows.append(dict(address=address, name=item['symbol'], reason=item['reason']))
     rows += [dict(address=address, name=name, reason='no extracted function starts here')
-             for address, name in missing_code(source, entries).items() if address not in seen]
+             for address, name in sorted({**formed.missing(), **missing_code(source, entries)}.items())
+             if address not in seen]
     for row in rows:
         row['accepted'] = is_accepted(row['address'], row['name'], accepted)
     return rows

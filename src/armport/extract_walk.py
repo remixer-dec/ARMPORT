@@ -29,6 +29,7 @@ from .extract_instructions import (
 from .extract_isa import (
     _candidate_entry_evidence, _candidate_ownership_contract, _decoder_contract,
     _entry_mode_proof,
+    starts_a32_function,
 )
 from .extract_models import (
     _DecodedFunction, _DiscoveredTarget, _Entry, _Mapping, _RelocationEvidence, _Symbol,
@@ -1316,8 +1317,11 @@ class CandidateWalk:
             if data_seen and not any(
                 cursor <= target < self.end for target in self.control_targets
             ):
+                end = self.next_a32_prologue(cursor) if mode == "arm" else self.end
+                if end == cursor:
+                    return
                 self.claim(
-                    cursor, self.end - cursor, "data",
+                    cursor, end - cursor, "data",
                     "unreachable_literal_pool_after_local_frame_exit"
                     if evidence == "unreachable_after_local_frame_exit"
                     else "unreachable_literal_pool_after_noreturn",
@@ -1341,6 +1345,21 @@ class CandidateWalk:
             self.add_instruction(instruction, mode, evidence)
             self.instruction_starts.setdefault(cursor, mode)
             cursor += size
+
+    def next_a32_prologue(self, address: int) -> int:
+        """The first word from ``address`` on that starts a function, or this one's end.
+
+        A function that only a pointer names has no known start yet, so this
+        one's assumed extent can run over it. Left unexplained, its bytes stay
+        available to the search for such functions.
+        """
+
+        for start in range(address + (-address % 4), self.end - 3, 4):
+            offset = start - self.start
+            word = int.from_bytes(self.body[offset:offset + 4], "little")
+            if self.roles[offset] is None and starts_a32_function(word):
+                return start
+        return self.end
 
     def marked_as_code(self, address: int, mode: str) -> bool:
         """Whether the library's own symbols say that code of this state resumes here."""

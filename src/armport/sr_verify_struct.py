@@ -1626,6 +1626,7 @@ def _template_control_lines(
             or rva in function.indirect_call_idioms
             or rva in function.returns
             or rva in function.jump_tables
+            or private_frame
             or proof in RESTORE_PROOFS or proof == CONTEXT_RETURN
             or proof == LINKED_JUMP and transfer != 'dispatch_jump'
         ):
@@ -1667,6 +1668,13 @@ def _template_control_lines(
                 or template.static_target is not None or template.links):
             return None
         transfer_lines = _expected_private_return_lines(rva, guest)
+    elif transfer == 'local_jump_dispatch_or_return':
+        if (not private_frame or rva in function.returns or rva in function.jump_tables
+                or function.catch_owner or proof is not None or pc.ownership == 'owned_packet'
+                or template.static_target is not None or template.links):
+            return None
+        transfer_lines = (*_expected_private_return_lines(rva, guest)[:-2],
+                          'mov sp, x29', 'ldp x29, x30, [sp], #32', 'b sr_dispatch_jump')
     elif transfer == 'jump_table':
         from .sr_jump_tables import LINEAR_JUMP_TABLE_MAX_TARGETS, balanced_jump_dispatch
         if rva not in function.jump_tables or template.static_target is not None or template.links:

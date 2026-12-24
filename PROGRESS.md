@@ -1,6 +1,17 @@
+# Unity: the translated game runs, and calls Android accepts are accepted — 2026-12-24
+
+The Unity 4.0 game runs on a phone. The crashes on the way were each one case of a wider gap, so each class was checked as a whole.
+
+- **Java bridge.** `sr_export_bridge.c` refused calls that Android's runtime accepts, starting with an empty array read into a null buffer. It now follows ART without CheckJNI: empty regions need no buffer, bad ranges raise the Java exception, null strings are allowed, strings have no 64 KB limit, method and field types come from the ID, and deleting an unknown reference only logs. `FromReflected*` and `ToReflected*` are added. Still refused: Java direct buffers used outside a call from Java.
+- **System calls.** Unknown numbers return `ENOSYS` with a log line, unknown ioctls `ENOTTY`; both used to stop the game. The inotify calls are added.
+- **Functions found by name.** `sr_host_lookups.py` generates bridges for the `dlsym` names found in the libraries. `cil_imports.py` adds the system functions that C# declares with `DllImport`. Names without a contract are listed in the native product report as `unavailable_csharp_functions`; calling one stops the game, because Mono without its compiler cannot raise the exception.
+- **Translator.** Transfers, templates and entry discovery cover what Mono's compiler emits. Every C# method was compared against 32-bit execution on the phone, up to method 31,300 of about 35,900.
+- **Development builds** can load newer libraries pushed with adb (`PushedLibraries.java`, `sr_product_package.py --development`); never for release.
+- Tests: `test_sr_host_lookups`, `test_cil_imports`, `jni_surface_linux_tests.c`, and additions to the bridge, system call, marshal, template and extractor tests.
+
 # Unity games with Mono: C# compiled ahead of time and translated — 2026-12-23
 
-Unity games of the Mono era compile their C# on the device, so there was no machine code to translate. Status: a Unity 4.0 game is fully translated, linked, packaged and starts on a phone. It does not reach its first screen yet.
+Unity games of the Mono era compile their C# on the device, so there was no machine code to translate. A Unity 4.0 game was the first one translated this way.
 
 - **C# as a library.** The game's own 32-bit `libmono.so` compiles its assemblies ahead of time on an ARM32 device (`tools/sr_mono_aot.py`, `native/sr_mono_aot/launch.c`). The results are linked into one ARM32 `libcsharp.so`, which registers the assemblies with Mono and turns run-time compilation off. It is then translated like any other library.
 - **Unity version.** `unity_games.py` reads it and decides the route, because newer games ship ARM64 code and need no translation.

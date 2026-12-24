@@ -12,6 +12,10 @@ shared library:
   data. The mapping symbols are rebuilt from what the code does: a word that a
   PC-relative load in the same function reads is a constant, every other word is
   an instruction. Labels that only mark a position stop being functions.
+* Before using an object Mono loads its first word into LR and discards it, so
+  that a null one faults and the signal handler raises the C# exception. That
+  handler cannot resume translated code, and explicit null checks are compiled
+  in, so these loads are removed.
 * Mono's trampoline tables have one label each, and the runtime works out the
   address of every slot. Each slot becomes a function.
 """
@@ -26,6 +30,8 @@ import tempfile
 from pathlib import Path
 from typing import Iterable
 
+import capstone
+from capstone import arm as arm_const
 from elftools.elf.elffile import ELFFile
 
 from .errors import InputError
@@ -44,6 +50,7 @@ _TRAMPOLINES = ("specific_trampolines", "static_rgctx_trampolines", "imt_thunks"
 _TRAMPOLINE_COUNTS, _TRAMPOLINE_SIZES = 4, 10
 # The word Mono writes where code cannot be reached, and the architecture's own.
 _MONO_TRAP, _TRAP = 0xE6000010, 0xE7F000F0
+_NOP = 0xE1A00000
 # Read by the runtime through the address of the PLT entry before them.
 _PLT_SLOT_WORDS = 4
 
@@ -123,6 +130,36 @@ def _trampolines(elf: ELFFile, addresses: dict[str, int]) -> dict[str, list[tupl
     return result
 
 
+def discarded_loads(code: bytes, address: int, literals: set[int]) -> list[int]:
+    """Addresses of ``LDR lr, [rN]`` whose result nothing reads before LR is written again."""
+
+    decoder = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
+    decoder.detail = True
+    words = struct.unpack(f"<{len(code) // 4}I", code[:len(code) // 4 * 4])
+
+    def discarded(index: int) -> bool:
+        while (index := index + 1) < len(words):
+            if address + 4 * index in literals:
+                return False
+            item = next(decoder.disasm(code[4 * index:4 * index + 4], 0), None)
+            if item is None:
+                return False
+            read, written = item.regs_access()
+            if arm_const.ARM_REG_LR in read or words[index] & 0x0FFFFFDF == 0x012FFF1E:  # BX, BLX lr
+                return False
+            # LR carries nothing from one block of compiled C# to another.
+            if words[index] >> 28 == 0xE and (
+                arm_const.ARM_REG_LR in written or arm_const.ARM_REG_PC in written or words[index] >> 25 & 7 == 5
+            ):
+                return True
+        return False
+
+    # Not through SP or R11, which address a method's own variables.
+    return [address + 4 * index for index, word in enumerate(words)
+            if word & 0xFFF0FFFF == 0xE590E000 and word >> 16 & 15 not in (11, 13, 14, 15)
+            and address + 4 * index not in literals and discarded(index)]
+
+
 def _code_end(words: tuple[int, ...]) -> int:
     """How many words of a helper are code; Mono leaves unused words behind some."""
 
@@ -184,7 +221,8 @@ def mark_code(library: Path) -> dict[str, int]:
                  if _label(symbol.name) in {"plt", "plt_end"})
     if [opens for _, opens in plt] != [True, False] * (len(plt) // 2):
         raise InputError("SR_MONO_AOT_LIBRARY: linkage tables are not paired")
-    functions, literals, traps = [], set(), []
+    tables = helpers | {start for table in slots.values() for start, _ in table}
+    functions, literals, traps, loads = [], set(), [], []
     for start in starts:
         following = stops[bisect.bisect_right(stops, start)] if start < limit else limit
         end = min(start + sizes.get(start, following - start), following)
@@ -197,6 +235,8 @@ def mark_code(library: Path) -> dict[str, int]:
         if start in helpers:
             words = tuple(_TRAP if start + 4 * number in reached else word for number, word in enumerate(words))
             constants.update(range(start + 4 * _code_end(words), end, 4))
+        if start not in tables:
+            loads += discarded_loads(code[start - base:end - base], start, constants)
         literals |= constants
         table = bisect.bisect_right(plt, (start, True)) - 1
         if table >= 0 and plt[table][1]:
@@ -231,6 +271,8 @@ def mark_code(library: Path) -> dict[str, int]:
         data[offset + 12] = data[offset + 12] & 0xF0 | _STT_OBJECT
     for address in traps:
         struct.pack_into("<I", data, code_offset + address - base, _TRAP)
+    for address in loads:
+        struct.pack_into("<I", data, code_offset + address - base, _NOP)
     while len(data) % 4:
         data.append(0)
     table_offset = len(data)
@@ -242,7 +284,7 @@ def mark_code(library: Path) -> dict[str, int]:
     struct.pack_into("<II", data, names_header + 16, names_offset, len(moved_strings))
     library.write_bytes(data)
     return {"functions": len(functions), "code_bytes": sum(end - start for start, end in functions) - 4 * len(literals),
-            "constant_bytes": 4 * len(literals)}
+            "constant_bytes": 4 * len(literals), "implicit_null_checks_removed": len(loads)}
 
 
 def registration_source(modules: dict[str, list[str]]) -> str:

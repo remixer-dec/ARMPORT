@@ -76,10 +76,11 @@ def _supported_syscalls() -> frozenset[int]:
 
 def unsupported_syscalls(apk: Path, images: Mapping[str, int]) -> dict[str, dict[int, list[str]]]:
     """Return {image: {number: functions}} for system calls the game makes itself
-    (MOV r7, #number; SVC #0) and the runtime stops on.
+    (MOV r7, #number; SVC #0) and the runtime does not implement.
 
-    Reaching one ends the process, but a crash reporter holds many that run only
-    after a crash, so this is a report and not a build error.
+    The game gets ENOSYS for these (exit ends the process). A crash reporter
+    holds many that run only after a crash, so this is a report and not a
+    build error.
     """
     supported = _supported_syscalls()
     found: dict[str, dict[int, list[str]]] = {}

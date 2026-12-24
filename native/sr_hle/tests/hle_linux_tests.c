@@ -66,7 +66,12 @@ int sr_rt_window_writable(uint32_t address, uint32_t size) {
     return sr_rt_window_readable(address, size);
 }
 void *sr_rt_window_base(void) { return memory; }
-uint32_t sr_rt_host_to_guest(const void *host) { return host != NULL ? 0x12340000 : 0; }
+static const void *test_unmapped_host;
+uint32_t sr_rt_host_to_guest(const void *host) {
+    return host != NULL && host != test_unmapped_host ? 0x12340000 : 0;
+}
+static void test_bridge(void) {}
+const struct sr_hle_host_lookup sr_hle_host_lookups[] = {{"cos", test_bridge}, {0, 0}};
 static struct { uint32_t guest; void (*adapter)(void); } test_hostcalls[80];
 uint32_t sr_rt_register_hostcall(void (*adapter)(void)) {
     size_t slot = 0;
@@ -443,7 +448,19 @@ static int test_syscall_table(void) {
     struct sr_hle_frame f = frame(); f.core[0] = 20; sr_hle_syscall(&f);
     CHECK(f.status == 0 && f.result[0] == (uint32_t)getpid());
     f = frame(); f.core[0] = 9999; sr_hle_syscall(&f);
+    CHECK(f.status == 0 && f.result[0] == UINT32_MAX && errno == ENOSYS);
+    f = frame(); f.core[0] = 1; sr_hle_syscall(&f);
     CHECK(f.status == SR_TRAP_SYSCALL_UNSUPPORTED);
+    f = frame(); f.core[0] = 316; sr_hle_syscall(&f);
+    CHECK(f.status == 0 && (int32_t)f.result[0] >= 0);
+    uint32_t watcher = f.result[0];
+    put_string(0x2400, "/tmp");
+    f = frame(); f.core[0] = 317; f.core[1] = watcher; f.core[2] = 0x2400; f.core[3] = 0x100;
+    sr_hle_syscall(&f); CHECK(f.status == 0 && (int32_t)f.result[0] > 0);
+    uint32_t watch = f.result[0];
+    f = frame(); f.core[0] = 318; f.core[1] = watcher; f.core[2] = watch;
+    sr_hle_syscall(&f); CHECK(f.status == 0 && f.result[0] == 0);
+    close((int)watcher);
     f = frame(); f.core[0] = 240; f.core[1] = 0x2310; f.core[2] = 1; f.core[3] = 1;
     put_u32(0x2310, 0); put_u32(0x8000, 0); put_u32(0x8004, 0); put_u32(0x8008, 0);
     sr_hle_syscall(&f);
@@ -477,7 +494,7 @@ static int test_syscall_table(void) {
     put_u32(next + 4, SS_DISABLE);
     CHECK(ALTSTACK(next, 0) == 0 && ALTSTACK(0, old) == 0 && STACK32(old, 0, SS_DISABLE, 0));
     spill.x19_x28[3] = 120;
-    CHECK(installed_svc(&context, 0, &spill) != 0);
+    CHECK(installed_svc(&context, 0, &spill) == 0 && (uint32_t)spill.x[0] == (uint32_t)-ENOSYS);
 #undef STACK32
 #undef ALTSTACK
     return 0;
@@ -722,7 +739,7 @@ static int test_ioctl_payloads(void) {
     close(inet);
     /* A request without a declared payload is never handed a guest pointer. */
     f = frame(); f.core[0] = 0; f.core[1] = TIOCSTI; f.core[2] = 0x2800; sr_hle_ioctl(&f);
-    CHECK(f.status == SR_TRAP_IMPORT_UNIMPLEMENTED);
+    CHECK(f.status == 0 && f.result[0] == UINT32_MAX && errno == ENOTTY);
     return 0;
 }
 
@@ -805,12 +822,60 @@ static int test_guest_cpuinfo(void) {
     return 0;
 }
 
+static bool test_real_dlopen;
+void *__real_dlopen(const char *path, int mode);
+/* A system function has no address in game code: dlsym returns its bridge, or
+ * null when there is none, as for any function Android does not have. */
+static int test_dlsym_bridges(void) {
+    struct sr_hle_frame f = frame();
+    test_real_dlopen = true;
+    f.core[0] = put_string(0x2800, "libm.so.6"); sr_hle_dlopen(&f);
+    const uint32_t library = f.result[0];
+    CHECK(f.status == 0 && library != 0);
+    void *host = dlopen("libm.so.6", RTLD_NOW);
+    const char *const names[] = {"cos", "sin"};
+    uint32_t found[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        test_unmapped_host = dlsym(host, names[i]);
+        CHECK(test_unmapped_host != NULL);
+        f = frame(); f.core[0] = library; f.core[1] = put_string(0x2800, names[i]); sr_hle_dlsym(&f);
+        CHECK(f.status == 0);
+        found[i] = f.result[0];
+    }
+    test_unmapped_host = NULL;
+    CHECK(found[0] != 0 && found[0] == sr_rt_register_hostcall(test_bridge) && found[1] == 0);
+    f = frame(); f.core[0] = 0; f.core[1] = put_string(0x2800, "cos"); f.result[0] = 7; sr_hle_dlsym(&f);
+    CHECK(f.status == 0 && f.result[0] == 0);
+    dlclose(host);
+    test_real_dlopen = false;
+    return 0;
+}
+
 /* Interposes the host loader to observe what the guest's arguments become. */
 static char test_dl_path[128];
 static int test_dl_mode;
+static bool test_egl;
 void *__wrap_dlopen(const char *path, int mode) {
+    if (test_real_dlopen) return __real_dlopen(path, mode);
+    if (test_egl && strcmp(path, "libEGL.so") == 0) return __real_dlopen(NULL, mode);
     test_dl_path[0] = 0; strncat(test_dl_path, path, sizeof(test_dl_path) - 1); test_dl_mode = mode;
     errno = ENOENT; return NULL;
+}
+__attribute__((visibility("default"))) void *eglGetProcAddress(const char *name) {
+    return strcmp(name, "glUnsupportedEXT") == 0 ? NULL : (void *)test_bridge;
+}
+/* The driver says which functions exist, and only a bridge is callable. */
+static int test_egl_functions(void) {
+    static const struct { const char *name; bool egl, found; } cases[] = {
+        {"cos", true, true}, {"glUnknownEXT", true, false}, {"glUnsupportedEXT", true, false}, {"cos", false, false}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        test_egl = cases[i].egl;
+        struct sr_hle_frame f = frame(); f.core[0] = put_string(0x2800, cases[i].name); f.result[0] = 7;
+        sr_rt_hle_dispatch(&f, SR_HLE_OP_EGLGETPROCADDRESS);
+        CHECK(f.status == 0 && f.result[0] == (cases[i].found ? sr_rt_register_hostcall(test_bridge) : 0));
+    }
+    test_egl = false;
+    return 0;
 }
 static int test_dlopen_arguments(void) {
     static const struct { const char *guest, *host; } paths[] = {
@@ -845,12 +910,12 @@ int main(void) {
         test_pthread_create, test_syscall_table, test_width_structs,
         test_width_functions, test_attr_cond_side_tables, test_dispatch_near_miss,
         test_signal_and_handle_near_misses, test_sigaction_bionic_layout, test_ioctl_payloads,
-        test_guest_cpuinfo, test_dlopen_arguments, test_opensl_contract};
+        test_guest_cpuinfo, test_dlsym_bridges, test_egl_functions, test_dlopen_arguments, test_opensl_contract};
     for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); ++index)
         if (tests[index]() != 0) return 1;
 #ifdef __ANDROID__
     if (test_android_logging()) return 1;
 #endif
-    puts("SR-D3 Linux HLE gate PASS cases=21");
+    puts("SR-D3 Linux HLE gate PASS cases=22");
     return 0;
 }

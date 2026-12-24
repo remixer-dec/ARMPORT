@@ -12,6 +12,7 @@ import re
 
 import threading
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_LITTLE_ENDIAN, CS_MODE_THUMB, Cs, CsError
@@ -256,7 +257,7 @@ def _emit_arithmetic(
     context: TemplateContext,
 ) -> TemplateResult | None:
     instruction = decoded.instruction
-    operands = list(instruction.operands)
+    operands = _data_operands(instruction, instance)
     comparison = decoded.mnemonic in {"cmp", "cmn"}
     if comparison:
         if len(operands) != 2:
@@ -336,7 +337,7 @@ def _emit_logical(
     context: TemplateContext,
 ) -> TemplateResult | None:
     instruction = decoded.instruction
-    operands = list(instruction.operands)
+    operands = _data_operands(instruction, instance)
     test = decoded.mnemonic in {"tst", "teq"}
     unary = decoded.mnemonic in {"mov", "mvn"}
     if test:
@@ -1179,6 +1180,21 @@ def _load_u32(register: str, value: int) -> tuple[str, ...]:
         f"movz {register}, #{value & 0xffff}",
         f"movk {register}, #{value >> 16}, lsl #16",
     )
+
+
+def _data_operands(instruction: Any, instance: TemplateInstance) -> list[Any]:
+    """The operands of a data-processing instruction.
+
+    Capstone reports an A32 constant whose rotation is not the smallest one
+    (as Mono's compiler writes them) as two immediates, value and rotation.
+    """
+    operands = list(instruction.operands)
+    if (instance.isa == "A32" and (instance.encoding[3] >> 1) & 7 == 1
+            and len(operands) > 2 and all(map(_is_immediate, operands[-2:]))):
+        value, rotation = (int(operand.imm) for operand in operands[-2:])
+        rotated = (value >> rotation | value << (32 - rotation)) & 0xFFFF_FFFF
+        operands[-2:] = [SimpleNamespace(type=arm_const.ARM_OP_IMM, imm=rotated)]
+    return operands
 
 
 def _modified_immediate_updates_carry(instance: TemplateInstance) -> bool:

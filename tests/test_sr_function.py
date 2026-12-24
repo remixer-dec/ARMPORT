@@ -1346,6 +1346,31 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         for values in ((0,0),(0,1),(9,0),(9,1)):
             with self.subTest(inputs=values):self.compare_arm([caller,owner],0x1000,text,symbols,values)
 
+    def test_unproved_code_beside_a_helper_that_returns_past_its_caller(self):
+        words=[0xe92d4010,0xe3500000,0x0b000004,0xe2800001,0xe8bd8010,
+            0xe1a00000,0xe1a00000,0xe1a00000,0xe3510000,0x012fff1e,0xe3a00007,0xe8bd8010,
+            0xe92d4010,0xe3500000,0x0bfffff8,0xe2800003,0xe8bd8010] # a second caller no proved path reaches
+        def program(past=True):
+            caller=_function(0,0x1000,[0xe92d4000,0xeb0003fd,0xe280000a,0xe8bd8000],returns={0x100c})
+            owner=_function(1,0x2000,words if past else [*words[:11],0xe12fff1e,*words[12:]],
+                            returns={0x2010,0x2024,0x202c})
+            for pc in owner.pcs[12:]:pc.ownership='fallback_lookup_qualified'
+            owner.entries.append((0x2030,'arm','alternate_entry')) # as a function pointer finds it
+            resolver=_Resolver(EmitLibrary('fixture',Path('x'),Path('x'),Path('x'),BASE),[caller,owner],{},{})
+            resolver.build();return [caller,owner],resolver
+        functions,resolver=program()
+        self.assertEqual(local_subroutine_targets(resolver,functions[1]),{0x2020})
+        text,symbols=self.assemble(functions,resolver)
+        for values in ((0,0),(0,1),(9,0),(9,1)):
+            for entry in (0x1000,0x2030):
+                with self.subTest(entry=entry,inputs=values):self.compare_arm(functions,entry,text,symbols,values)
+        functions,resolver=program(past=False)
+        self.assertFalse(local_subroutine_targets(resolver,functions[1]))
+        # Code that a private call can run keeps its owner's exits under proof.
+        functions,resolver=program();functions[1].pcs[11].ownership='fallback_lookup_qualified'
+        functions[1].returns.discard(0x202c)
+        self.assertFalse(local_subroutine_targets(resolver,functions[1]))
+
     def test_nested_private_calls_can_return_through_an_active_ancestor(self):
         owner=_function(0,0x1000,[
             0xe92d4010,0xeb000005,0xe2800002,0xe8bd8010, # main -> helper at0x1020

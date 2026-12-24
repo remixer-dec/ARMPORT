@@ -9,7 +9,7 @@ from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
 from unicorn.arm_const import (UC_ARM_REG_SP, UC_ARM_REG_R0, UC_ARM_REG_R4,
                                 UC_ARM_REG_R12, UC_ARM_REG_PC)
 
-from armport.sr_address_taken_entries import pic_pointer_escapes
+from armport.sr_address_taken_entries import CORE_REGISTERS, formed_pointers, names_a_function, pic_pointer_escapes
 from armport.sr_callback_entries import bind_callback_entries
 
 
@@ -166,6 +166,13 @@ literal: .word 0x2001 - 0x100c
         self.assertEqual([(r['pointer'],r['escape_kind']) for r in rows],
                          [(0x2000,'call_argument'),(0x2000,'stack_call_argument')])
 
+    def test_link_and_jump_pair_is_a_call_without_a_recorded_idiom(self):
+        body, pcs = self.fixture()
+        pcs[-3].encoding = bytes.fromhex('0fe0a0e1')  # mov lr,pc
+        pcs[-2].encoding = bytes.fromhex('0cf094e5')  # ldr pc,[r4,#12]
+        self.assertEqual([row['escape_kind'] for row in self.prove(body, pcs, 0x1000)],
+                         ['stack_call_argument'])
+
     def test_stack_call_argument_matches_independent_arm_execution(self):
         # libfmodex FLAC__bitreader_init: read_callback_ is the 14th argument
         # word, spilled before a by-value struct copy from unknown memory.
@@ -245,3 +252,44 @@ literal: .word 0x2000 - .Lafter - 4 - 0x1000
         emulator.emu_start(0x1000, rows[-1]['escape_pc']+4)
         self.assertEqual(int.from_bytes(emulator.mem_read(0x9000, 4), 'little'), 0x2000)
         self.assertEqual(int.from_bytes(emulator.mem_read(0x9108, 4), 'little'), 0x2000)
+
+
+class FormedPointerTests(unittest.TestCase):
+    """The constant can go through a stack slot and across branches before PC is added."""
+
+    def formed(self, *words, constant=0x100):
+        rows = []
+        for index, (word, *written) in enumerate(words):
+            rows.append((0x1000 + 4 * index, word, [CORE_REGISTERS[name] for name in written]))
+        return formed_pointers(rows, lambda address: constant)
+
+    def test_constant_kept_in_a_stack_slot(self):
+        found = self.formed((0xE59F3020, 'r3'),      # ldr r3, [pc, #32]
+                            (0xE58D3008,),           # str r3, [sp, #8]
+                            (0x0A000000,),           # beq
+                            (0xE59D1008, 'r1'),      # ldr r1, [sp, #8]
+                            (0xE08F1001, 'r1'))      # add r1, pc, r1
+        self.assertEqual(found, {0x1010 + 8 + 0x100: 0x1010})
+
+    def test_overwritten_or_called_over_constant_is_not_used(self):
+        load, add = (0xE59F1020, 'r1'), (0xE08F1001, 'r1')
+        self.assertEqual(self.formed(load, (0xE5931000, 'r1'), add), {})  # ldr r1, [r3]
+        self.assertEqual(self.formed(load, (0xEB000000, 'lr'), add), {})  # bl
+        self.assertEqual(self.formed((0xE1A0E00F, 'lr')), {})             # mov lr, pc
+
+    def test_what_names_a_function(self):
+        self.assertTrue(names_a_function(0xE92D4800, 0))             # push {fp, lr}
+        self.assertTrue(names_a_function(0xE3500000, 0xE12FFF1E))    # after bx lr
+        self.assertTrue(names_a_function(0xE3500000, 0xE8BD8010))    # after pop {r4, pc}
+        self.assertFalse(names_a_function(0xE3500000, 0xE1A00000))
+
+    def test_function_inside_the_extent_before_it_gets_an_entry(self):
+        words = [0xE59F0008, 0xE08F0000, 0xE1A00000, 0xE12FFF1E, 8, 0xE92D4800, 0xE8BD8800]
+        words[4] = 0x1014 - (0x1004 + 8)
+        body = b''.join(word.to_bytes(4, 'little') for word in words)
+        owner = SimpleNamespace(
+            entries=[(0x1000, 'arm', 'primary_function_entry')],
+            pcs=[SimpleNamespace(rva=0x1000 + 4 * i, isa='A32', encoding=body[4 * i:4 * i + 4])
+                 for i in (0, 1, 2, 3, 5, 6)])
+        bind_callback_entries([owner], {}, {1: (0x1000, body)})
+        self.assertEqual(owner.entries[1:], [(0x1014, 'arm', 'address_taken_entry')])

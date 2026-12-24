@@ -64,6 +64,8 @@ def main() -> int:
                         help="keep the original 32-bit libraries, so 32-bit-only devices can install the APK")
     parser.add_argument("--function-names", action="store_true",
                         help="ship the original function names, for on-device profilers and crash logs")
+    parser.add_argument("--development", action="store_true",
+                        help="let the installed game load newer libraries pushed with adb (PushedLibraries.java); not for release")
     parser.add_argument("--build-id", help="unique build name; defaults to the run directory name")
     parser.add_argument("--name", default="", help="fixed APK name, e.g. the product (default: the build id)")
     parser.add_argument("-o", "--output", type=Path, required=True, help="new local result directory")
@@ -95,6 +97,8 @@ def main() -> int:
         if args.product_profile:
             product = _packaging_profile(product, read_json(args.product_profile))
         start, popup = start_options(product)
+        if args.development:
+            start = {"choices": [], **(start or {}), "development": True}
         booster = product.get("thread_booster", False)
         ndk = required_setting("ARMPORT_WORKER_NDK_ROOT") if booster else ""
         names = sorted(manifest["libraries"])
@@ -172,7 +176,7 @@ def main() -> int:
         "guest_symbols": [] if strip else sorted(name for name, path in sources.items()
                                                  if path.parent == named),
         "original_apk": args.apk.name, "game_text": text, "builder_apk": published,
-        "remote_work": remote_dir, "installation": "NOT_RUN", "detail": line})
+        "remote_work": remote_dir, "development": args.development, "installation": "NOT_RUN", "detail": line})
     print(f"sr-product-package=PASS libraries={len(names)} builder_apk={published}")
     return 0
 
