@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import struct
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 from elftools.elf.elffile import ELFFile
@@ -28,7 +29,7 @@ from .sr_boundary import load_boundary_ledger
 from .sr_exports import generate_export_kit, generate_jni_surface_kit
 from .sr_import_contracts import PROTOTYPES
 from .sr_host_lookups import (MANAGED_ERRORS, ManagedImports, game_lookups, imported_by,
-                              render_lookup_sources)
+                              render_game_text, render_lookup_sources, render_touch_drag, STRING_MAKERS)
 from .sr_guest_objects import guest_definitions, resolve_guest_objects, unsupported_syscalls
 from .sr_marshal import generate_marshal_kit
 from .io import tree_identity
@@ -37,20 +38,20 @@ from .sr_module import (SR_DISPATCH_TRAMPOLINE, SR_ISA_ARM, SR_ISA_THUMB,
 from .sr_product import (profile_from_manifest, render_android_product_config,
                          render_product_version_script, safe_library_name, with_device_settings)
 from .sr_thunkgen import load_thunk_plan, validate_thunk_plan
-from .unity_engine import frame_limit_slot
+from .unity_engine import ENGINE_ASSEMBLY, frame_limit_slot, text_functions, touch_drag
 
 
 NATIVE_SOURCES = (
     "sr_hle/sr_opensl.c", "sr_hle/sr_opensl.S",
     "sr_hle/sr_hle_core.c", "sr_hle/sr_hle_format.c", "sr_hle/sr_hle_syscall.c",
-    "sr_hle/sr_hle_thread.c", "sr_hle/sr_hle_width.c",
+    "sr_hle/sr_hle_thread.c", "sr_hle/sr_hle_width.c", "sr_hle/sr_unity_drag.c", "sr_hle/sr_unity_text.c", "sr_hle/sr_unity_words.c",
     "sr_marshal/sr_marshal_activity.c", "sr_marshal/sr_marshal_bridge.c",
     "sr_marshal/sr_marshal_handle.c", "sr_marshal/sr_marshal_jni.c",
     "sr_marshal/sr_marshal_wide.c", "sr_marshal/sr_marshal_file.c", "sr_marshal/sr_marshal_gl.c",
     "sr_marshal/sr_gl_depth_offset.c",
     "sr_export/sr_export_bridge.c",
 )
-NATIVE_HEADERS = ("sr_hle/sr_hle.h", "sr_hle/sr_hle_internal.h", "sr_hle/sr_guest_abi32.h",
+NATIVE_HEADERS = ("sr_hle/sr_hle.h", "sr_hle/sr_hle_internal.h", "sr_hle/sr_guest_abi32.h", "sr_hle/sr_unity_words.h",
                   "sr_hle/sr_opensl.h", "sr_hle/sr_opensl_abi.h",
                   "sr_marshal/sr_marshal.h", "sr_marshal/sr_marshal_sysconf.inc",
                   "sr_marshal/sr_marshal_varargs.h", "sr_marshal/sr_marshal_printf.inc",
@@ -253,13 +254,26 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
     if "libunity.so" in images and (found := frame_limit_slot(armv7_library(apk, "libunity.so") or b"")):
         slot, setter, getter = (images["libunity.so"] + value for value in found)
         frame_limit = slot, setter, getter
+    drag = None
+    if speed := profile.get("unity_touch_drag"):
+        with zipfile.ZipFile(apk) as archive:
+            found = touch_drag(armv7_library(apk, "libunity.so") or b"", archive.read(ENGINE_ASSEMBLY))
+        if found is None or "libunity.so" not in images:
+            raise InputError("SR_NATIVE_TOUCH_DRAG: this game's engine does not report touches in a known way")
+        drag = render_touch_drag(found, images["libunity.so"], speed)
+    text = None
+    makers = [definitions.get("libmono.so", {}).get(name, (0, 0))[0] for name in STRING_MAKERS]
+    if "libunity.so" in images and all(makers):
+        with zipfile.ZipFile(apk) as archive:
+            if functions := text_functions(armv7_library(apk, "libunity.so") or b"", archive.read(ENGINE_ASSEMBLY)):
+                text = render_game_text(functions, images["libunity.so"], makers)
     syscalls = unsupported_syscalls(apk, images)
     imports = game_imports(apk) if "libmono.so" in images else set()
     declared = system_functions(imports)
     errors = tuple(definitions.get("libmono.so", {}).get(name, (0, 0))[0] for name in MANAGED_ERRORS)
     managed = ManagedImports(frozenset(imports), errors) if imports and all(errors) else None
     lookups = render_lookup_sources(game_lookups(apk, images) | (declared & PROTOTYPES.keys()), profile["runtime_owner"],
-                                    imported_by(plan, profile["runtime_owner"]), managed,
+                                    imported_by(plan, profile["runtime_owner"]), managed, drag, text,
                                     error_strings=True, file_views=True)
     if lookups:
         owner["android_libraries"] = sorted({*owner["android_libraries"], "android"})
@@ -360,7 +374,7 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         shutil.copyfile(work / "d4/sr_boundary_data.c", output / "shared/sr_boundary_data.c")
         shutil.copyfile(work / "d5/export-plan.json", output / "export-plan.json")
         shutil.copyfile(root / "native/sr_module/build-android.sh", output / "build-android.sh")
-        (output / "product-build.conf").write_text(render_android_product_config(profile, start_text=start_text, frame_limit=frame_limit))
+        (output / "product-build.conf").write_text(render_android_product_config(profile, start_text=start_text, frame_limit=frame_limit, touch_drag=drag is not None, game_text=text is not None))
         report = {"schema": "armport_sr_native_product_v1", "decision": "GENERATED",
             "base_link_kit_identity": base["artifact_identity"], "marshal_plan_id": marshal["marshal_plan_id"],
             "export_plan_id": exports["export_plan_id"], "native_sources": len(NATIVE_SOURCES),

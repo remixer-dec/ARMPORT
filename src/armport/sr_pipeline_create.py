@@ -23,8 +23,9 @@ from elftools.elf.dynamic import DynamicSection
 from elftools.elf.elffile import ELFFile
 
 from . import sr_pipeline
-from .apk_libraries import ABI_DIRECTORY, armv7_library_entries
+from .apk_libraries import ABI_DIRECTORY, armv7_library, armv7_library_entries
 from .errors import InputError
+from .game_fixes import game_fixes
 from .game_engines import detect_engine
 from .guest_libc import FAMILIES, GUEST_LIBC, PROVIDED, with_families
 from .io import sha256_file, write_json
@@ -33,6 +34,7 @@ from .sr_contract import get_sr_contract
 from .sr_exports import scan_apk_dex
 from .sr_guest_optimizations import OPTION_PROPERTIES
 from .sr_product import GL_UPLOAD_SYMBOLS, product_image_ranges, validate_product_profile
+from .unity_engine import ENGINE_ASSEMBLY, text_functions
 from .unity_games import compiled_csharp, inspect_unity
 from .unity_text import GameText, extract_csv, read_translations
 
@@ -289,25 +291,42 @@ def game_text(pipelines_root: Path, value: str, upload: ApkUpload | None = None)
     """The texts of a Unity game as a CSV file."""
 
     try:
-        data = extract_csv(_resolve_apk(pipelines_root, value, upload))
+        apk = _resolve_apk(pipelines_root, value, upload)
+        data = extract_csv(apk, game_fixes(apk).get("languages"))
     except ValueError as error:
         raise InputError(f"SR_NEW_PIPELINE: {error}") from error
     return {"csv": data.decode("utf-8")}
 
 
-def _translations(apk: Path, text: dict[str, Any]) -> bytes:
-    """The checked CSV file of ``text``, for the language it names."""
+def check_text(pipelines_root: Path, value: str, text: dict[str, Any], upload: ApkUpload | None = None) -> dict[str, Any]:
+    """Whether the game can show translations: the letters that some of its fonts lack, by language and font."""
 
-    data = str(text.get("csv") or "").encode()
     try:
-        languages = read_translations(data)
-        if text.get("language") not in languages:
-            raise ValueError(f"choose one of the filled translation columns: {', '.join(languages) or 'there are none'}")
-        with zipfile.ZipFile(apk) as archive:
-            GameText(archive).translated(languages[text["language"]])
+        apk = _resolve_apk(pipelines_root, value, upload)
     except ValueError as error:
         raise InputError(f"SR_NEW_PIPELINE: {error}") from error
-    return data
+    return {"unshown": _translations(apk, text)[1]}
+
+
+def _translations(apk: Path, text: dict[str, Any]) -> tuple[bytes, dict[str, dict[str, str]]]:
+    """The checked CSV file of ``text``, for the languages it names, and what check_text() reports."""
+
+    data, unshown = str(text.get("csv") or "").encode(), {}
+    try:
+        filled = read_translations(data)
+        with zipfile.ZipFile(apk) as archive:
+            if not text_functions(armv7_library(apk, "libunity.so") or b"", archive.read(ENGINE_ASSEMBLY)):
+                raise ValueError("this version of Unity draws text in a way that is not supported yet")
+            game = GameText(archive)
+            for language in text["languages"]:
+                if language not in filled:
+                    raise ValueError(f"choose filled translation columns: {', '.join(filled) or 'there are none'}")
+                game.translated(filled[language])
+                if game.unshown:
+                    unshown[language] = game.unshown
+    except ValueError as error:
+        raise InputError(f"SR_NEW_PIPELINE: {error}") from error
+    return data, unshown
 
 
 def propose(libraries: list[dict[str, Any]], selected: list[str], *, project: str) -> dict[str, Any]:
@@ -431,7 +450,7 @@ def product_profile(proposal: dict[str, Any]) -> dict[str, Any]:
     if extras.get("thread_booster"):
         profile["thread_booster"] = True
     if proposal.get("game_text"):
-        profile["game_text"] = {"file": proposal["game_text"]["file"], "language": proposal["game_text"]["language"]}
+        profile["game_text"] = {"file": proposal["game_text"]["file"], "languages": list(proposal["game_text"]["languages"])}
     return profile
 
 
@@ -465,14 +484,18 @@ def create_pipeline(pipelines_root: Path, apk_value: str, proposal: dict[str, An
     text_path = workspace / "projects" / project / "configs" / f"{pipeline_id}-text.csv"
     text = proposal.get("game_text") or None
     if text:
-        proposal = {**proposal, "game_text": {"language": str(text.get("language")), "file": _relative(text_path, repo)}}
-    profile = product_profile(proposal)
+        text = {**text, "languages": [str(name) for name in text.get("languages") or []]}
+        proposal = {**proposal, "game_text": {"languages": text["languages"], "file": _relative(text_path, repo)}}
+    apk = _resolve_apk(pipelines_root, apk_value, upload)
+    fixes = game_fixes(apk)
+    profile = {**product_profile(proposal), **fixes.get("profile", {})}
+    if text and fixes.get("translation_prefs"):
+        profile["game_text"]["player_prefs"] = fixes["translation_prefs"]
     validate_product_profile(profile)
     ranges = product_image_ranges(profile)
     if ("display" in profile or "thread_booster" in profile) and profile.get("mod_support", True):
         raise InputError("SR_NEW_PIPELINE: the game options need mod support to be off")
 
-    apk = _resolve_apk(pipelines_root, apk_value, upload)
     project_root = workspace / "projects" / project
     inputs = project_root / "inputs" / "armeabi-v7a"
     profile_path = project_root / "configs" / f"{pipeline_id}-product.json"
@@ -480,7 +503,7 @@ def create_pipeline(pipelines_root: Path, apk_value: str, proposal: dict[str, An
     for path in (profile_path, text_path):
         if path.exists():
             raise InputError(f"SR_NEW_PIPELINE: {_relative(path, repo)} already exists")
-    translations = _translations(apk, text) if text else b""
+    translations = _translations(apk, text)[0] if text else b""
 
     def relative(path: Path) -> str:
         return _relative(path, repo)

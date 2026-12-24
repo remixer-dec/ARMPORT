@@ -71,6 +71,18 @@ uint32_t sr_rt_host_to_guest(const void *host) {
     return host != NULL && host != test_unmapped_host ? 0x12340000 : 0;
 }
 static void test_bridge(void) {}
+const struct sr_hle_touch_drag sr_hle_touch_drag = {0, 0x1400, 0x1500, 0x1600, 0x1700, 4, 12, 1, 2.0F, test_bridge};
+static const struct sr_hle_text_function test_text_functions[] = {
+    {0, 0x1800, 1, 6, SR_HLE_TEXT_CONTENT, test_bridge}, {0, 0x1804, 1, 2, SR_HLE_TEXT_STRING, test_bridge},
+    {0, 0x1808, 0, 1, SR_HLE_TEXT_RESULT, test_bridge}};
+const struct sr_hle_game_text sr_hle_game_text = {test_text_functions, 3, 0x1900, 0x1904, 0x1908, 0x190C};
+static uint32_t test_strings = 0x60000, test_kept, test_released, test_drawn, test_drawn_words[6];
+static struct { uint32_t id; float position[2], delta[2], duration; uint32_t taps, phase; } test_touch;
+static float test_clock, test_delta_time;
+static uint32_t float_bits(float value) { uint32_t bits; memcpy(&bits, &value, 4); return bits; }
+int sr_rt_replace_engine_function(const struct sr_runtime_tables *tables, uint32_t slot, uint32_t original, uint32_t replacement) {
+    (void)tables; (void)slot; (void)original; (void)replacement; return 0;
+}
 const struct sr_hle_host_lookup sr_hle_host_lookups[] = {{"cos", test_bridge}, {0, 0}};
 static void test_missing_library(void) {}
 static void test_missing_function(void) { (void)memory; }
@@ -164,6 +176,29 @@ int sr_rt_call_guest(struct sr_guest_call *call) {
         if (test_callback_failure) return test_callback_failure;
         test_observe_callback(call);
     }
+    if (call->target == 0x1900) { call->result[0] = 0x77; return SR_CALL_OK; }
+    if (call->target == 0x1904) {
+        if (call->arguments[0] != 0x77) return SR_CALL_INDIRECT_MISS;
+        call->result[0] = test_strings;
+        memcpy(memory + test_strings + 8, &call->arguments[1], 4);
+        test_strings += 16 + 2 * call->arguments[1] + (call->arguments[1] & 1) * 2;
+        return SR_CALL_OK;
+    }
+    if (call->target == 0x1908) { call->result[0] = ++test_kept; return SR_CALL_OK; }
+    if (call->target == 0x190C) { ++test_released; return SR_CALL_OK; }
+    if (call->target >= 0x1800 && call->target <= 0x1808) {
+        memcpy(test_drawn_words, call->arguments, 16);
+        if (call->stack_argument_count == 2) memcpy(test_drawn_words + 4, call->stack_arguments, 8);
+        if (call->target == 0x1800) memcpy(&test_drawn, memory + call->arguments[1] + 8, 4);
+        if (call->target == 0x1804) test_drawn = call->arguments[1];
+        call->result[0] = call->target == 0x1808 ? test_drawn : 0x55;
+        call->result[1] = 0x66;
+        return SR_CALL_OK;
+    }
+    if (call->target == 0x1400) { memcpy(memory + call->arguments[0], &test_touch, sizeof(test_touch)); return SR_CALL_OK; }
+    if (call->target == 0x1500) { call->result[0] = float_bits(test_delta_time); return SR_CALL_OK; }
+    if (call->target == 0x1600) { call->result[0] = float_bits(0.02F); return SR_CALL_OK; }
+    if (call->target == 0x1700) { call->result[0] = float_bits(test_clock); return SR_CALL_OK; }
     if (call->target == 0x1100) { call->result[0] = 0x4000; return SR_CALL_OK; }
     if (call->target == 0x1200) {
         snprintf(test_exception, sizeof(test_exception), "%s.%s", (char *)memory + call->arguments[1],
@@ -919,6 +954,82 @@ static int test_managed_imports(void) {
     }
     return 0;
 }
+/* Each step's movement counts once, whatever the frame rate; drawn frames keep Unity's value. */
+static int test_touch_drag(void) {
+    static const struct { float time, x; uint32_t phase; bool drawn; float moved; uint32_t reported; } steps[] = {
+        {1.00F, 100, 0, false, 0, 0}, {1.02F, 103.25F, 1, false, 6, 1}, {1.02F, 103.25F, 1, false, 6, 1},
+        {1.03F, 110, 1, true, 77, 1}, {1.04F, 110, 2, false, 14, 1}, {1.06F, 110, 2, false, 0, 2},
+        {1.50F, 300, 1, false, 0, 1}, {1.52F, 290, 1, false, -20, 1}};
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        test_clock = steps[i].time; test_delta_time = steps[i].drawn ? 0.01F : 0.02F;
+        test_touch.id = 3; test_touch.position[0] = steps[i].x; test_touch.delta[0] = 77; test_touch.phase = steps[i].phase;
+        struct sr_hle_frame f = frame(); f.core[0] = 0x2800;
+        sr_rt_hle_unity_touch(&f);
+        float moved; uint32_t phase;
+        memcpy(&moved, memory + 0x2800 + 12, 4); memcpy(&phase, memory + 0x2800 + 28, 4);
+        CHECK(f.status == 0 && moved == steps[i].moved && phase == steps[i].reported);
+    }
+    return 0;
+}
+static uint32_t mono_string(uint32_t at, const char *text) {
+    const uint32_t length = (uint32_t)strlen(text);
+    memcpy(memory + at + 8, &length, 4);
+    for (uint32_t i = 0; i < length; ++i) { memory[at + 12 + 2 * i] = (uint8_t)text[i]; memory[at + 13 + 2 * i] = 0; }
+    return at;
+}
+static bool is_text(uint32_t string, const char *text) {
+    uint32_t length; memcpy(&length, memory + string + 8, 4);
+    if (length != strlen(text)) return false;
+    for (uint32_t i = 0; i < length; ++i) if (memory[string + 12 + 2 * i] != (uint8_t)text[i]) return false;
+    return true;
+}
+static void put_entry(FILE *file, const char *source, const char *text) {
+    const uint16_t sizes[2] = {(uint16_t)strlen(source), (uint16_t)strlen(text)};
+    fwrite(sizes, 2, 2, file);
+    for (; *source != 0; ++source) { fputc(*source, file); fputc(0, file); }
+    for (; *text != 0; ++text) { fputc(*text, file); fputc(0, file); }
+}
+/* The game's strings stay; only what the engine gets for drawing changes. */
+static int test_game_text(void) {
+    char path[] = "/tmp/sr-text-XXXXXX";
+    FILE *file = fdopen(mkstemp(path), "wb");
+    CHECK(file != NULL);
+    const uint32_t header[3] = {0x58545241, 0, 3};
+    fwrite(header, 4, 3, file);
+    put_entry(file, "Pay ", "Bezahle "); put_entry(file, "Ring", " Ringe"); put_entry(file, "Yes", "Ja");
+    fclose(file);
+    setenv("ARMPORT_LANGUAGE_TEXTS", "", 1); CHECK(sr_rt_hle_game_text(NULL) == 0);
+    setenv("ARMPORT_LANGUAGE_TEXTS", "/tmp/no-such-file", 1); CHECK(sr_rt_hle_game_text(NULL) == ENOENT);
+    setenv("ARMPORT_LANGUAGE_TEXTS", path, 1); CHECK(sr_rt_hle_game_text(NULL) == 0);
+    unlink(path);
+    const uint32_t content = 0x3000, own = mono_string(0x3100, "Pay 100Ring");
+    put_u32(content + 8, own); put_u32(0x8000, 0x44); put_u32(0x8004, 0x45);
+    for (int turn = 0; turn < 2; ++turn) {  /* The second one comes from the table. */
+        struct sr_hle_frame f = frame(); f.core[0] = 0x40; f.core[1] = content; f.core[3] = 0x43;
+        sr_rt_hle_unity_text(&f, 0);
+        CHECK(f.status == 0 && f.result[0] == 0x55 && f.result[1] == 0x66 && is_text(test_drawn, "Bezahle 100 Ringe"));
+        CHECK(get_u32(content + 8) == own && is_text(own, "Pay 100Ring") && test_kept == 1);
+        CHECK(test_drawn_words[0] == 0x40 && test_drawn_words[3] == 0x43 && test_drawn_words[4] == 0x44 && test_drawn_words[5] == 0x45);
+    }
+    struct sr_hle_frame f = frame(); f.core[1] = mono_string(0x3200, "Yes"); sr_rt_hle_unity_text(&f, 1);
+    CHECK(f.status == 0 && is_text(test_drawn, "Ja"));
+    f = frame(); sr_rt_hle_unity_text(&f, 2);  /* The game reads back what it wrote. */
+    CHECK(f.status == 0 && is_text(f.result[0], "Yes"));
+    f = frame(); f.core[1] = mono_string(0x3200, "Unknown name"); sr_rt_hle_unity_text(&f, 1);
+    CHECK(f.status == 0 && test_drawn == 0x3200 && test_released == 0);
+    f = frame(); sr_rt_hle_unity_text(&f, 1); CHECK(f.status == 0 && test_drawn == 0);
+    f = frame(); sr_rt_hle_unity_text(&f, 0); CHECK(f.status == 0);
+    /* Enough other texts push the first ones out of the table. */
+    for (uint32_t i = 0; i < 3000; ++i) {
+        char text[32]; snprintf(text, sizeof(text), "Pay %u", i);
+        test_strings = 0x60000;
+        f = frame(); f.core[1] = mono_string(0x3200, text); sr_rt_hle_unity_text(&f, 1);
+        snprintf(text, sizeof(text), "Bezahle %u", i);
+        CHECK(f.status == 0 && is_text(test_drawn, text));
+    }
+    CHECK(test_released > 0 && test_released < test_kept);
+    return 0;
+}
 static int test_dlopen_arguments(void) {
     static const struct { const char *guest, *host; } paths[] = {
         {"/system/lib/libOpenSLES.so", "libOpenSLES.so"}, {"/vendor/lib/libGLESv2.so", "libGLESv2.so"},
@@ -952,7 +1063,7 @@ int main(void) {
         test_pthread_create, test_syscall_table, test_width_structs,
         test_width_functions, test_attr_cond_side_tables, test_dispatch_near_miss,
         test_signal_and_handle_near_misses, test_sigaction_bionic_layout, test_ioctl_payloads,
-        test_guest_cpuinfo, test_dlsym_bridges, test_managed_imports, test_egl_functions, test_dlopen_arguments, test_opensl_contract};
+        test_guest_cpuinfo, test_dlsym_bridges, test_managed_imports, test_egl_functions, test_touch_drag, test_game_text, test_dlopen_arguments, test_opensl_contract};
     for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); ++index)
         if (tests[index]() != 0) return 1;
 #ifdef __ANDROID__

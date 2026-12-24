@@ -489,7 +489,7 @@ def _special_import_body(symbol: str, operation: str) -> str:
     platform_declaration = (['#if !defined(__ANDROID__)',
         '__asm__(".weak __system_property_get");', '#endif']
         if symbol == '__system_property_get' else
-        ([f'__asm__(".weak {symbol}");'] if symbol in {'bsd_signal', '__svfscanf'} or symbol in STDIO_OWNED or symbol in ZLIB_CONTRACTS else []))
+        ([f'__asm__(".weak {symbol}");'] if symbol in {'bsd_signal', '__svfscanf', 'getdomainname'} or symbol in STDIO_OWNED or symbol in ZLIB_CONTRACTS else []))
     return '\n'.join([*platform_declaration,
         '__attribute__((visibility("hidden")))',
         f'void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{',

@@ -61,7 +61,7 @@ sr_compile_c() {
 set --
 for source in sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c \
               sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c sr_variants.c \
-              sr_hle_core.c sr_hle_format.c sr_hle_syscall.c sr_hle_thread.c sr_hle_width.c sr_opensl.c \
+              sr_hle_core.c sr_hle_format.c sr_hle_syscall.c sr_hle_thread.c sr_hle_width.c sr_unity_drag.c sr_unity_text.c sr_unity_words.c sr_opensl.c \
               sr_marshal_activity.c sr_marshal_bridge.c sr_marshal_handle.c sr_marshal_jni.c \
               sr_marshal_wide.c sr_marshal_file.c sr_export_bridge.c sr_marshal_gl.c; do
     object=$output/objects/runtime/${source%.c}.o

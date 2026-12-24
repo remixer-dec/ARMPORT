@@ -159,6 +159,8 @@ class ApkPackageTests(unittest.TestCase):
             (root / "start/classes.dex").write_bytes(b"start")
             (root / "start/start-screen.json").write_text('{"choices": []}')
             (root / "fixed").mkdir()
+            (root / "start/languages").mkdir()
+            (root / "start/languages/0.zip").write_bytes(b"translation")
             with zipfile.ZipFile(root / "in.apk", "w") as archive:
                 archive.writestr("AndroidManifest.xml", manifest())
                 archive.writestr("classes.dex", b"game")
@@ -168,6 +170,7 @@ class ApkPackageTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             with zipfile.ZipFile(root / "out.apk") as archive:
                 self.assertEqual((archive.read("classes.dex"), archive.read("classes2.dex")), (b"game", b"start"))
+                self.assertEqual(archive.read("assets/armport-language/0.zip"), b"translation")
                 self.assertEqual(json.loads(archive.read("assets/armport-start.json")),
                                  {"activity": "com.game.Game", "choices": []})
                 self.assertEqual(outline(archive.read("AndroidManifest.xml")), [

@@ -29,7 +29,7 @@ fmod=$kit/libfmodex_so
 mbexp=$kit/libMBExpMobile_so
 "$clang" -std=c11 $flags -shared -fuse-ld=lld \
     "$fmod/sr_thunks.c" "$fmod/sr_thunks.S" "$fmod/sr_trampolines.c" \
-    "$hle/sr_hle_core.c" "$hle/sr_hle_format.c" "$hle/sr_hle_syscall.c" "$hle/sr_hle_thread.c" "$hle/sr_hle_width.c" "$hle/sr_opensl.c" "$hle/sr_opensl.S" \
+    "$hle/sr_hle_core.c" "$hle/sr_hle_format.c" "$hle/sr_hle_syscall.c" "$hle/sr_hle_thread.c" "$hle/sr_hle_width.c" "$hle/sr_unity_drag.c" "$hle/sr_unity_text.c" "$hle/sr_unity_words.c" "$hle/sr_opensl.c" "$hle/sr_opensl.S" \
     -pthread -ldl -Wl,-soname,libfmodex.so -Wl,-z,max-page-size=16384 -Wl,--build-id=none \
     -o "$output/libraries/libfmodex.so"
 "$clang" -std=c11 $flags -shared -fuse-ld=lld \

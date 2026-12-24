@@ -104,8 +104,8 @@ class SrRuntimeTests(unittest.TestCase):
         completed = self.run_case("start_text")
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
-    def test_frame_limit(self) -> None:
-        completed = self.run_case("frame_limit")
+    def test_engine_function(self) -> None:
+        completed = self.run_case("engine_function")
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_heap_basic(self) -> None:

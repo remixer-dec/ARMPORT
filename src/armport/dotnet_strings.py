@@ -1,7 +1,6 @@
-"""The string literals of a .NET assembly (its #US heap), read and replaced in place.
+"""The string literals of a .NET assembly (its #US heap) and the methods that use them.
 
-Compiled C# names a literal by its position in the heap, so a new text has to
-fit the space of the old one. Like unity_assets.py this imports nothing of ARMport.
+Like unity_assets.py this imports nothing of ARMport.
 """
 
 from __future__ import annotations
@@ -9,28 +8,15 @@ from __future__ import annotations
 import struct
 from collections.abc import Iterator
 
+from .dotnet_metadata import INVALID, Metadata
 
 def _heap(data: bytes) -> tuple[int, int]:
-    """Offset and size of the #US heap, or (0, 0)."""
+    """Offset and size of the #US heap, or zeros."""
 
     try:
         if data[:2] != b"MZ":
             return 0, 0
-        pe, = struct.unpack_from("<I", data, 60)
-        sections, = struct.unpack_from("<H", data, pe + 6)
-        optional, = struct.unpack_from("<H", data, pe + 20)
-        table = pe + 24 + optional
-        directories = pe + 24 + (96 if struct.unpack_from("<H", data, pe + 24)[0] == 0x10b else 112)
-
-        def position(address: int) -> int:
-            for i in range(sections):
-                size, start, raw_size, raw = struct.unpack_from("<4I", data, table + 40 * i + 8)
-                if start <= address < start + max(size, raw_size):
-                    return address - start + raw
-            raise ValueError
-
-        runtime = position(struct.unpack_from("<I", data, directories + 14 * 8)[0])
-        root = position(struct.unpack_from("<I", data, runtime + 8)[0])
+        root = _root(data)
         at = root + 16 + struct.unpack_from("<I", data, root + 12)[0]
         streams, = struct.unpack_from("<H", data, at + 2)
         at += 4
@@ -43,6 +29,26 @@ def _heap(data: bytes) -> tuple[int, int]:
     except (struct.error, ValueError):
         pass
     return 0, 0
+
+
+def _root(data: bytes) -> int:
+    """Offset of the metadata, which its streams count from."""
+
+    pe, = struct.unpack_from("<I", data, 60)
+    sections, = struct.unpack_from("<H", data, pe + 6)
+    optional, = struct.unpack_from("<H", data, pe + 20)
+    table = pe + 24 + optional
+    directories = pe + 24 + (96 if struct.unpack_from("<H", data, pe + 24)[0] == 0x10b else 112)
+
+    def position(address: int) -> int:
+        for i in range(sections):
+            size, start, raw_size, raw = struct.unpack_from("<4I", data, table + 40 * i + 8)
+            if start <= address < start + max(size, raw_size):
+                return address - start + raw
+        raise ValueError
+
+    runtime = position(struct.unpack_from("<I", data, directories + 14 * 8)[0])
+    return position(struct.unpack_from("<I", data, runtime + 8)[0])
 
 
 def _length(data: bytes, at: int) -> tuple[int, int]:
@@ -68,26 +74,17 @@ def literals(data: bytes) -> Iterator[tuple[int, str]]:
         at += prefix + length
 
 
-def replaced(data: bytes, changes: dict[int, str]) -> tuple[bytes, list[int]]:
-    """``data`` with new literals by position, and the positions whose text did not fit."""
+def literal_users(data: bytes) -> dict[int, list[str]]:
+    """The methods that load each literal, by position, both in code order."""
 
-    start, _ = _heap(data)
-    result, refused = bytearray(data), []
-    for position, text in changes.items():
-        at = start + position
-        length, prefix = _length(data, at)
-        value = text.encode("utf-16-le")
-        # The last byte tells whether any character needs more than simple handling.
-        value += bytes([any(ord(c) > 0x7e or ord(c) < 0x20 or c in "'-" for c in text)])
-        if len(value) > length:
-            refused.append(position)
-            continue
-        # The size keeps its width; the rest of the old text becomes empty entries.
-        if prefix == 1:
-            head = bytes([len(value)])
-        elif prefix == 2:
-            head = (0x8000 | len(value)).to_bytes(2, "big")
-        else:
-            head = (0xc0000000 | len(value)).to_bytes(4, "big")
-        result[at:at + prefix + length] = head + value + bytes(length - len(value))
-    return bytes(result), refused
+    users: dict[int, list[str]] = {}
+    try:
+        tables = Metadata(data)
+        for name, first, end in tables.methods():
+            for at in tables.loaded_strings(first, end):
+                methods = users.setdefault(int.from_bytes(data[at:at + 3], "little"), [])
+                if name not in methods:
+                    methods.append(name)
+    except INVALID:
+        return {}
+    return users

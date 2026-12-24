@@ -313,10 +313,10 @@ SR_API int sr_rt_register(const struct sr_runtime_tables *tables);
    game code runs. No text, or a buffer in another library's image, does nothing. */
 SR_API int sr_rt_start_text(const struct sr_runtime_tables *tables, const char *text,
                             uint32_t address, uint32_t size, uint32_t char_bytes);
-/* Puts the engine's getter where C# finds the setter of its frame limit, so the
-   game's request does nothing. Only if ``wanted`` is "off". */
-SR_API int sr_rt_lift_frame_limit(const struct sr_runtime_tables *tables, const char *wanted,
-                                  uint32_t slot, uint32_t setter, uint32_t getter);
+/* Puts another function where C# finds one of the engine's. ``slot`` in another
+   library's image does nothing. */
+SR_API int sr_rt_replace_engine_function(const struct sr_runtime_tables *tables, uint32_t slot,
+                                         uint32_t original, uint32_t replacement);
 /* Every reverse thunk passes its own immutable table-set address.  Direct
    dependencies initialize first, independent of constructor/load order. */
 SR_API int sr_rt_enter(const struct sr_runtime_tables *tables);

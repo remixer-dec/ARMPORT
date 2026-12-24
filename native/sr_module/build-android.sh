@@ -40,7 +40,7 @@ sr_gl_hidden_vendors=
 sr_gl_depth_offset_bits=0
 sr_arm32_cpu_identity=1
 sr_start_text=
-sr_frame_limit=
+sr_engine_functions=
 . "$product_config"
 
 mkdir -p "$output/objects/runtime" "$output/libraries"
@@ -78,7 +78,7 @@ for source in sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c
     set -- "$@" "$object"
 done
 if [ -f "$kit/native-integration.json" ]; then
-    for source in sr_hle_core.c sr_hle_format.c sr_hle_syscall.c sr_hle_thread.c sr_hle_width.c sr_opensl.c \
+    for source in sr_hle_core.c sr_hle_format.c sr_hle_syscall.c sr_hle_thread.c sr_hle_width.c sr_unity_drag.c sr_unity_text.c sr_unity_words.c sr_opensl.c \
                   sr_marshal_activity.c sr_marshal_bridge.c sr_marshal_handle.c sr_marshal_jni.c \
                   sr_marshal_wide.c sr_marshal_file.c sr_export_bridge.c; do
         object=$output/objects/runtime/${source%.c}.o
@@ -130,7 +130,7 @@ if [ -f "$kit/launcher-integration.json" ]; then
 fi
 
 sr_compile -c "$kit/runtime/sr_stubs.S" -o "$output/objects/sr_stubs.o"
-sr_compile -std=c11 -fno-builtin -pthread $sr_start_text $sr_frame_limit -c \
+sr_compile -std=c11 -fno-builtin -pthread $sr_start_text $sr_engine_functions -c \
     "$kit/runtime/sr_library_ctor.c" -o "$output/objects/sr_library_ctor.o"
 sr_compile -c "$kit/runtime/sr_lookup_forwarders.S" \
     -o "$output/objects/sr_lookup_forwarders.o"

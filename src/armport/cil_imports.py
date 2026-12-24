@@ -8,12 +8,12 @@ other systems (advapi32.dll, iOS frameworks) and fail with an exception.
 from __future__ import annotations
 
 import re
-import struct
 import zipfile
 from collections.abc import Collection
 from pathlib import Path
 from typing import Final
 
+from .dotnet_metadata import INVALID, Metadata
 from .errors import InputError
 
 # "c", "libc", "libc.so.6", "libm", "libdl": Mono maps all of these to Android's system libraries.
@@ -23,69 +23,29 @@ SYSTEM_MODULE: Final = re.compile(r"(lib)?(c|m|dl|log|z)(\.so[.\d]*|\.dll)?", re
 def platform_imports(assembly: bytes) -> set[tuple[str, str]]:
     """Return {(library, function)} for every P/Invoke method of one assembly."""
     try:
-        return _implementation_map(assembly)
-    except (struct.error, ValueError, KeyError, IndexError, StopIteration, UnicodeDecodeError) as exc:
+        tables = Metadata(assembly)
+        text, value, index = tables.text, tables.value, tables.index
+        places = [tables.row(28, i) + 2 + tables.member for i in range(tables.rows[28])]
+        return {(text(tables.row(26, value(at + tables.string, index(26)) - 1)), text(at)) for at in places}
+    except INVALID as exc:
         raise InputError("CIL_IMPORTS: invalid assembly metadata") from exc
 
 
-def _implementation_map(data: bytes) -> set[tuple[str, str]]:
-    def word(at: int) -> int:
-        return int(struct.unpack_from("<I", data, at)[0])
-
-    def half(at: int) -> int:
-        return int(struct.unpack_from("<H", data, at)[0])
-
-    header = word(60)
-    optional, sections = half(header + 20), half(header + 6)
-    spans = [struct.unpack_from("<IIII", data, header + 24 + optional + 40 * i + 8) for i in range(sections)]
-
-    def offset(address: int) -> int:
-        return next(address - start + raw for size, start, stored, raw in spans
-                    if start <= address < start + max(size, stored))
-
-    directories = header + 24 + (112 if half(header + 24) == 0x20B else 96)
-    metadata = offset(word(offset(word(directories + 14 * 8)) + 8))
-    cursor = metadata + 16 + word(metadata + 12)
-    count, cursor, streams = half(cursor + 2), cursor + 4, {}
-    for _ in range(count):
-        end = data.index(b"\0", cursor + 8)
-        streams[data[cursor + 8:end].decode()] = metadata + word(cursor)
-        cursor = end + 4 - (end - cursor) % 4
-    tables, strings = streams["#~"], streams["#Strings"]
-    wide, valid = data[tables + 6], struct.unpack_from("<Q", data, tables + 8)[0]
-    cursor, rows = tables + 24, [0] * 64
-    for table in range(64):
-        if valid >> table & 1:
-            rows[table], cursor = word(cursor), cursor + 4
-    s, g, b = (4 if wide & flag else 2 for flag in (1, 2, 4))
-
-    def index(table: int) -> int:
-        return 4 if rows[table] > 0xFFFF else 2
-
-    def coded(bits: int, *choices: int) -> int:
-        return 4 if max(rows[table] for table in choices) >= 1 << 16 - bits else 2
-
-    type_ref, has_constant, attribute_owner = coded(2, 2, 1, 27), coded(2, 4, 8, 23), coded(
-        5, 6, 4, 1, 2, 8, 9, 10, 0, 14, 23, 20, 17, 26, 27, 32, 35, 38, 39, 40, 42, 44, 43)
-    member = coded(1, 4, 6)
-    sizes = [2 + s + 3 * g, coded(2, 0, 26, 35, 1) + 2 * s, 4 + 2 * s + type_ref + index(4) + index(6),
-             index(4), 2 + s + b, index(6), 8 + s + b + index(8), index(8), 4 + s, index(2) + type_ref,
-             coded(3, 2, 1, 26, 6, 27) + s + b, 2 + has_constant + b, attribute_owner + coded(3, 6, 10) + b,
-             coded(1, 4, 8) + b, 2 + coded(2, 2, 6, 32) + b, 6 + index(2), 4 + index(4), b,
-             index(2) + index(20), index(20), 2 + s + type_ref, index(2) + index(23), index(23), 2 + s + b,
-             2 + index(6) + coded(1, 20, 23), index(2) + 2 * coded(1, 6, 10), s, b]
-    at = [cursor + sum(sizes[i] * rows[i] for i in range(table)) for table in range(29)]
-
-    def value(place: int, size: int) -> int:
-        return word(place) if size == 4 else half(place)
-
-    def text(place: int) -> str:
-        start = strings + value(place, s)
-        return data[start:data.index(b"\0", start)].decode()
-
-    row = 2 + member + s + index(26)
-    return {(text(at[26] + s * (value(at[28] + row * i + 2 + member + s, index(26)) - 1)),
-             text(at[28] + row * i + 2 + member)) for i in range(rows[28])}
+def type_fields(assembly: bytes, namespace: str, name: str) -> list[str]:
+    """Return the field names of one type in their order; empty if it is not there."""
+    try:
+        tables = Metadata(assembly)
+        for i in range(tables.rows[2]):
+            at = tables.row(2, i) + 4
+            if (tables.text(at), tables.text(at + tables.string)) != (name, namespace):
+                continue
+            first = at + 2 * tables.string + tables.type_reference
+            size = tables.index(4)
+            end = tables.value(first + tables.sizes[2], size) if i + 1 < tables.rows[2] else tables.rows[4] + 1
+            return [tables.text(tables.row(4, field - 1) + 2) for field in range(tables.value(first, size), end)]
+        return []
+    except INVALID as exc:
+        raise InputError("CIL_IMPORTS: invalid assembly metadata") from exc
 
 
 def game_imports(apk: Path) -> set[tuple[str, str]]:

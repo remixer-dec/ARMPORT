@@ -1151,7 +1151,7 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/v1/uploads/apk":
                 self._json(self._upload_apk(parse_qs(parsed.query)), status=HTTPStatus.CREATED)
                 return
-            body = self._json_body(_MAX_TRANSLATION_BODY_BYTES if parsed.path == "/api/v1/sr-new/create" else 64 * 1024)
+            body = self._json_body(_MAX_TRANSLATION_BODY_BYTES if parsed.path in ("/api/v1/sr-new/create", "/api/v1/sr-new/text-check") else 64 * 1024)
             if parsed.path == "/api/v1/jobs":
                 job = self.server.jobs.start(
                     input_path=_body_text(body, "input"),
@@ -1215,6 +1215,11 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
             elif action == "text":
                 with self.server.apk_upload_lock:
                     result = sr_pipeline_create.game_text(root, _body_text(body, "apk"), self.server.apk_upload)
+            elif action == "text-check":
+                with self.server.apk_upload_lock:
+                    result = sr_pipeline_create.check_text(
+                        root, _body_text(body, "apk"), {"csv": _body_text(body, "csv"), "languages": body.get("languages") or []},
+                        self.server.apk_upload)
             elif action == "propose":
                 libraries, selected = body.get("libraries"), body.get("selected")
                 if not isinstance(libraries, list) or not isinstance(selected, list):

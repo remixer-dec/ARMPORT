@@ -2,7 +2,8 @@
 # Execute in the remote builder; publish only after signature and payload audits.
 # SR_EGL_DEPTH_BITS=24 makes the app's own EGL config requests ask for that depth.
 # SR_KEEP_ARM32=1 keeps the original 32-bit libraries, which only 32-bit devices load.
-# start-screen.json beside this script adds the start options (start/); SR_START_POPUP=1 lets
+# start-screen.json beside this script adds the start options (start/) and the translations in
+# languages/; SR_START_POPUP=1 lets
 # the player choose them in a popup, which becomes the launcher. SR_FULL_ASPECT=1 lets the
 # game fill screens of any length. SR_THREAD_BOOSTER_NDK=NDK_ROOT adds libthreadbooster.so,
 # built from native/sr_tls beside this script.
@@ -62,6 +63,7 @@ if [ -f "$root/start-screen.json" ]; then
   "$sdk/build-tools/35.0.0/d8" --release --min-api 21 --lib "$platform" --classpath "$work/start/game" \
     --output "$work/start" $(find "$work/start/classes" -name '*.class')
   cp "$root/start-screen.json" "$work/start/"
+  [ ! -d "$root/languages" ] || cp -r "$root/languages" "$work/start/"
   options+=("-Dsr.start.dir=$work/start" "-Dsr.start.popup=${SR_START_POPUP:-0}")
   [ "${SR_FULL_ASPECT:-0}" != 1 ] || options+=("-Dsr.full.aspect=true")
 fi

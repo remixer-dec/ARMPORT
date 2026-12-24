@@ -30,11 +30,10 @@
         <p id="apk-note" class="muted"></p>
         <div id="game-text" hidden>
           <h3>Game text</h3>
-          <p class="muted">Download the game's text as a CSV file, fill in the <b>translation</b> column and load it here. Rename that column or add more to keep several languages in one file; each build uses one.</p>
+          <p class="muted">Download the game's text as a CSV file, fill in the <b>translation</b> column and load it here. The <b>language</b> column tells the game's own languages apart. Name each translation column after its language, such as <b>uk</b> or <b>Ukrainian</b>; add columns for more languages. The start popup offers them all and begins with the device's language.</p>
           <div class="new-row">
             <button id="text-download" type="button">Download text (CSV)</button>
             <label class="new-field"><span>Translated CSV (optional)</span><input id="text-upload" type="file" accept=".csv"></label>
-            <label class="new-field" id="text-language-field" hidden><span>Language to build</span><select id="text-language"></select></label>
           </div>
           <p id="text-note" class="muted"></p>
         </div>

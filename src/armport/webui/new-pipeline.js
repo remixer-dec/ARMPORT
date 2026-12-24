@@ -7,7 +7,7 @@
   let options = null;
   let inspection = null;
   let proposal = null;
-  let translations = null;  // { csv, languages: { name: filled rows } }
+  let translations = null;  // { csv, languages: [column names] }
 
   function el(tag, attributes = {}, children = []) {
     const node = document.createElement(tag);
@@ -105,7 +105,6 @@
     translations = null;
     $("#text-upload").value = "";
     $("#text-note").textContent = "";
-    $("#text-language-field").hidden = true;
   }
 
   async function downloadText() {
@@ -133,21 +132,26 @@
     clearTranslations();
     const csv = await file.text();
     const [head = [], ...rows] = csvRows(csv.replace(/^\uFEFF/, ""));
-    const known = ["id", "place", "source", "likely", "max_length"];
-    const languages = head.map((name, index) => [name, rows.filter((row) => row[index]).length, known.includes(name)])
-      .filter(([name, filled, fixed]) => name && filled && !fixed);
+    const known = ["id", "place", "group", "language", "source", "likely", "max_length"];
+    const languages = head.map((name, index) => [name, rows.filter((row) => row[index]).length])
+      .filter(([name, filled]) => name && filled && !known.includes(name));
     if (!head.includes("id") || !languages.length) {
       $("#text-note").textContent = "This file has no filled translation column.";
       return;
     }
-    translations = { csv };
-    $("#text-language").replaceChildren(...languages.map(([name, filled]) =>
-      el("option", { value: name, text: `${name} (${filled} of ${rows.length} texts)` })));
-    $("#text-language-field").hidden = false;
-    const limit = head.indexOf("max_length");
-    const long = languages.map(([name]) => head.indexOf(name))
-      .reduce((sum, index) => sum + rows.filter((row) => limit >= 0 && row[limit] && (row[index] || "").length > Number(row[limit])).length, 0);
-    $("#text-note").textContent = long ? `${long} translations are longer than max_length; the game keeps its original text for those.` : "";
+    const found = { csv, languages: languages.map(([name]) => name) };
+    const note = `Languages: ${languages.map(([name, filled]) => `${name} (${filled} of ${rows.length} texts)`).join(", ")}.`;
+    $("#text-note").textContent = `${note} Checking…`;
+    try {
+      const { unshown } = await request("/api/v1/sr-new/text-check", { apk: inspection.apk, ...found });
+      translations = found;
+      $("#text-note").textContent = [note, ...Object.entries(unshown).map(([language, fonts]) =>
+        `${language}: these fonts of the game are pictures without some letters, which will be missing: ${
+          Object.entries(fonts).map(([font, letters]) => `${font} (${letters.slice(0, 12)}${letters.length > 12 ? "…" : ""})`).join(", ")}.`)].join(" ");
+    } catch (reason) {
+      clearTranslations();
+      showError(reason);
+    }
   }
 
   // -- Steps 2-6: edit the proposal ------------------------------------------------
@@ -323,7 +327,7 @@
     try {
       const result = await request("/api/v1/sr-new/create", { apk: inspection.apk,
         proposal: { ...proposal, ...(proposal.mod_support === false ? {} : { game_options: {} }),
-          ...(translations ? { game_text: { csv: translations.csv, language: $("#text-language").value } } : {}) }, start: $("#start").checked });
+          ...(translations ? { game_text: translations } : {}) }, start: $("#start").checked });
       options.pipelines.push(result.pipeline);
       $("#result").replaceChildren(`${result.pipeline} created${result.started ? " and started" : ""}: ${result.files.length} files written. `,
         el("a", { href: `/#${new URLSearchParams({ p: result.pipeline })}`, text: "Open in SR runs" }), " · ",

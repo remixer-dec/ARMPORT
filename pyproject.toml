@@ -27,7 +27,7 @@ armport = "armport.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-armport = ["webui/*", "webui/vendor/*", "sr_pipeline_graphs/*.json", "sr_contract_v1.json"]
+armport = ["webui/*", "webui/vendor/*", "sr_pipeline_graphs/*.json", "sr_contract_v1.json", "game_fixes.json"]
 
 [tool.pytest.ini_options]
 addopts = "-q"

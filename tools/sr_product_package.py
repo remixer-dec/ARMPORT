@@ -7,8 +7,8 @@ bytes and only signatures change. The product setting ``egl_depth_bits`` also
 raises the depth size the app's Java code asks EGL for, ``start_screen``
 applies its start options, with a popup first if any choice has several,
 ``display`` sets up fullscreen and the refresh rate, and ``thread_booster`` adds
-libthreadbooster.so. ``game_text`` replaces a Unity game's texts with one column
-of its translations file. Libraries are compressed unless the manifest has Android
+libthreadbooster.so. ``game_text`` adds the languages of a translations file to
+the popup. Libraries are compressed unless the manifest has Android
 map them from the APK. Without mod support they ship without
 function names; the build's ``named-libraries`` resolve crash addresses, since
 stripping changes no loaded byte. The signed APK is published into the
@@ -34,6 +34,7 @@ from armport.progress_reporting import ProgressReporter
 from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
 from armport.sr_guest_symbols import write_unnamed_library
 from armport.sr_product import PACKAGE_SETTINGS, THREAD_BOOSTER, mod_support, start_options, validate_product_profile
+from armport.text_languages import named as language_code
 
 
 def _packaging_profile(built: dict, profile: dict) -> dict:
@@ -125,16 +126,19 @@ def main() -> int:
                 for name in names:
                     shipped[name] = Path(stripped) / name
                     write_unnamed_library(libraries / name, shipped[name])
-            apk, text = args.apk, None
+            text = None
             if "game_text" in product:
-                from armport.unity_text import translate_apk
-                apk = Path(stripped) / "translated.apk"
-                source = repo / product["game_text"]["file"]
-                text = {"file": product["game_text"]["file"], "sha256": sha256_file(source), **translate_apk(
-                    args.apk, source, product["game_text"]["language"], apk)}
+                from armport.unity_text import language_files
+                source, folder = repo / product["game_text"]["file"], Path(stripped) / "languages"
+                folder.mkdir()
+                languages = language_files(args.apk, source, product["game_text"]["languages"], folder)
+                text = {"file": product["game_text"]["file"], "sha256": sha256_file(source), "languages": languages}
+                start["languages"] = [{"name": item["language"], "tag": language_code(str(item["language"])) or item["language"]}
+                                      for item in languages]
+                start["language_prefs"] = product["game_text"].get("player_prefs", {})
             library_bytes = {name: path.stat().st_size for name, path in shipped.items()}
             with tarfile.open(fileobj=buffer, mode="w") as archive:
-                archive.add(apk, arcname="original.apk")
+                archive.add(args.apk, arcname="original.apk")
                 for name in names:
                     archive.add(shipped[name], arcname=f"libraries/{name}")
                 for name in ("package-android.sh", "SrApkPackage.java"):
@@ -144,6 +148,8 @@ def main() -> int:
                         archive.add(repo / "native" / name, arcname=f"tools/native/{name}")
                 if start:
                     archive.add(repo / "native/sr_module/start", arcname="tools/start")
+                    if text:
+                        archive.add(folder, arcname="tools/languages")
                     options = json.dumps(start).encode()
                     record = tarfile.TarInfo("tools/start-screen.json")
                     record.size = len(options)

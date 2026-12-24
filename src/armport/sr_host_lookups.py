@@ -17,7 +17,7 @@ from __future__ import annotations
 import io
 import json
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -30,6 +30,7 @@ from .sr_exports import _original_libraries
 from .sr_import_contracts import PROTOTYPES
 from .sr_marshal import _is_d4_entry, _marshal_calls_c
 from .sr_thunkgen import _direct_c, marshal_overlay_assembly
+from .unity_engine import TextFunction, TouchDrag
 
 LOOKUP_SOURCES: Final = ("sr_host_lookups.S", "sr_host_lookups.c", "sr_host_lookup_calls.c",
                          "sr_host_lookup_direct.c")
@@ -64,6 +65,7 @@ MANAGED_ERRORS: Final = ("mono_get_corlib", "mono_exception_from_name_msg", "mon
 # Enters sr_rt_hle_missing_import like an import, then continues at Mono's raise
 # function as if C# had called that one; Mono unwinds from there.
 _MISSING_IMPORT: Final = """
+    .text
     .macro SR_MISSING_IMPORT name, library
     .global \\name
     .hidden \\name
@@ -109,6 +111,39 @@ class ManagedImports:
     errors: tuple[int, ...]
 
 
+# An ordinary import whose helper is sr_unity_drag.c.
+_TOUCH_BRIDGE: Final = "    .text\n    SR_DIRECT_THUNK sr_touch_bridge, sr_rt_hle_unity_touch\n"
+
+
+def render_touch_drag(drag: TouchDrag, base: int, speed: float) -> str:
+    """The table that sr_unity_drag.c works from; ``base`` is libunity.so's address."""
+    addresses = drag.slot, drag.get_touch, drag.delta_time, drag.fixed_delta_time, drag.time
+    return "\n".join((
+        'extern void sr_touch_bridge(void) __attribute__((visibility("hidden")));',
+        "const struct sr_hle_touch_drag sr_hle_touch_drag = {" + ", ".join(f"0x{base + value:08x}U" for value in addresses)
+        + f", {drag.position}U, {drag.delta}U, {int(drag.result_first)}U, {float(speed)}F, sr_touch_bridge}};", ""))
+
+
+# Those of Mono that sr_unity_text.c makes strings with.
+STRING_MAKERS: Final = ("mono_domain_get", "mono_string_new_size", "mono_gchandle_new", "mono_gchandle_free")
+
+
+def render_game_text(functions: Sequence[TextFunction], base: int, makers: Sequence[int]) -> tuple[str, str]:
+    """The table that sr_unity_text.c works from and its bridges; ``base`` is libunity.so's address."""
+    lines, assembly = [], ["    .text"]
+    for number, item in enumerate(functions):
+        lines += [f'__attribute__((visibility("hidden"))) void sr_text_helper_{number}(struct sr_hle_frame *frame) '
+                  f"{{ sr_rt_hle_unity_text(frame, {number}U); }}  /* {item.name} */",
+                  f'extern void sr_text_bridge_{number}(void) __attribute__((visibility("hidden")));']
+        assembly.append(f"    SR_DIRECT_THUNK sr_text_bridge_{number}, sr_text_helper_{number}")
+    lines += ["static const struct sr_hle_text_function sr_text_functions[] = {",
+              *(f"  {{0x{base + item.slot:08x}U, 0x{base + item.function:08x}U, {item.argument}U, {item.words}U, "
+                f"SR_HLE_TEXT_{item.kind}, sr_text_bridge_{number}}}," for number, item in enumerate(functions)), "};",
+              f"const struct sr_hle_game_text sr_hle_game_text = {{sr_text_functions, {len(functions)}U, "
+              + ", ".join(f"0x{address:08x}U" for address in makers) + "};", ""]
+    return "\n".join(lines), "\n".join([*assembly, ""])
+
+
 def _managed_c(managed: ManagedImports) -> list[str]:
     def names(label: str, values: set[str]) -> str:
         return f"static const char *const {label}[] = {{{', '.join(json.dumps(v) for v in sorted(values))}, 0}};"
@@ -122,9 +157,10 @@ def _managed_c(managed: ManagedImports) -> list[str]:
 
 
 def render_lookup_sources(names: Collection[str], owner: str, imported: Collection[str],
-                          managed: ManagedImports | None = None, **options: bool) -> dict[str, str]:
+                          managed: ManagedImports | None = None, drag: str | None = None,
+                          text: tuple[str, str] | None = None, **options: bool) -> dict[str, str]:
     """Return the runtime owner's sources; ``imported`` names already have a bridge there."""
-    if not names and managed is None:
+    if not names and managed is None and drag is None and text is None:
         return {}
     entries = [_import_entry(name, [owner], _boundary_class(name, PROTOTYPES[name]), PROTOTYPES[name])
                for name in sorted(set(names) - set(imported))]
@@ -139,11 +175,17 @@ def render_lookup_sources(names: Collection[str], owner: str, imported: Collecti
     table += ["  {0, 0},", "};", ""]
     if managed is not None:
         table += _managed_c(managed)
+    if drag is not None:
+        table.append(drag)
+    if text is not None:
+        table.append(text[0])
     calls = _marshal_calls_c(owner, marshal, **options).replace("sr_marshal_importer_name", "sr_lookup_importer_name")
     plain = "/* Generated: no bridge without conversions. */\n"
     if direct:
         plain = _direct_c(owner, direct).replace("sr_thunk_importer_name", "sr_lookup_direct_name")
-    assembly = marshal_overlay_assembly(entries, sorted(marshalled)) + (_MISSING_IMPORT if managed is not None else "")
+    assembly = marshal_overlay_assembly(entries, sorted(marshalled)) \
+        + (_MISSING_IMPORT if managed is not None else "") + (_TOUCH_BRIDGE if drag is not None else "") \
+        + (text[1] if text is not None else "")
     return dict(zip(LOOKUP_SOURCES, (assembly,
                                      "\n".join(table), calls, plain), strict=True))
 

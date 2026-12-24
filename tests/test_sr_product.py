@@ -131,7 +131,7 @@ class SrProductProfileTests(unittest.TestCase):
         self.assertIn("sr_start_text='-DSR_START_TEXT_ADDRESS=0x10020u -DSR_START_TEXT_SIZE=64u -DSR_START_TEXT_CHAR=4u'\n", config)
         self.assertNotIn("sr_start_text", render_android_product_config(linked))
         config = render_android_product_config(linked, frame_limit=(0x10, 0x20, 0x30))
-        self.assertIn("sr_frame_limit='-DSR_FRAME_LIMIT_SLOT=0x10u -DSR_FRAME_LIMIT_SETTER=0x20u -DSR_FRAME_LIMIT_GETTER=0x30u'\n", config)
+        self.assertIn("sr_engine_functions='-DSR_FRAME_LIMIT_SLOT=0x10u -DSR_FRAME_LIMIT_SETTER=0x20u -DSR_FRAME_LIMIT_GETTER=0x30u'\n", config)
         del current["start_screen"]["text"]
         with self.assertRaisesRegex(InputError, "option text"):
             validate_product_profile(current)

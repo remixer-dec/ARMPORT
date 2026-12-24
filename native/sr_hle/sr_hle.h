@@ -42,6 +42,37 @@ extern const struct sr_hle_managed_code sr_hle_managed_code
  * result[1] the code that raises it. */
 SR_API void sr_rt_hle_missing_import(struct sr_hle_frame *frame, uint32_t library);
 
+/* Generated for a game whose profile has "unity_touch_drag" (sr_unity_drag.c). */
+struct sr_hle_touch_drag {
+    uint32_t slot, get_touch, delta_time, fixed_delta_time, time;  /* in the game's libunity */
+    uint32_t position, delta;  /* offsets in UnityEngine.Touch */
+    uint32_t result_first;     /* the touch's address is the first argument, not the second */
+    float speed;
+    void (*bridge)(void);
+};
+extern const struct sr_hle_touch_drag sr_hle_touch_drag
+    __attribute__((weak, visibility("hidden")));
+SR_API void sr_rt_hle_unity_touch(struct sr_hle_frame *frame);
+SR_API int sr_rt_hle_touch_drag(const struct sr_runtime_tables *tables);
+
+/* Generated for a game whose profile has "game_text" (sr_unity_text.c). */
+enum sr_hle_text_kind { SR_HLE_TEXT_STRING, SR_HLE_TEXT_CONTENT, SR_HLE_TEXT_RESULT };
+struct sr_hle_text_function {
+    uint32_t slot, original;   /* in the game's libunity */
+    uint32_t argument, words;  /* which argument has the text, and how many there are */
+    uint32_t kind;             /* a string, a GUIContent, or the returned string */
+    void (*bridge)(void);
+};
+struct sr_hle_game_text {
+    const struct sr_hle_text_function *functions;
+    uint32_t count;
+    uint32_t get_domain, new_string, keep, release;  /* in the game's libmono */
+};
+extern const struct sr_hle_game_text sr_hle_game_text
+    __attribute__((weak, visibility("hidden")));
+SR_API void sr_rt_hle_unity_text(struct sr_hle_frame *frame, uint32_t number);
+SR_API int sr_rt_hle_game_text(const struct sr_runtime_tables *tables);
+
 /* These are contract outcomes consumed by the generated thunk epilogue. */
 #define SR_HLE_OK 0U
 #define SR_HLE_FORMAT_UNSUPPORTED SR_TRAP_IMPORT_UNIMPLEMENTED

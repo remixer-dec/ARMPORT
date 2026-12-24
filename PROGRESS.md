@@ -1,3 +1,15 @@
+# Unity: several languages, text replaced when it is drawn, and touch movement — 2026-12-24
+
+- **Drawn text.** A translation no longer changes the game's strings, which games also compare, save and look things up by. `unity_engine.text_functions` finds the engine functions that get a text to draw or measure (`GUI`, `GUIStyle`, `TextMesh`, `GUIText`, `TextGenerator`), and `sr_unity_text.c` gives them the translated one. `sr_unity_words.c` recognises texts the game joined from its own pieces, numbers and names, and orders them for right-to-left languages. There is no length limit, and new translations need only packaging.
+- **Languages in the start popup.** Any number of columns of the translations file become languages. The popup preselects the one that suits the phone: its list of languages first, then related ones (Ukrainian or Kazakh: Russian), then its region. A choice is saved once the player changes it (`Languages.java`).
+- **Letters.** `unity_fonts.py` adds Android's fonts to the game's dynamic ones; `visual_text.py` shapes and orders Arabic and Hebrew. The APK has only the changes to the data files, and the start code makes the mounted archive from them (`LanguageArchive.java`).
+- **Extracted text** has a language column, told apart by `text_languages.py`.
+- **Touch movement.** Games that move a map by `Touch.deltaPosition` in fixed steps lose most of a swipe. `sr_unity_drag.c` reports the movement since the previous step, times a speed. `game_fixes.json` turns it on per game.
+- **`getdomainname`** is a weak reference, since Android has it only from version 8.
+- Limits: fonts that are pictures cannot get letters; games that draw text by themselves (NGUI) or letter by letter keep their language; the functions are not found yet on Unity 3.4, 4.6 and 5.6.
+- Not tried on a phone yet.
+- Tests: `test_start_languages`, `test_unity_fonts`, `test_game_fixes`, `hle_linux_tests.c`, and additions to `test_unity_text`, `test_unity_engine` and `test_sr_host_lookups`.
+
 # Unity: frame limit, depth buffer and picture shape — 2026-12-24
 
 - **Frame limit.** Unity games of this era set `Application.targetFrameRate` themselves, so a faster screen changes nothing. `unity_engine.py` finds the setter in the table of functions that `libunity.so` registers with Mono; checked on Unity 3.5 and 4.0. When the player or the product picks a refresh rate, the runtime puts the getter in the setter's place as the library loads, and the engine keeps its default of no limit. "Default" keeps the game's own limit. An engine with another layout keeps its limit too.
@@ -14,7 +26,7 @@ The Unity 4.0 game runs on a phone. The crashes on the way were each one case of
 
 - **Java bridge.** `sr_export_bridge.c` refused calls that Android's runtime accepts, starting with an empty array read into a null buffer. It now follows ART without CheckJNI: empty regions need no buffer, bad ranges raise the Java exception, null strings are allowed, strings have no 64 KB limit, method and field types come from the ID, and deleting an unknown reference only logs. `FromReflected*` and `ToReflected*` are added. Still refused: Java direct buffers used outside a call from Java.
 - **System calls.** Unknown numbers return `ENOSYS` with a log line, unknown ioctls `ENOTTY`; both used to stop the game. The inotify calls are added.
-- **Functions found by name.** `sr_host_lookups.py` generates bridges for the `dlsym` names found in the libraries. `cil_imports.py` adds the system functions that C# declares with `DllImport`. Names without a contract are listed in the native product report as `unavailable_csharp_functions`; calling one stops the game, because Mono without its compiler cannot raise the exception.
+- **Functions found by name.** `sr_host_lookups.py` generates bridges for the `dlsym` names found in the libraries. `cil_imports.py` adds the system functions that C# declares with `DllImport`. For names Android lacks, the runtime raises the exception that Mono would raise.
 - **Translator.** Transfers, templates and entry discovery cover what Mono's compiler emits. Every C# method was compared against 32-bit execution on the phone. The 90 crashes seen only in translated code have three causes: inotify (added), system functions without a bridge, and two methods that depend on test order.
 - **Development builds** can load newer libraries pushed with adb (`PushedLibraries.java`, `sr_product_package.py --development`); never for release.
 - Tests: `test_sr_host_lookups`, `test_cil_imports`, `jni_surface_linux_tests.c`, and additions to the bridge, system call, marshal, template and extractor tests.

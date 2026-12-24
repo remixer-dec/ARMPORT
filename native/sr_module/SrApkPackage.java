@@ -26,7 +26,8 @@ class SrApkPackage {
     /** false: every start choice has one option, so they apply without a popup. */
     static final boolean START_POPUP = !System.getProperty("sr.start.popup", "1").equals("0");
     static final boolean FULL_ASPECT = Boolean.parseBoolean(System.getProperty("sr.full.aspect", "false"));
-    static final String MANIFEST = "AndroidManifest.xml", START_OPTIONS = "assets/armport-start.json";
+    static final String MANIFEST = "AndroidManifest.xml", START_OPTIONS = "assets/armport-start.json",
+        LANGUAGES = "assets/armport-language/";
     static String gameActivity;
     /** The app's own application class, or empty. */
     static String gameApplication = "";
@@ -316,7 +317,7 @@ class SrApkPackage {
         System.out.println(gameApplication);
     }
 
-    /** Entries the start screen adds: its code as the next dex file, and its options. */
+    /** Entries the start screen adds: its code as the next dex file, its options, and translations. */
     static Map<String, byte[]> startEntries(Set<String> source) throws IOException {
         Map<String, byte[]> result = new TreeMap<>();
         if (START_DIR.isEmpty()) return result;
@@ -326,6 +327,9 @@ class SrApkPackage {
         result.put("classes" + number + ".dex", Files.readAllBytes(Paths.get(START_DIR, "classes.dex")));
         result.put(START_OPTIONS, ("{\"activity\":\"" + gameActivity + "\"," + options.substring(1))
             .getBytes(StandardCharsets.UTF_8));
+        File[] languages = new File(START_DIR, "languages").listFiles();
+        for (File language : languages == null ? new File[0] : languages)
+            result.put(LANGUAGES + language.getName(), Files.readAllBytes(language.toPath()));
         if (source.contains(START_OPTIONS)) throw new IOException("the APK already has a start screen");
         return result;
     }

@@ -17,7 +17,7 @@ from .sr_product import load_product_profile, product_link_order, safe_library_n
 
 HLE_SOURCES: Final = (
     "sr_hle_core.c", "sr_hle_format.c", "sr_hle_syscall.c", "sr_hle_thread.c",
-    "sr_hle_width.c", "sr_opensl.c", "sr_opensl.S",
+    "sr_hle_width.c", "sr_unity_drag.c", "sr_unity_text.c", "sr_unity_words.c", "sr_unity_words.h", "sr_opensl.c", "sr_opensl.S",
 )
 
 

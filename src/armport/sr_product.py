@@ -29,7 +29,7 @@ GL_UPLOAD_SYMBOLS = ("glTexImage2D", "glCompressedTexImage2D", "glTexSubImage2D"
 # How the product treats the device. They reach only the runtime build and the
 # package, so a linked product accepts new values (see with_device_settings).
 DEVICE_SETTINGS = ("arm32_cpu_identity", "display", "egl_depth_bits", "game_text", "gl_depth_offset_bits", "gl_hidden_extensions",
-                   "gl_hidden_vendors", "start_screen", "thread_booster")
+                   "gl_hidden_vendors", "start_screen", "thread_booster", "unity_touch_drag")
 # Those that only the package uses, so they do not need a new native build either.
 PACKAGE_SETTINGS = ("display", "egl_depth_bits", "game_text", "start_screen", "thread_booster")
 THREAD_BOOSTER = "libthreadbooster.so"
@@ -117,14 +117,27 @@ def _display_error(display: Any) -> str | None:
     return None
 
 
+def _is_game_text(text: Any) -> bool:
+    """A unity_text.py CSV file, relative to the repository, and its columns that the start popup
+    offers. ``player_prefs`` are the game's own settings that go with a translation."""
+
+    if not isinstance(text, dict) or set(text) - {"player_prefs"} != {"file", "languages"}:
+        return False
+    languages, prefs = text["languages"], text.get("player_prefs", {})
+    return (isinstance(text["file"], str) and bool(text["file"]) and isinstance(languages, list) and bool(languages)
+            and all(isinstance(v, str) and v for v in languages) and len(set(languages)) == len(languages)
+            and isinstance(prefs, dict) and all(type(v) is int for v in prefs.values()))
+
+
 def start_options(profile: Mapping[str, Any]) -> tuple[dict[str, Any] | None, bool]:
     """What the packaged start code reads, or None without any, and whether it shows a popup."""
 
     choices = profile.get("start_screen", {}).get("choices", [])
     display = profile.get("display", {})
-    if not choices and not display:
+    if not choices and not display and "game_text" not in profile:
         return None, False
-    popup = "choose" in (display.get("refresh_rate"), display.get("shape")) or any(len(choice["options"]) > 1 for choice in choices)
+    popup = ("game_text" in profile or "choose" in (display.get("refresh_rate"), display.get("shape"))
+             or any(len(choice["options"]) > 1 for choice in choices))
     return {"choices": choices, **({"display": display} if display else {})}, popup
 
 
@@ -226,11 +239,12 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
         fail(reason)
     if not isinstance(profile.get("thread_booster", False), bool):
         fail("thread_booster must be a boolean")
-    # A unity_text.py CSV file, relative to the repository, and its column to use.
-    text = profile.get("game_text", {"file": "a", "language": "a"})
-    if (not isinstance(text, dict) or set(text) != {"file", "language"}
-            or any(not isinstance(v, str) or not v for v in text.values())):
-        fail("game_text needs a file and a language")
+    # Fingers move things this many times as far as they move (sr_unity_drag.c).
+    speed = profile.get("unity_touch_drag", 1)
+    if type(speed) not in (int, float) or not 0 < speed <= 10:
+        fail("unity_touch_drag must be a speed up to 10")
+    if "game_text" in profile and not _is_game_text(profile["game_text"]):
+        fail("game_text needs a file and languages")
     if THREAD_BOOSTER in names:
         fail(f"{THREAD_BOOSTER} is added by the package")
     product_link_order(profile)  # Cycles cannot become loader/linker ordering accidents.
@@ -352,7 +366,7 @@ def render_device_settings(profile: Mapping[str, Any]) -> list[str]:
 
 def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
                            legacy_layout: bool = False, start_text: tuple[int, int, int] | None = None,
-                           frame_limit: tuple[int, int, int] | None = None) -> str:
+                           frame_limit: tuple[int, int, int] | None = None, touch_drag: bool = False, game_text: bool = False) -> str:
     validate_product_profile(profile)
     records = {item["name"]: item for item in profile["libraries"]}
     lines = ["# Generated from the validated product profile.", "sr_build_product() {"]
@@ -376,16 +390,16 @@ def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
         address, size, char_bytes = start_text
         lines.append(f"sr_start_text='-DSR_START_TEXT_ADDRESS=0x{address:x}u -DSR_START_TEXT_SIZE={size}u "
                      f"-DSR_START_TEXT_CHAR={char_bytes}u'")
-    if frame_limit:
-        values = zip(("SLOT", "SETTER", "GETTER"), frame_limit)
-        lines.append("sr_frame_limit='" + " ".join(f"-DSR_FRAME_LIMIT_{name}=0x{value:x}u" for name, value in values) + "'")
+    engine = [f"-DSR_FRAME_LIMIT_{name}=0x{value:x}u" for name, value in zip(("SLOT", "SETTER", "GETTER"), frame_limit or ())]
+    if engine := engine + ["-DSR_TOUCH_DRAG"] * touch_drag + ["-DSR_GAME_TEXT"] * game_text:
+        lines.append(f"sr_engine_functions='{' '.join(engine)}'")
     lines.append("")
     return "\n".join(lines)
 
 
 def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: bool = False,
                                   start_text: tuple[int, int, int] | None = None,
-                                  frame_limit: tuple[int, int, int] | None = None) -> str:
+                                  frame_limit: tuple[int, int, int] | None = None, touch_drag: bool = False, game_text: bool = False) -> str:
     """Emit a trusted shell input for NDK hosts without a Python interpreter.
 
     ``start_text`` is the start screen's (address, size, character bytes),
@@ -393,7 +407,7 @@ def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: 
     """
 
     return _render_product_config(profile, list, legacy_layout=legacy_layout, start_text=start_text,
-                                  frame_limit=frame_limit)
+                                  frame_limit=frame_limit, touch_drag=touch_drag, game_text=game_text)
 
 
 def render_linux_product_config(profile: Mapping[str, Any]) -> str:

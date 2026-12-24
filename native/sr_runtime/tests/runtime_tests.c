@@ -1376,16 +1376,14 @@ static int test_start_text(void) {
     return 0;
 }
 
-static int test_frame_limit(void) {
+static int test_engine_function(void) {
     const uint32_t slot = IMAGE2_BASE + IMAGE_BYTES - 64U;
     CHECK(setup_runtime(false, false, false) == 0);
     uint32_t *word = (uint32_t *)((uint8_t *)sr_window_base() + slot);
     *word = 5;
-    CHECK(sr_rt_lift_frame_limit(&tables, NULL, slot, 5, 9) == 0 && *word == 5);
-    CHECK(sr_rt_lift_frame_limit(&tables, "", slot, 5, 9) == 0 && *word == 5);
-    CHECK(sr_rt_lift_frame_limit(&tables, "off", 0x40000000, 5, 9) == 0 && *word == 5);
-    CHECK(sr_rt_lift_frame_limit(&tables, "off", slot, 6, 9) == EFAULT && *word == 5);
-    CHECK(sr_rt_lift_frame_limit(&tables, "off", slot, 5, 9) == 0 && *word == 9);
+    CHECK(sr_rt_replace_engine_function(&tables, 0x40000000, 5, 9) == 0 && *word == 5);
+    CHECK(sr_rt_replace_engine_function(&tables, slot, 6, 9) == EFAULT && *word == 5);
+    CHECK(sr_rt_replace_engine_function(&tables, slot, 5, 9) == 0 && *word == 9);
     return 0;
 }
 
@@ -1398,7 +1396,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "native_image_bad_anchor") == 0) return test_native_image_bad_anchor();
     if (strcmp(argv[1], "window") == 0) return test_window();
     if (strcmp(argv[1], "start_text") == 0) return test_start_text();
-    if (strcmp(argv[1], "frame_limit") == 0) return test_frame_limit();
+    if (strcmp(argv[1], "engine_function") == 0) return test_engine_function();
     if (strcmp(argv[1], "heap_basic") == 0) return test_heap_basic();
     if (strcmp(argv[1], "heap_stress") == 0) return test_heap_stress();
     if (strcmp(argv[1], "heap_threads") == 0) return test_heap_threads();

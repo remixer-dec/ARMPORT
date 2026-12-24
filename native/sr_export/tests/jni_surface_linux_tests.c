@@ -213,10 +213,17 @@ static void *native_echo(void *env, void *self, void *text) {
     const uint64_t arguments[] = {(uint64_t)(uintptr_t)text};
     return (void *)(uintptr_t)sr_rt_export_native(&surface, 1, env, self, arguments);
 }
+static const void *mounted[4];
+static unsigned mounts;
+static void unity_file(void *env, void *player, void *path) {
+    if (env != ENV || player != &self_object || mounts == 4) abort();
+    mounted[mounts++] = path;
+}
 static struct sr_d5_native natives[] = {
     {"Lexample/App;", "nativeAdd", "(IJFD)J", (void (*)(void))native_add, 0, 0, 0, 0},
     {"Lexample/App;", "echo", "(Ljava/lang/String;)Ljava/lang/String;",
      (void (*)(void))native_echo, 0x601, SR_D5_NATIVE_EXPORTED | SR_D5_NATIVE_STATIC, 0, 0},
+    {"Lcom/unity3d/player/UnityPlayer;", "nativeFile", "(Ljava/lang/String;)V", (void (*)(void))unity_file, 0, 0, 0, 0},
 };
 static struct sr_d5_jni_slot surface_slots[229 + 5];
 
@@ -229,6 +236,8 @@ static uint32_t jni(uint32_t slot, uint32_t a1, uint32_t a2, uint32_t a3, uint32
     *status = (int)frame.status;
     return frame.result[0];
 }
+
+static void (*mount)(void *, void *, void *);
 
 static int guest_onload(struct sr_guest_call *call) {
     uint32_t vm = call->arguments[0];
@@ -243,6 +252,11 @@ static int guest_onload(struct sr_guest_call *call) {
     strcpy((char *)window + 0x70100, "example/App");
     uint32_t clazz = jni(6, 0x70100, 0, 0, 0, &status);
     GUEST_CHECK(status == 0 && clazz != 0);
+    strcpy((char *)window + 0x70200, "nativeFile");
+    strcpy((char *)window + 0x70300, "(Ljava/lang/String;)V");
+    put32(0x70400, 0x70200); put32(0x70404, 0x70300); put32(0x70408, IMAGE_BASE + 0x701);
+    GUEST_CHECK(jni(215, clazz, 0x70400, 1, 0, &status) == 0 && status == 0);
+    mount = (void (*)(void *, void *, void *))registered_pointer;
     strcpy((char *)window + 0x70200, "nativeAdd");
     strcpy((char *)window + 0x70300, "(IJFD)J");
     put32(0x70400, 0x70200); put32(0x70404, 0x70300); put32(0x70408, IMAGE_BASE + 0x501);
@@ -366,7 +380,7 @@ int main(void) {
         surface_slots[count] = (struct sr_d5_jni_slot){slot, SLOT_BASE + 8 * count};
     for (uint32_t slot = 259; slot < 264; ++slot, ++count)
         surface_slots[count] = (struct sr_d5_jni_slot){slot, SLOT_BASE + 8 * count};
-    surface = (struct sr_d5_surface){&tables, surface_slots, count, 2, natives};
+    surface = (struct sr_d5_surface){&tables, surface_slots, count, 3, natives};
     sr_rt_export_surface_register(&surface);
 
     CHECK(sr_rt_export_jni_onload(&surface, 0x700, VM, NULL) == 0x10006);
@@ -374,11 +388,18 @@ int main(void) {
           strcmp(registered_signature, "(IJFD)J") == 0);
     CHECK(natives[0].target == IMAGE_BASE + 0x501);
 
+    /* A chosen translation is mounted after the game's own archive. */
+    mount(ENV, &self_object, &string_object);
+    CHECK(mounts == 1 && mounted[0] == &string_object);
+    setenv("ARMPORT_LANGUAGE_ARCHIVE", "example/App", 1);  /* the fake NewStringUTF knows this name */
+    mount(ENV, &self_object, &string_object);
+    CHECK(mounts == 3 && mounted[1] == &string_object && mounted[2] == &app_class);
+
     int64_t sum = native_add(ENV, &self_object, -5, INT64_C(0x0123456789abcdef), 1.5f, 2.25);
     CHECK(sum == INT64_C(0x0123456789abcdef) - 5);
     CHECK(direct_bytes[1] == 77);  /* written back when the entry returned */
     CHECK(native_echo(ENV, &app_class, &string_object) == &string_object);
     CHECK(globals == global_deletes);  /* every borrowed reference was released */
-    printf("SR-D5 JNI surface gate PASS: cases=8\n");
+    printf("SR-D5 JNI surface gate PASS: cases=9\n");
     return 0;
 }

@@ -1,0 +1,7 @@
+{
+  "com.gryn.LordMaster": {
+    "languages": ["en", "ja"],
+    "translation_prefs": {"language": 1},
+    "profile": {"unity_touch_drag": 2}
+  }
+}

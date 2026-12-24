@@ -1408,6 +1408,21 @@ static struct sr_d5_native *sr_d5_native_find(void *env, void *clazz, const char
     return NULL;
 }
 
+/* Unity's Java code names the game's archives with nativeFile, and a file in a later one wins. So
+ * the translation that the start settings chose (StartSettings.java) follows each of them. */
+static void (*sr_d5_unity_file)(void *, void *, void *);
+
+static void sr_d5_unity_file_translated(void *env, void *player, void *path) {
+    const char *language = getenv("ARMPORT_LANGUAGE_ARCHIVE");
+    sr_d5_unity_file(env, player, path);
+    if (language == NULL || *language == 0) return;
+    void *text = ((void *(*)(void *, const char *))sr_d5_jni_function(env, 167))(env, language);
+    if (text == NULL) return;
+    sr_d5_unity_file(env, player, text);
+    ((void (*)(void *, void *))sr_d5_jni_function(env, 23))(env, text);
+    sr_rt_log(SR_LOG_INFO, "language archive: %s", language);
+}
+
 /* Guest JNINativeMethod rows are ARM32 {name, signature, fnPtr}. Each one
  * must name a DEX-declared native; the host registers its generated entry. */
 static int sr_d5_register_natives(struct sr_marshal_frame *frame, void *env, void *function,
@@ -1441,6 +1456,11 @@ static int sr_d5_register_natives(struct sr_marshal_frame *frame, void *env, voi
         }
         host[i] = (struct sr_d5_host_method){natives[i]->name, natives[i]->descriptor,
                                              (void *)natives[i]->host};
+        if (strcmp(name, "nativeFile") == 0 && strcmp(signature, "(Ljava/lang/String;)V") == 0 &&
+            strcmp(natives[i]->klass, "Lcom/unity3d/player/UnityPlayer;") == 0) {
+            sr_d5_unity_file = (void (*)(void *, void *, void *))natives[i]->host;
+            host[i].pointer = (void *)sr_d5_unity_file_translated;
+        }
     }
     if (status == 0) {
         for (int32_t i = 0; i < count; ++i)
