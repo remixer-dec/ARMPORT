@@ -15,6 +15,9 @@ import java.util.zip.*;
     letterboxes apps made before Android 8 on screens longer than 1.86:1. Java
     code that looks for ARM32 CPU features in /proc/cpuinfo finds them. */
 class SrApkPackage {
+    /** What Unity's Java code asks EGL for: 16 or, with this setting, 24 bits, but 16 where 24 does not exist. */
+    static final String UNITY_SETTINGS = "assets/bin/Data/settings.xml",
+        SHALLOW_DEPTH = "<bool name=\"24bit_depth\">False</bool>", DEEP_DEPTH = "<bool name=\"24bit_depth\">True</bool>";
     static final int DEPTH_BITS = Integer.getInteger("sr.egl.depth.bits", 0);
     static int depthLists, cpuChecks;
     /** ARM32 names for what every ARM64 CPU has, but a 64-bit process reads as "fp asimd". */
@@ -35,6 +38,12 @@ class SrApkPackage {
     /** What the APK ships for an original entry. */
     static byte[] payload(String name, byte[] bytes) throws GeneralSecurityException, IOException {
         if (!START_DIR.isEmpty() && name.equals(MANIFEST)) return startManifest(bytes);
+        if (name.equals(UNITY_SETTINGS) && DEPTH_BITS > 16) {
+            String text = new String(bytes, StandardCharsets.UTF_8), deep = text.replace(SHALLOW_DEPTH, DEEP_DEPTH);
+            if (deep.equals(text)) return bytes;
+            depthLists++;
+            return deep.getBytes(StandardCharsets.UTF_8);
+        }
         if (!dex(name)) return bytes;
         ByteBuffer code = ByteBuffer.wrap(bytes.clone()).order(ByteOrder.LITTLE_ENDIAN);
         int changed = 0;

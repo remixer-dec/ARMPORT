@@ -67,7 +67,7 @@
             <h3>Game options for <span id="engine"></span></h3>
             <p id="game-options-off" class="muted">Turn mod support off to use these.</p>
             <label class="check-row"><input id="immersive" type="checkbox"><span><b>Full screen on any phone</b><small>Hides the system bars, uses the area around the camera cutout and removes the black bars older games get on long screens.</small></span></label>
-            <label class="check-row"><input id="refresh" type="checkbox"><span><b>Screen refresh rate</b><small>Uses only rates the screen supports. The game may still limit its own frame rate.</small></span></label>
+            <label class="check-row"><input id="refresh" type="checkbox"><span><b>Screen refresh rate</b><small>Uses only rates the screen supports. In Unity games a chosen rate also turns off the frame limit the game sets itself.</small></span></label>
             <div id="refresh-choice" class="sub-option">
               <select id="refresh-rate" aria-label="Refresh rate">
                 <option value="choose">Player chooses in a start popup</option>
@@ -79,6 +79,8 @@
               </select>
               <small>A locked rate the screen lacks becomes the closest one it has.</small>
             </div>
+            <label class="check-row"><input id="shape" type="checkbox"><span><b>Offer a 16:9 picture</b><small>For games that size their buttons by screen width, which makes them too large on long screens. The player can pick it in the start popup; it adds bars at the sides.</small></span></label>
+            <label class="check-row"><input id="depth" type="checkbox"><span><b>24-bit depth buffer</b><small>Fixes distant surfaces and outlines that flicker because the game asks for only 16 bits. Works with mod support too.</small></span></label>
             <label class="check-row"><input id="booster" type="checkbox"><span><b>Thread booster</b><small>Adds libthreadbooster.so, which makes calls between Android and the game faster on Android 10 and newer. Older versions ignore it.</small></span></label>
           </div>
         </section>

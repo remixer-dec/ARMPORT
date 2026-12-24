@@ -356,6 +356,18 @@ int sr_rt_start_text(const struct sr_runtime_tables *tables, const char *text,
     return 0;
 }
 
+int sr_rt_lift_frame_limit(const struct sr_runtime_tables *tables, const char *wanted,
+                           uint32_t slot, uint32_t setter, uint32_t getter) {
+    if (wanted == NULL || strcmp(wanted, "off") != 0) return 0;
+    for (uint32_t index = 0; index < tables->image_count; ++index) {
+        const struct sr_image_descriptor *image = &tables->images[index];
+        if (slot - image->guest_base >= image->span) continue;
+        if (!sr_window_replace_word(slot, setter, getter)) return EFAULT;
+        sr_log(SR_LOG_INFO, "the game's own frame limit is off");
+    }
+    return 0;
+}
+
 static int sr_run_one_initializer(uint32_t target) {
     if (target == 0 || target == UINT32_MAX) return 0;
 #ifdef SR_M0_DIAGNOSTIC

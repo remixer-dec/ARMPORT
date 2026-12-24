@@ -70,10 +70,12 @@ def outline(xml):
 
 @unittest.skipUnless(shutil.which("java"), "Java required")
 class ApkPackageTests(unittest.TestCase):
-    def package(self, root, dex, bits):
+    def package(self, root, dex, bits, files={}):
         with zipfile.ZipFile(root / "in.apk", "w") as archive:
             archive.writestr("classes.dex", dex)
             archive.writestr("assets/data", int_array(0x3024, 5, 0x3025, 16, 0x3038))
+            for name, data in files.items():
+                archive.writestr(name, data)
         (root / "libs").mkdir()
         (root / "libs/libone.so").write_bytes(b"library")
         (root / "out.apk").unlink(missing_ok=True)
@@ -96,6 +98,15 @@ class ApkPackageTests(unittest.TestCase):
             self.assertEqual(changed[32:], dex[32:-20] + struct.pack("<5i", 24, 0x3038, 0x3040, 4, 0x3038))
             self.assertEqual(changed[12:32], hashlib.sha1(changed[32:]).digest())
             self.assertEqual(struct.unpack_from("<I", changed, 8)[0], zlib.adler32(changed[12:]))
+
+    def test_unity_depth_setting_is_raised(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            setting = b'<settings><bool name="24bit_depth">%s</bool></settings>'
+            result = self.package(root, b"dex\n035\0" + bytes(104), 24, {"assets/bin/Data/settings.xml": setting % b"False"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with zipfile.ZipFile(root / "out.apk") as archive:
+                self.assertEqual(archive.read("assets/bin/Data/settings.xml"), setting % b"True")
 
     def test_cpu_checks_for_arm32_features_pass(self) -> None:
         strings = [b"/proc/cpuinfo", b"Ljava/lang/String;", b"contains", b"other", b"vfp"]

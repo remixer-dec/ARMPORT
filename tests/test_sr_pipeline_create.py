@@ -69,7 +69,8 @@ class SrPipelineCreateTests(unittest.TestCase):
             sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), proposal)
 
     def test_game_options_reach_the_profile_only_without_mods(self) -> None:
-        proposal = {**self.proposal(), "game_options": {"immersive": True, "refresh_rate": "choose", "thread_booster": True}}
+        proposal = {**self.proposal(), "game_options": {"immersive": True, "refresh_rate": "choose", "shape": "choose",
+                                                         "thread_booster": True, "deep_depth": True}}
         with self.assertRaisesRegex(InputError, "need mod support to be off"):
             sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), proposal)
         proposal["mod_support"] = False
@@ -77,9 +78,10 @@ class SrPipelineCreateTests(unittest.TestCase):
             sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), {**proposal, "game_options": {"refresh_rate": 7}})
         sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), proposal)
         profile = json.loads((self.workspace / "projects/game/configs/game-sr-product.json").read_text())
-        self.assertEqual((profile["display"], profile["thread_booster"]), ({"immersive": True, "refresh_rate": "choose"}, True))
+        self.assertEqual((profile["display"], profile["thread_booster"]), ({"immersive": True, "refresh_rate": "choose", "shape": "choose"}, True))
+        self.assertEqual(profile["egl_depth_bits"], 24)
         self.assertEqual(start_options(profile), ({"choices": [], "display": profile["display"]}, True))
-        self.assertEqual(start_options({**profile, "display": {"refresh_rate": 90}})[1], False)
+        self.assertEqual(start_options({**profile, "display": {"refresh_rate": 90, "shape": "16:9"}})[1], False)
 
     def test_engine_detection(self) -> None:
         self.assertIsNone(detect_engine([{"name": "libgame.so", "needed": ["libc.so"]}], None))

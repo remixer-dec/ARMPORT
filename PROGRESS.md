@@ -1,3 +1,13 @@
+# Unity: frame limit, depth buffer and picture shape — 2026-12-24
+
+- **Frame limit.** Unity games of this era set `Application.targetFrameRate` themselves, so a faster screen changes nothing. `unity_engine.py` finds the setter in the table of functions that `libunity.so` registers with Mono; checked on Unity 3.5 and 4.0. When the player or the product picks a refresh rate, the runtime puts the getter in the setter's place as the library loads, and the engine keeps its default of no limit. "Automatic" keeps the game's own limit. An engine with another layout keeps its limit too.
+- **Depth.** `egl_depth_bits` also switches `24bit_depth` on in Unity's `settings.xml`. Many games left it off, and distant surfaces flicker with 16 bits. Unity falls back to 16 where a phone has no such format. The pipeline page picks this option by itself when the APK asks for 16 bits.
+- **Picture shape.** `display.shape` ("16:9", or "choose" in the start popup) narrows the window on longer screens. Full screen removes the side bars Android gave older games, and games that size their buttons by screen width then get larger ones.
+- The compiled C# library can no longer be unpicked on the pipeline page; the game cannot run without it.
+- Finished translations stay valid; the frame limit needs a new native build, the rest only packaging.
+- Not tried on a phone yet.
+- Tests: `test_unity_engine`, additions to `test_sr_runtime`, `test_sr_apk_package`, `test_sr_product` and `test_sr_pipeline_create`.
+
 # Unity: the translated game runs, and calls Android accepts are accepted — 2026-12-24
 
 The Unity 4.0 game runs on a phone. The crashes on the way were each one case of a wider gap, so each class was checked as a whole.

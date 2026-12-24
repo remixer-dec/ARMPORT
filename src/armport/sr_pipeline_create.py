@@ -269,6 +269,8 @@ def inspect_apk(pipelines_root: Path, value: str, upload: ApkUpload | None = Non
     if csharp:
         libraries.append(csharp)
     usable = [item["name"] for item in libraries if "error" not in item]
+    proposal = propose(libraries, usable, project=project)
+    proposal["game_options"]["deep_depth"] = bool(unity and unity["shallow_depth"])
     return {
         "apk": value if uploaded else str(apk.relative_to(workspace)) if apk.is_relative_to(workspace) else str(apk),
         "other_abis": other_abis,
@@ -279,7 +281,7 @@ def inspect_apk(pipelines_root: Path, value: str, upload: ApkUpload | None = Non
         "java_warnings": java_warnings,
         "runtime_named_loads": runtime_named_loads,
         "system_libraries": ["libc.so", ANDROID_CXX, *sorted(f"lib{stem}.so" for stem in ANDROID_SYSTEM_LIBRARIES)],
-        "proposal": propose(libraries, usable, project=project),
+        "proposal": proposal,
     }
 
 
@@ -381,7 +383,8 @@ def propose(libraries: list[dict[str, Any]], selected: list[str], *, project: st
         "runtime_owner": runtime,
         "lookup_owners": [],
         "mod_support": True,
-        "game_options": {"immersive": False, "refresh_rate": "", "thread_booster": False},
+        "game_options": {"immersive": False, "refresh_rate": "", "shape": "", "thread_booster": False,
+                         "deep_depth": False},
         "android_cxx_base": cxx_base,
         "guest_libc_base": libc_base,
         "guest_libc_functions": sorted(functions),
@@ -419,9 +422,12 @@ def product_profile(proposal: dict[str, Any]) -> dict[str, Any]:
         profile["mod_support"] = False
     extras = proposal.get("game_options") or {}
     display = {**({"immersive": True} if extras.get("immersive") else {}),
-               **({"refresh_rate": extras["refresh_rate"]} if extras.get("refresh_rate") else {})}
+               **({"refresh_rate": extras["refresh_rate"]} if extras.get("refresh_rate") else {}),
+               **({"shape": extras["shape"]} if extras.get("shape") else {})}
     if display:
         profile["display"] = display
+    if extras.get("deep_depth"):
+        profile["egl_depth_bits"] = 24
     if extras.get("thread_booster"):
         profile["thread_booster"] = True
     if proposal.get("game_text"):

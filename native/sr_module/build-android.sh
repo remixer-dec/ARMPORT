@@ -40,6 +40,7 @@ sr_gl_hidden_vendors=
 sr_gl_depth_offset_bits=0
 sr_arm32_cpu_identity=1
 sr_start_text=
+sr_frame_limit=
 . "$product_config"
 
 mkdir -p "$output/objects/runtime" "$output/libraries"
@@ -129,7 +130,7 @@ if [ -f "$kit/launcher-integration.json" ]; then
 fi
 
 sr_compile -c "$kit/runtime/sr_stubs.S" -o "$output/objects/sr_stubs.o"
-sr_compile -std=c11 -fno-builtin -pthread $sr_start_text -c \
+sr_compile -std=c11 -fno-builtin -pthread $sr_start_text $sr_frame_limit -c \
     "$kit/runtime/sr_library_ctor.c" -o "$output/objects/sr_library_ctor.o"
 sr_compile -c "$kit/runtime/sr_lookup_forwarders.S" \
     -o "$output/objects/sr_lookup_forwarders.o"

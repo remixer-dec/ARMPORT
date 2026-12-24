@@ -14,6 +14,9 @@ _DATA = "assets/bin/Data/"
 # itself, also contain versions, but not necessarily the game's.
 _VERSION_FILES = ("data.unity3d", "globalgamemanagers", "mainData")
 _VERSION = re.compile(rb"(\d+\.\d+\.\d+[abfpx]\d+(?:c\d+)?)\0")
+# Unity 3 and 4 for Android: what its Java code asks EGL for (see SrApkPackage.java).
+_SETTINGS = _DATA + "settings.xml"
+_SHALLOW_DEPTH = b'<bool name="24bit_depth">False</bool>'
 _HEADER_BYTES = 128
 _IL2CPP = "libil2cpp.so"
 _MONO_VERSION = re.compile(rb"(\d+\.\d+(?:\.\d+)+)\0")
@@ -80,7 +83,8 @@ def inspect_unity(archive: zipfile.ZipFile) -> dict[str, Any] | None:
         return None
     version = _version(archive)
     result: dict[str, Any] = {"version": version, "scripting": None, "mono_library": None,
-                              "mono_version": None, "ahead_of_time": False}
+                              "mono_version": None, "ahead_of_time": False,
+                              "shallow_depth": _SETTINGS in names and _SHALLOW_DEPTH in archive.read(_SETTINGS)}
     # libmono.so, or libmonobdwgc-2.0.so and libmonosgen-2.0.so for newer runtimes.
     mono = next((name for name in libraries if re.fullmatch(r"libmono(?:bdwgc|sgen)?(?:-2\.0)?\.so", name)), None)
     if _IL2CPP in libraries:
@@ -102,7 +106,7 @@ def _notes(facts: dict[str, Any]) -> list[str]:
     if facts["scripting"] == "mono":
         reason = (
             f"The pipeline compiles it in advance as {CSHARP_LIBRARY}, on the phone and with the game's own Mono, "
-            "and then translates it. No translated game of this kind has run yet."
+            "and then translates it. One game of this kind runs translated so far."
             if facts["ahead_of_time"] else
             f"This game will not run: its {facts['mono_library']} has no ahead-of-time compiler, so that code cannot "
             "be translated in advance."

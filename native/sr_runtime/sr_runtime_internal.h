@@ -67,6 +67,7 @@ SR_HIDDEN int sr_window_install_eh_boundary(void);
 SR_HIDDEN int sr_window_install_kuser_page(void);
 /* Bounds-checked guest reads for diagnostics; safe in signal handlers. */
 SR_HIDDEN bool sr_guest_read_u32(uint32_t address, uint32_t *value);
+SR_HIDDEN bool sr_window_replace_word(uint32_t address, uint32_t expected, uint32_t value);
 SR_HIDDEN bool sr_guest_address_in_window(uintptr_t host, uint32_t *guest);
 
 /* ---- Subsystems ---------------------------------------------------------------- */

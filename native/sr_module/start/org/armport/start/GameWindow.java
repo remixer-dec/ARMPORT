@@ -2,9 +2,11 @@ package org.armport.start;
 
 import android.app.Activity;
 import android.app.Application;
+import android.graphics.Point;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Display;
+import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceView;
 import android.view.View;
@@ -69,6 +71,14 @@ final class GameWindow implements Application.ActivityLifecycleCallbacks {
             int rate = closest(rates, StartSettings.refreshRate);
             values.preferredRefreshRate = rate;
             if (Build.VERSION.SDK_INT >= 23 && rate != 0) values.preferredDisplayModeId = rates.get(rate);
+        }
+        if (StartSettings.wide) {  // The window itself, so touches stay relative to the picture.
+            Point size = new Point();
+            activity.getWindowManager().getDefaultDisplay().getRealSize(size);
+            int longest = Math.min(size.x, size.y) * 16 / 9;
+            values.width = Math.min(size.x, longest);
+            values.height = Math.min(size.y, longest);
+            values.gravity = Gravity.CENTER;
         }
         window.setAttributes(values);
     }

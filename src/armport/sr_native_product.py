@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from elftools.elf.elffile import ELFFile
 
+from .apk_libraries import armv7_library
 from .errors import InputError, ToolchainError
 from .locks import acquire_lock
 from .io import read_json, write_json
@@ -35,6 +36,7 @@ from .sr_module import (SR_DISPATCH_TRAMPOLINE, SR_ISA_ARM, SR_ISA_THUMB,
 from .sr_product import (profile_from_manifest, render_android_product_config,
                          render_product_version_script, safe_library_name, with_device_settings)
 from .sr_thunkgen import load_thunk_plan, validate_thunk_plan
+from .unity_engine import frame_limit_slot
 
 
 NATIVE_SOURCES = (
@@ -246,6 +248,10 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         if not size:
             raise InputError(f"SR_NATIVE_START_TEXT: {buffer['image']} has no buffer {buffer['symbol']}")
         start_text = address, size, buffer["char_bytes"]
+    frame_limit = None
+    if "libunity.so" in images and (found := frame_limit_slot(armv7_library(apk, "libunity.so") or b"")):
+        slot, setter, getter = (images["libunity.so"] + value for value in found)
+        frame_limit = slot, setter, getter
     syscalls = unsupported_syscalls(apk, images)
     declared = system_functions(apk) if "libmono.so" in images else set()
     lookups = render_lookup_sources(game_lookups(apk, images) | (declared & PROTOTYPES.keys()), profile["runtime_owner"],
@@ -350,7 +356,7 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         shutil.copyfile(work / "d4/sr_boundary_data.c", output / "shared/sr_boundary_data.c")
         shutil.copyfile(work / "d5/export-plan.json", output / "export-plan.json")
         shutil.copyfile(root / "native/sr_module/build-android.sh", output / "build-android.sh")
-        (output / "product-build.conf").write_text(render_android_product_config(profile, start_text=start_text))
+        (output / "product-build.conf").write_text(render_android_product_config(profile, start_text=start_text, frame_limit=frame_limit))
         report = {"schema": "armport_sr_native_product_v1", "decision": "GENERATED",
             "base_link_kit_identity": base["artifact_identity"], "marshal_plan_id": marshal["marshal_plan_id"],
             "export_plan_id": exports["export_plan_id"], "native_sources": len(NATIVE_SOURCES),

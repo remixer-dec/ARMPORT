@@ -23,4 +23,11 @@ __attribute__((constructor)) static void sr_library_constructor(void) {
         abort();
     }
 #endif
+#ifdef SR_FRAME_LIMIT_SLOT
+    /* "refresh_rate" in the product profile: a chosen rate replaces the game's limit. */
+    status = sr_rt_lift_frame_limit(&sr_library_tables, getenv("ARMPORT_FRAME_LIMIT"),
+                                    SR_FRAME_LIMIT_SLOT, SR_FRAME_LIMIT_SETTER, SR_FRAME_LIMIT_GETTER);
+    if (status != 0)
+        fprintf(stderr, "%s frame limit stays: %d\n", sr_library_tables.library_name, status);
+#endif
 }

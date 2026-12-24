@@ -101,14 +101,19 @@ def _display_error(display: Any) -> str | None:
     ``immersive`` fills the whole screen, cutout included. ``refresh_rate`` is
     "choose" (the start popup lists what the screen supports), or a rate to
     lock: "highest" or a number, for which the closest supported one is used.
+    With a chosen or locked rate, a Unity game's own frame limit is off.
+    ``shape`` keeps the picture at the proportions older games were laid out for,
+    with side bars on longer screens: "16:9", or "choose" to offer it in the popup.
     """
-    if not isinstance(display, dict) or not display or set(display) - {"immersive", "refresh_rate"}:
+    if not isinstance(display, dict) or not display or set(display) - {"immersive", "refresh_rate", "shape"}:
         return "display fields"
     if display.get("immersive", True) is not True:
         return "display immersive must be true or absent"
     rate = display.get("refresh_rate", "choose")
     if rate not in ("choose", "highest") and (type(rate) is not int or not 24 <= rate <= 480):
         return "display refresh_rate must be choose, highest or 24 to 480"
+    if display.get("shape", "choose") not in ("choose", "16:9"):
+        return "display shape must be choose or 16:9"
     return None
 
 
@@ -119,7 +124,7 @@ def start_options(profile: Mapping[str, Any]) -> tuple[dict[str, Any] | None, bo
     display = profile.get("display", {})
     if not choices and not display:
         return None, False
-    popup = display.get("refresh_rate") == "choose" or any(len(choice["options"]) > 1 for choice in choices)
+    popup = "choose" in (display.get("refresh_rate"), display.get("shape")) or any(len(choice["options"]) > 1 for choice in choices)
     return {"choices": choices, **({"display": display} if display else {})}, popup
 
 
@@ -346,7 +351,8 @@ def render_device_settings(profile: Mapping[str, Any]) -> list[str]:
 
 
 def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
-                           legacy_layout: bool = False, start_text: tuple[int, int, int] | None = None) -> str:
+                           legacy_layout: bool = False, start_text: tuple[int, int, int] | None = None,
+                           frame_limit: tuple[int, int, int] | None = None) -> str:
     validate_product_profile(profile)
     records = {item["name"]: item for item in profile["libraries"]}
     lines = ["# Generated from the validated product profile.", "sr_build_product() {"]
@@ -370,18 +376,24 @@ def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
         address, size, char_bytes = start_text
         lines.append(f"sr_start_text='-DSR_START_TEXT_ADDRESS=0x{address:x}u -DSR_START_TEXT_SIZE={size}u "
                      f"-DSR_START_TEXT_CHAR={char_bytes}u'")
+    if frame_limit:
+        values = zip(("SLOT", "SETTER", "GETTER"), frame_limit)
+        lines.append("sr_frame_limit='" + " ".join(f"-DSR_FRAME_LIMIT_{name}=0x{value:x}u" for name, value in values) + "'")
     lines.append("")
     return "\n".join(lines)
 
 
 def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: bool = False,
-                                  start_text: tuple[int, int, int] | None = None) -> str:
+                                  start_text: tuple[int, int, int] | None = None,
+                                  frame_limit: tuple[int, int, int] | None = None) -> str:
     """Emit a trusted shell input for NDK hosts without a Python interpreter.
 
-    ``start_text`` is the start screen's (address, size, character bytes).
+    ``start_text`` is the start screen's (address, size, character bytes),
+    ``frame_limit`` Unity's (slot, setter, getter), see ``unity_engine``.
     """
 
-    return _render_product_config(profile, list, legacy_layout=legacy_layout, start_text=start_text)
+    return _render_product_config(profile, list, legacy_layout=legacy_layout, start_text=start_text,
+                                  frame_limit=frame_limit)
 
 
 def render_linux_product_config(profile: Mapping[str, Any]) -> str:

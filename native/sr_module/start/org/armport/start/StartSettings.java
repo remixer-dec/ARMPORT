@@ -31,6 +31,8 @@ public final class StartSettings extends Application {
     private static final Map<String, String> device = new HashMap<>();
     /** The display refresh rate to ask for, or 0 to leave it to Android; and the one the product locks. */
     static int refreshRate, lockedRate;
+    /** Whether the picture keeps 16:9 on longer screens; and whether the product decides so. */
+    static boolean wide, lockedWide;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -65,6 +67,12 @@ public final class StartSettings extends Application {
                 config.getJSONArray("choices").put(new JSONObject().put("name", "Refresh rate").put("options", options));
             }
         }
+        String shape = display.optString("shape");
+        lockedWide = shape.equals("16:9");
+        if (shape.equals("choose"))
+            config.getJSONArray("choices").put(new JSONObject().put("name", "Picture").put("options", new JSONArray()
+                .put(new JSONObject().put("name", "Whole screen"))
+                .put(new JSONObject().put("name", "16:9, smaller buttons").put("wide", true))));
         registerActivityLifecycleCallbacks(new GameWindow(display.optBoolean("immersive")));
     }
 
@@ -99,10 +107,12 @@ public final class StartSettings extends Application {
         Map<String, String> build = new HashMap<>(device);
         StringBuilder text = new StringBuilder(), names = new StringBuilder();
         int rate = lockedRate;
+        boolean shaped = lockedWide;
         for (int i = 0; i < picks.length; i++) {
             JSONObject option = option(i, picks[i]);
             names.append(i == 0 ? "" : ", ").append(option.getString("name"));
             rate = option.optInt("refresh_rate", rate);
+            shaped = option.optBoolean("wide", shaped);
             if (option.has("text")) text.append(text.length() == 0 ? "" : " ").append(option.getString("text"));
             JSONObject fields = option.optJSONObject("build"), known = option.optJSONObject("build_unless");
             for (Iterator<String> keys = fields == null ? null : fields.keys(); keys != null && keys.hasNext();) {
@@ -120,6 +130,8 @@ public final class StartSettings extends Application {
             field.set(null, entry.getValue());
         }
         refreshRate = rate;
+        wide = shaped;
+        Os.setenv("ARMPORT_FRAME_LIMIT", rate == 0 ? "" : "off", true);
         Os.setenv("ARMPORT_START_TEXT", text.toString(), true);
         Log.i(TAG, "start options: " + names + "; device " + device + " as " + build + "; text " + text
             + "; refresh rate " + (rate == 0 ? "automatic" : rate + " Hz"));

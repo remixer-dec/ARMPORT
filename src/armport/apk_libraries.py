@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import zipfile
+from pathlib import Path
 
 ABI = "armeabi-v7a"
 ABI_DIRECTORY = f"lib/{ABI}/"
@@ -34,3 +35,11 @@ def armv7_library_entries(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo
         if elsewhere[name].file_size >= _LOADER_RATIO * packaged[name].file_size:
             result[name] = elsewhere[name]
     return dict(sorted(result.items()))
+
+
+def armv7_library(apk: Path, name: str) -> bytes | None:
+    """The game's own copy of one library, or None."""
+
+    with zipfile.ZipFile(apk) as archive:
+        entry = armv7_library_entries(archive).get(name)
+        return archive.read(entry) if entry else None

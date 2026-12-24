@@ -355,6 +355,20 @@ int sr_window_install_kuser_page(void) {
     return mprotect(base, (size_t)page, PROT_READ) != 0 ? errno : 0;
 }
 
+/* Replaces one word of a mapped image, also in its read-only data. False if it
+   does not hold ``expected`` or its page cannot be opened. */
+bool sr_window_replace_word(uint32_t address, uint32_t expected, uint32_t value) {
+    uint32_t now;
+    if (address % 4 != 0 || !sr_guest_read_u32(address, &now) || now != expected) return false;
+    const bool writable = sr_window_writable(address, 4) != 0;
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uint8_t *target = sr_state.window + address;
+    void *base = (void *)((uintptr_t)target & ~(page - 1));
+    if (!writable && mprotect(base, page, PROT_READ | PROT_WRITE) != 0) return false;
+    memcpy(target, &value, sizeof(value));
+    return writable || mprotect(base, page, PROT_READ) == 0;
+}
+
 const struct sr_image_descriptor *sr_image_containing(uint32_t guest) {
     const struct sr_runtime_tables *tables = sr_tables_for_guest(guest);
     if (tables == NULL) return NULL;

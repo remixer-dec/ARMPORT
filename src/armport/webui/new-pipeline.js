@@ -178,12 +178,12 @@
       el("thead", {}, el("tr", {}, [["", ""], ["Library", ""], ["File size", "num"], ["In memory", "num"], ["Needs", ""], ["GL uploads", ""]]
         .map(([name, kind]) => el("th", { class: kind, text: name })))),
       el("tbody", {}, inspection.libraries.map((item) => el("tr", { class: item.error ? "unusable" : "" }, [
-        el("td", {}, el("input", { type: "checkbox", "aria-label": `Translate ${item.name}`, checked: chosen.has(item.name), disabled: Boolean(item.error),
+        el("td", {}, el("input", { type: "checkbox", "aria-label": `Translate ${item.name}`, checked: chosen.has(item.name), disabled: Boolean(item.error || item.build),
           onchange: (event) => reselect(inspection.libraries.map((entry) => entry.name)
             .filter((name) => name === item.name ? event.target.checked : chosen.has(name))) })),
         el("td", {}, [el("b", { class: "mono", text: item.name }),
           item.error ? el("small", { text: item.error })
-            : item.build ? el("small", { text: "the game's C# code, compiled by the pipeline" })
+            : item.build ? el("small", { text: "the game's C# code, compiled by the pipeline; the game cannot run without it" })
             : item.entry.startsWith("lib/") ? null : el("small", { text: `from ${item.entry.slice(0, item.entry.lastIndexOf("/") + 1)}` })]),
         el("td", { class: "num", text: mib(item.size) }),
         el("td", { class: "num", text: item.error ? "–" : mib(item.span) }),
@@ -241,10 +241,12 @@
     $("#game-options").hidden = !inspection.engine;
     $("#engine").textContent = ENGINES[inspection.engine] || "";
     $("#game-options-off").hidden = !mods;
-    for (const [id, on] of [["#immersive", extras.immersive], ["#refresh", Boolean(extras.refresh_rate)], ["#booster", extras.thread_booster]]) {
+    for (const [id, on] of [["#immersive", extras.immersive], ["#refresh", Boolean(extras.refresh_rate)], ["#booster", extras.thread_booster], ["#shape", Boolean(extras.shape)]]) {
       $(id).disabled = mods;
       $(id).checked = !mods && on;
     }
+    $("#depth").closest("label").hidden = !inspection.unity?.shallow_depth;
+    $("#depth").checked = extras.deep_depth;
     $("#refresh-choice").hidden = mods || !extras.refresh_rate;
     if (extras.refresh_rate) $("#refresh-rate").value = String(extras.refresh_rate);
   }
@@ -252,6 +254,7 @@
   function readGameOptions() {
     const rate = $("#refresh-rate").value;
     proposal.game_options = { immersive: $("#immersive").checked, thread_booster: $("#booster").checked,
+      shape: $("#shape").checked ? "choose" : "", deep_depth: $("#depth").checked,
       refresh_rate: !$("#refresh").checked ? "" : /^\d+$/.test(rate) ? Number(rate) : rate };
     renderGameOptions();
   }
@@ -348,7 +351,7 @@
   $("#text-download").addEventListener("click", downloadText);
   $("#text-upload").addEventListener("change", (event) => { const file = event.target.files?.[0]; if (file) loadTranslations(file); });
   $("#mod-support").addEventListener("change", (event) => { proposal.mod_support = event.target.checked; renderLayout(); renderGameOptions(); });
-  for (const id of ["#immersive", "#refresh", "#refresh-rate", "#booster"]) $(id).addEventListener("change", readGameOptions);
+  for (const id of ["#immersive", "#refresh", "#refresh-rate", "#shape", "#depth", "#booster"]) $(id).addEventListener("change", readGameOptions);
   $("#pipeline").addEventListener("input", checkNames);
   $("#create").addEventListener("click", create);
   start();
