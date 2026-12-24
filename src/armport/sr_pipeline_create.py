@@ -534,9 +534,9 @@ def create_pipeline(pipelines_root: Path, apk_value: str, proposal: dict[str, An
                 if item["name"] not in entries:
                     raise InputError(f"SR_NEW_PIPELINE: the APK has no {item['name']}")
                 data = archive.read(entries[item["name"]])
-                start, end = ranges[item["name"]]
-                if _library_facts(item["name"], data).get("span", 0) > end - start:
-                    raise InputError(f"SR_NEW_PIPELINE: {item['name']} at {start:#x} does not fit below {end:#x}; "
+                low, end = ranges[item["name"]]
+                if _library_facts(item["name"], data).get("span", 0) > end - low:
+                    raise InputError(f"SR_NEW_PIPELINE: {item['name']} at {low:#x} does not fit below {end:#x}; "
                                      "move the next guest base up")
                 target = inputs / item["name"]
                 if target.exists():

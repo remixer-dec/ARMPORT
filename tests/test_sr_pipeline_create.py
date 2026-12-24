@@ -164,7 +164,8 @@ class SrPipelineCreateTests(unittest.TestCase):
         next(item for item in forged["libraries"] if item.get("build"))["build"]["mono"] = "libother.so"
         with self.assertRaisesRegex(InputError, "cannot build libcsharp.so"):
             sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), forged)
-        sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), {**proposal, "csharp_strip": True})
+        created = sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), {**proposal, "csharp_strip": True})
+        self.assertIs(created["started"], False)  # A library's image range once took the place of start.
         pipeline = sr_pipeline.Pipeline(self.pipelines / "game-sr")
         self.assertIn("mono-aot.csharp", pipeline.by_id["funnel.csharp"]["after"])
         self.assertNotIn("funnel.csharp", pipeline.by_id["mono-aot.csharp"]["after"])
