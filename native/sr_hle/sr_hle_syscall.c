@@ -131,6 +131,41 @@ static const char *dl_host_path(const char *path, const char *base) {
     return path;
 }
 
+/* The handle of a library that C# declares and Android does not have. */
+#define SR_DL_MISSING UINT32_C(0x7fffff01)
+
+static bool dl_listed(const char *const *names, const char *name, size_t length) {
+    for (; *names != NULL; ++names)
+        if (strlen(*names) == length && memcmp(*names, name, length) == 0) return true;
+    return false;
+}
+
+static bool dl_managed_library(const char *base) {
+    if (&sr_hle_managed_code == NULL) return false;
+    if (strncmp(base, "lib", 3) == 0) base += 3;
+    const char *end = strstr(base, ".so");
+    return dl_listed(sr_hle_managed_code.libraries, base, end != NULL ? (size_t)(end-base) : strlen(base));
+}
+
+void sr_rt_hle_missing_import(struct sr_hle_frame *frame, uint32_t library) {
+    static const char kinds[2][28] = {"EntryPointNotFoundException", "DllNotFoundException"};
+    static const char space[] = "System", message[] = "Android does not have this function.";
+    const uint32_t text = sr_rt_heap_calloc(1, sizeof(kinds[0]) + sizeof(space) + sizeof(message));
+    if (text == 0) { sr_hle_fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+    memcpy(frame->window + text, kinds[library != 0], sizeof(kinds[0]));
+    memcpy(frame->window + text + sizeof(kinds[0]), space, sizeof(space));
+    memcpy(frame->window + text + sizeof(kinds[0]) + sizeof(space), message, sizeof(message));
+    struct sr_guest_call corlib = {.target = sr_hle_managed_code.get_corlib};
+    int status = sr_rt_call_guest(&corlib);
+    struct sr_guest_call make = {.target = sr_hle_managed_code.make_exception, .arguments = {
+        corlib.result[0], text + sizeof(kinds[0]), text, text + sizeof(kinds[0]) + sizeof(space)}};
+    if (status == SR_CALL_OK) status = sr_rt_call_guest(&make);
+    sr_rt_heap_free(text);
+    if (status != SR_CALL_OK || make.result[0] == 0) { sr_hle_fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return; }
+    frame->result[0] = make.result[0];
+    frame->result[1] = sr_hle_managed_code.raise_exception;
+}
+
 void sr_hle_dlopen(struct sr_hle_frame *frame) {
     char *path = sr_hle_string(frame, frame->core[0]);
     if (path == NULL) return;
@@ -138,7 +173,8 @@ void sr_hle_dlopen(struct sr_hle_frame *frame) {
     void *host = dlopen(dl_host_path(path, base), dl_host_mode(frame->core[1]));
     uint32_t handle = dl_handle_insert(host, strcmp(base,"libOpenSLES.so")==0);
     if (host != NULL && handle == 0) { dlclose(host); errno = EMFILE; }
-    if (handle==0 || strcmp(base,"libOpenSLES.so")==0)
+    if (host == NULL && dl_managed_library(base)) handle = SR_DL_MISSING;
+    if (host==NULL || strcmp(base,"libOpenSLES.so")==0)
         sr_hle_log(handle ? SR_LOG_INFO : SR_LOG_ERROR,
                    "HLE dlopen path=%s handle=%u",path,handle);
     sr_hle_finish(frame, handle);
@@ -146,6 +182,7 @@ void sr_hle_dlopen(struct sr_hle_frame *frame) {
 }
 
 void sr_hle_dlclose(struct sr_hle_frame *frame) {
+    if (frame->core[0] == SR_DL_MISSING) { sr_hle_finish(frame, 0); return; }
     void *host = dl_handle_get(frame->core[0], true);
     if (host == NULL) { sr_hle_fail(frame, SR_TRAP_HANDLE_INVALID); return; }
     int result = dlclose(host);
@@ -164,6 +201,13 @@ void sr_hle_dlsym(struct sr_hle_frame *frame) {
     if (frame->core[0] == 0) {
         /* The handle of a dlopen that failed: Android finds nothing there. */
         if (name != NULL) sr_hle_finish(frame, 0);
+        return;
+    }
+    const bool managed = name != NULL && &sr_hle_managed_code != NULL &&
+        dl_listed(sr_hle_managed_code.functions, name, strlen(name));
+    if (frame->core[0] == SR_DL_MISSING) {
+        if (name != NULL)
+            sr_hle_finish(frame, managed ? sr_rt_register_hostcall(sr_hle_managed_code.missing_library) : 0);
         return;
     }
     void *host = dl_handle_get(frame->core[0], false);
@@ -188,6 +232,7 @@ void sr_hle_dlsym(struct sr_hle_frame *frame) {
     /* Callers of dlsym expect that a function may be missing. */
     if (symbol != NULL && guest == 0)
         sr_hle_log(SR_LOG_ERROR,"HLE dlsym has no bridge: symbol=%s",name);
+    if (guest == 0 && managed) guest = sr_rt_register_hostcall(sr_hle_managed_code.missing_function);
     sr_hle_finish(frame, guest);
     sr_hle_sync_errno(frame, errno);
 }

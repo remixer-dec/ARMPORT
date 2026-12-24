@@ -409,7 +409,9 @@ enum sr_marshal_callback_kind {
     X(DEFLATE_INIT2, deflateInit2_) X(DEFLATE, deflate) \
     X(DEFLATE_RESET, deflateReset) X(DEFLATE_END, deflateEnd) \
     X(ANATIVEWINDOW_LOCK, ANativeWindow_lock) \
-    X(ANATIVEWINDOW_UNLOCK_AND_POST, ANativeWindow_unlockAndPost)
+    X(ANATIVEWINDOW_UNLOCK_AND_POST, ANativeWindow_unlockAndPost) \
+    X(GETIFADDRS, getifaddrs) X(FREEIFADDRS, freeifaddrs) \
+    X(GETDOMAINNAME, getdomainname) X(CAPGET, capget)
 
 enum sr_marshal_operation {
     SR_MARSHAL_OP_ZERO = 0,

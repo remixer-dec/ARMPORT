@@ -26,6 +26,22 @@ struct sr_hle_host_lookup { const char *name; void (*bridge)(void); };
 extern const struct sr_hle_host_lookup sr_hle_host_lookups[]
     __attribute__((weak, visibility("hidden")));
 
+/* Generated for games with C#: what their assemblies declare with DllImport.
+ * Mono turns a failed lookup into an exception by compiling a method that
+ * throws it. Its ahead-of-time mode cannot compile and stops the process, so
+ * dlopen and dlsym return something callable that raises the exception.
+ * Lists end with a null name; library names have no "lib" and no ".so". */
+struct sr_hle_managed_code {
+    const char *const *libraries, *const *functions;
+    uint32_t get_corlib, make_exception, raise_exception;  /* in the game's libmono */
+    void (*missing_library)(void), (*missing_function)(void);
+};
+extern const struct sr_hle_managed_code sr_hle_managed_code
+    __attribute__((weak, visibility("hidden")));
+/* Called by those two with an empty frame: result[0] is the exception and
+ * result[1] the code that raises it. */
+SR_API void sr_rt_hle_missing_import(struct sr_hle_frame *frame, uint32_t library);
+
 /* These are contract outcomes consumed by the generated thunk epilogue. */
 #define SR_HLE_OK 0U
 #define SR_HLE_FORMAT_UNSUPPORTED SR_TRAP_IMPORT_UNIMPLEMENTED

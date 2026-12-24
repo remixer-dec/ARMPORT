@@ -377,8 +377,9 @@ int main(void) {
             'native/sr_hle/sr_hle_thread.c', 'native/sr_hle/sr_hle_width.c'))
         calls = set(re.findall(r'SR_HOST_CALL\((\w+)\)', native))
         calls.update(re.findall(r'sr_hle_import_target\(\s*"(\w+)"', native))
-        # The runtime answers these from its own heap and thread records.
-        internal = {'memalign', 'pthread_attr_getstack', 'pthread_getattr_np'}
+        # The runtime answers these from its own heap and thread records, or from the kernel.
+        internal = {'memalign', 'pthread_attr_getstack', 'pthread_getattr_np',
+                    'capget', 'freeifaddrs', 'getdomainname'}
         self.assertEqual(calls | internal, set(_SPECIAL_OPERATIONS))
         plan = build_marshal_plan(self.ledger, self.thunks, shader_sources=True)
         with tempfile.TemporaryDirectory() as temporary:

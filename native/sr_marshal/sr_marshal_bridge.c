@@ -4,11 +4,14 @@
 #include <errno.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <ifaddrs.h>
 #include <inttypes.h>
 #include <arpa/inet.h>
 #include <locale.h>
 #include <netdb.h>
 #include <limits.h>
+#include <linux/if_packet.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -20,6 +23,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -1880,6 +1884,84 @@ static void dispatch_system_record(struct sr_marshal_frame *frame, uint32_t oper
     sr_rt_marshal_sync_errno(frame, result_errno);
 }
 
+/* ARM32 Bionic struct ifaddrs. ifa_data is null on Android. */
+struct guest_ifaddrs32 { uint32_t next, name, flags, address, netmask, destination, data; };
+_Static_assert(sizeof(struct guest_ifaddrs32) == 28, "ARM32 Bionic ifaddrs layout");
+
+static uint32_t interface_address_bytes(const struct sockaddr *address) {
+    if (address == NULL) return 0;
+    return address->sa_family == AF_INET ? sizeof(struct sockaddr_in) :
+           address->sa_family == AF_INET6 ? sizeof(struct sockaddr_in6) :
+           address->sa_family == AF_PACKET ? sizeof(struct sockaddr_ll) : sizeof(struct sockaddr);
+}
+
+/* One guest allocation holds the whole list, so freeifaddrs frees its head. */
+static uint32_t interface_list(struct sr_marshal_frame *frame, const struct ifaddrs *host) {
+    uint64_t total = 0;
+    for (const struct ifaddrs *item = host; item != NULL; item = item->ifa_next)
+        total += sizeof(struct guest_ifaddrs32) + align4(strlen(item->ifa_name) + 1) +
+            align4(interface_address_bytes(item->ifa_addr)) + align4(interface_address_bytes(item->ifa_netmask)) +
+            align4(interface_address_bytes(item->ifa_dstaddr));
+    const uint32_t guest = total <= MARSHAL_GRAPH_LIMIT ? sr_rt_heap_malloc(total) : 0;
+    uint32_t at = guest;
+    for (const struct ifaddrs *item = host; guest != 0 && item != NULL; item = item->ifa_next) {
+        struct guest_ifaddrs32 output = {.flags = item->ifa_flags};
+        const void *const sources[] = {item->ifa_name, item->ifa_addr, item->ifa_netmask, item->ifa_dstaddr};
+        uint32_t *const places[] = {&output.name, &output.address, &output.netmask, &output.destination};
+        const uint32_t record = at;
+        at += sizeof(output);
+        for (unsigned i = 0; i < 4; ++i) {
+            const size_t size = i == 0 ? strlen(item->ifa_name) + 1 : interface_address_bytes(sources[i]);
+            if (size == 0) continue;
+            memset(frame->window + at, 0, align4(size));
+            memcpy(frame->window + at, sources[i], size);
+            *places[i] = at;
+            at += (uint32_t)align4(size);
+        }
+        output.next = item->ifa_next != NULL ? at : 0;
+        memcpy(frame->window + record, &output, sizeof(output));
+    }
+    return guest;
+}
+
+static void dispatch_system_query(struct sr_marshal_frame *frame, uint32_t operation) {
+    if (operation == SR_MARSHAL_OP_FREEIFADDRS) {
+        sr_rt_heap_free(frame->core[0]);
+        frame->result[0] = 0; frame->result[1] = 0; return;
+    }
+    const uint32_t bytes = operation == SR_MARSHAL_OP_GETDOMAINNAME ? frame->core[1] :
+                           operation == SR_MARSHAL_OP_CAPGET ? 8 : 4;
+    uint8_t *output = bytes ? guest_span(frame, frame->core[0], bytes, 1) : NULL;
+    void *capabilities = operation == SR_MARSHAL_OP_CAPGET && frame->core[1] ?
+        guest_span(frame, frame->core[1], 24, 1) : NULL;
+    int saved;
+    if (frame->status || !libc_errno_begin(frame, &saved)) return;
+    int result = -1;
+    if (operation == SR_MARSHAL_OP_GETIFADDRS) {
+        struct ifaddrs *host = NULL;
+        result = SR_HOST_CALL(getifaddrs)(&host);
+        if (result == 0) {
+            const uint32_t guest = interface_list(frame, host);
+            freeifaddrs(host);
+            if (guest == 0 && host != NULL) { result = -1; errno = ENOMEM; }
+            else memcpy(output, &guest, 4);
+        }
+    } else if (operation == SR_MARSHAL_OP_GETDOMAINNAME) {
+        /* Bionic before Android 8 has no getdomainname; later ones do this. */
+        struct utsname system;
+        result = SR_HOST_CALL(uname)(&system);
+        const size_t length = result == 0 ? strlen(system.domainname) + 1 : 0;
+        if (length > bytes) { result = -1; errno = EINVAL; }
+        else if (length) memcpy(output, system.domainname, length);
+    } else {
+        result = (int)syscall(SYS_capget, output, capabilities);
+    }
+    const int result_errno = errno;
+    errno = saved;
+    frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+    sr_rt_marshal_sync_errno(frame, result_errno);
+}
+
 static void dispatch_socket_payload(struct sr_marshal_frame *frame, int receive) {
     _Static_assert(sizeof(socklen_t) == 4, "socket length ABI");
     uint32_t address_guest, length_arg, address_capacity = 0;
@@ -2655,6 +2737,11 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
     case SR_MARSHAL_OP_SYSINFO:
     case SR_MARSHAL_OP_UNAME:
         dispatch_system_record(frame, operation); return;
+    case SR_MARSHAL_OP_GETIFADDRS:
+    case SR_MARSHAL_OP_FREEIFADDRS:
+    case SR_MARSHAL_OP_GETDOMAINNAME:
+    case SR_MARSHAL_OP_CAPGET:
+        dispatch_system_query(frame, operation); return;
     case SR_MARSHAL_OP_RECVFROM:
     case SR_MARSHAL_OP_SENDTO:
         dispatch_socket_payload(frame, operation == SR_MARSHAL_OP_RECVFROM); return;

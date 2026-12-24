@@ -172,8 +172,12 @@ def _parameter_class(symbol: str, index: int, c_type: str, name: str) -> str:
             return 'gptr(out,sockaddr_bytes_arg5)' if symbol == 'recvfrom' else 'gptr(in,sockaddr_bytes_arg5)'
         if index == 5 and symbol == 'recvfrom':
             return 'gptr(inout,socklen32)'
-    if symbol == 'gethostname' and index == 0:
+    if symbol in {'gethostname', 'getdomainname'} and index == 0:
         return 'gptr(out,bytes_arg1)'
+    if symbol in {'getifaddrs', 'freeifaddrs'}:
+        return 'gptr(out,ifaddrs32)' if symbol == 'getifaddrs' else 'gptr(in,ifaddrs32)'
+    if symbol == 'capget':
+        return 'gptr(inout,cap_header8)' if index == 0 else 'gptr(out,cap_data24_optional)'
     if normalized == 'DIR *':
         return 'handle(DIR)'
     if normalized in GL_SCALAR_CLASSES:

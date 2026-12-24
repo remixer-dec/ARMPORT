@@ -72,6 +72,13 @@ uint32_t sr_rt_host_to_guest(const void *host) {
 }
 static void test_bridge(void) {}
 const struct sr_hle_host_lookup sr_hle_host_lookups[] = {{"cos", test_bridge}, {0, 0}};
+static void test_missing_library(void) {}
+static void test_missing_function(void) { (void)memory; }
+static const char *const test_managed_libraries[] = {"advapi32.dll", 0}, *const test_managed_functions[] = {
+    "RegOpenKey", "kqueue", 0};
+const struct sr_hle_managed_code sr_hle_managed_code = {test_managed_libraries, test_managed_functions,
+    0x1100, 0x1200, 0x3000, test_missing_library, test_missing_function};
+static char test_exception[64];
 static struct { uint32_t guest; void (*adapter)(void); } test_hostcalls[80];
 uint32_t sr_rt_register_hostcall(void (*adapter)(void)) {
     size_t slot = 0;
@@ -156,6 +163,13 @@ int sr_rt_call_guest(struct sr_guest_call *call) {
     if (call->target==0x2000 || call->target==0x2004) {
         if (test_callback_failure) return test_callback_failure;
         test_observe_callback(call);
+    }
+    if (call->target == 0x1100) { call->result[0] = 0x4000; return SR_CALL_OK; }
+    if (call->target == 0x1200) {
+        snprintf(test_exception, sizeof(test_exception), "%s.%s", (char *)memory + call->arguments[1],
+                 (char *)memory + call->arguments[2]);
+        call->result[0] = call->arguments[0] == 0x4000 ? 0x5000 : 0;
+        return SR_CALL_OK;
     }
     call->result[0] = call->target == 0x10003 ? sr_rt_hle_pthread_self() : call->arguments[0] + 1;
     call->result[1] = 0;
@@ -877,6 +891,34 @@ static int test_egl_functions(void) {
     test_egl = false;
     return 0;
 }
+/* C# names of other systems get something that raises Mono's exception. */
+static int test_managed_imports(void) {
+    static const char *const paths[] = {"libadvapi32.dll.so", "advapi32.dll", "/data/lib/libgpg.so"};
+    for (size_t i = 0; i < 3; ++i) {
+        struct sr_hle_frame f = frame(); f.core[0] = put_string(0x2800, paths[i]); sr_hle_dlopen(&f);
+        CHECK(f.status == 0 && (f.result[0] != 0) == (i < 2));
+        const uint32_t library = f.result[0];
+        if (library == 0) continue;
+        f = frame(); f.core[0] = library; f.core[1] = put_string(0x2800, "RegOpenKey"); sr_hle_dlsym(&f);
+        CHECK(f.status == 0 && f.result[0] == sr_rt_register_hostcall(test_missing_library));
+        f = frame(); f.core[0] = library; f.core[1] = put_string(0x2800, "unlisted"); f.result[0] = 7; sr_hle_dlsym(&f);
+        CHECK(f.status == 0 && f.result[0] == 0);
+        f = frame(); f.core[0] = library; sr_hle_dlclose(&f); CHECK(f.status == 0 && f.result[0] == 0);
+    }
+    struct sr_hle_frame f = frame();
+    test_real_dlopen = true;
+    f.core[0] = put_string(0x2800, "libm.so.6"); sr_hle_dlopen(&f);
+    const uint32_t library = f.result[0];
+    f = frame(); f.core[0] = library; f.core[1] = put_string(0x2800, "kqueue"); sr_hle_dlsym(&f);
+    CHECK(f.status == 0 && f.result[0] == sr_rt_register_hostcall(test_missing_function));
+    test_real_dlopen = false;
+    for (uint32_t kind = 0; kind < 2; ++kind) {
+        f = frame(); sr_rt_hle_missing_import(&f, kind);
+        CHECK(f.status == 0 && f.result[0] == 0x5000 && f.result[1] == 0x3000);
+        CHECK(strcmp(test_exception, kind ? "System.DllNotFoundException" : "System.EntryPointNotFoundException") == 0);
+    }
+    return 0;
+}
 static int test_dlopen_arguments(void) {
     static const struct { const char *guest, *host; } paths[] = {
         {"/system/lib/libOpenSLES.so", "libOpenSLES.so"}, {"/vendor/lib/libGLESv2.so", "libGLESv2.so"},
@@ -910,7 +952,7 @@ int main(void) {
         test_pthread_create, test_syscall_table, test_width_structs,
         test_width_functions, test_attr_cond_side_tables, test_dispatch_near_miss,
         test_signal_and_handle_near_misses, test_sigaction_bionic_layout, test_ioctl_payloads,
-        test_guest_cpuinfo, test_dlsym_bridges, test_egl_functions, test_dlopen_arguments, test_opensl_contract};
+        test_guest_cpuinfo, test_dlsym_bridges, test_managed_imports, test_egl_functions, test_dlopen_arguments, test_opensl_contract};
     for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); ++index)
         if (tests[index]() != 0) return 1;
 #ifdef __ANDROID__

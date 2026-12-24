@@ -8,7 +8,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from armport.cil_imports import platform_imports, system_functions
+from armport.cil_imports import dlopen_name, game_imports, platform_imports, system_functions
 from armport.errors import InputError
 
 
@@ -49,7 +49,13 @@ class CilImportTests(unittest.TestCase):
             with zipfile.ZipFile(apk, "w") as archive:
                 archive.writestr("assets/bin/Data/Managed/System.dll", assembly(declared))
                 archive.writestr("assets/other.dll", assembly([("libc", "kill")]))
-            self.assertEqual(system_functions(apk), {"uname", "cos"})
+            self.assertEqual(game_imports(apk), set(declared))
+        self.assertEqual(system_functions(declared), {"uname", "cos"})
+
+    def test_library_names_as_mono_opens_them(self) -> None:
+        for library, name in (("advapi32.dll", "advapi32.dll"), ("libfam.so.0", "fam"), ("MonoPosixHelper", "MonoPosixHelper"),
+                              ("/System/Library/Frameworks/Security.framework/Security", "Security")):
+            self.assertEqual(dlopen_name(library), name)
 
     def test_rejects_a_file_that_is_not_an_assembly(self) -> None:
         with self.assertRaisesRegex(InputError, "CIL_IMPORTS"):

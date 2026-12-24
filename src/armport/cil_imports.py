@@ -1,7 +1,8 @@
 """System functions that C# assemblies declare with DllImport (ECMA-335 ImplMap).
 
 Mono opens the named library and asks dlsym for each function when a method
-first needs it, so no native library contains the names.
+first needs it, so no native library contains the names. Many of them belong to
+other systems (advapi32.dll, iOS frameworks) and fail with an exception.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import re
 import struct
 import zipfile
+from collections.abc import Collection
 from pathlib import Path
 from typing import Final
 
@@ -86,12 +88,21 @@ def _implementation_map(data: bytes) -> set[tuple[str, str]]:
              text(at[28] + row * i + 2 + member)) for i in range(rows[28])}
 
 
-def system_functions(apk: Path) -> set[str]:
-    """Return the Android functions that a Unity game's assemblies declare."""
+def game_imports(apk: Path) -> set[tuple[str, str]]:
+    """Return {(library, function)} for every P/Invoke method of a Unity game."""
     if not zipfile.is_zipfile(apk):
         return set()
     with zipfile.ZipFile(apk) as archive:
         assemblies = [archive.read(name) for name in archive.namelist()
                       if name.startswith("assets/bin/Data/Managed/") and name.endswith(".dll")]
-    return {function for assembly in assemblies for library, function in platform_imports(assembly)
-            if SYSTEM_MODULE.fullmatch(library)}
+    return {declared for assembly in assemblies for declared in platform_imports(assembly)}
+
+
+def system_functions(imports: Collection[tuple[str, str]]) -> set[str]:
+    """Return the functions that are declared in one of Android's own libraries."""
+    return {function for library, function in imports if SYSTEM_MODULE.fullmatch(library)}
+
+
+def dlopen_name(library: str) -> str:
+    """The part of a library's name that Mono keeps in every spelling it tries."""
+    return library.rsplit("/", 1)[-1].removeprefix("lib").split(".so", 1)[0]

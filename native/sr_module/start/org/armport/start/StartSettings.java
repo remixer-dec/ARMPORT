@@ -61,7 +61,7 @@ public final class StartSettings extends Application {
             if (wanted.equals("highest")) lockedRate = rates.isEmpty() ? 0 : rates.lastKey();
             else if (wanted instanceof Integer) lockedRate = GameWindow.closest(rates, (Integer) wanted);
             else if (rates.size() > 1) {
-                JSONArray options = new JSONArray().put(new JSONObject().put("name", "Automatic"));
+                JSONArray options = new JSONArray().put(new JSONObject().put("name", "Default"));
                 for (int rate : rates.keySet())
                     options.put(new JSONObject().put("name", rate + " Hz").put("refresh_rate", rate));
                 config.getJSONArray("choices").put(new JSONObject().put("name", "Refresh rate").put("options", options));

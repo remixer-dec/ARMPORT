@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from armport.sr_host_lookups import LOOKUP_SOURCES, looked_up_symbols, render_lookup_sources
+from armport.sr_host_lookups import LOOKUP_SOURCES, ManagedImports, looked_up_symbols, render_lookup_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,6 +48,13 @@ class HostLookupTests(unittest.TestCase):
         self.assertNotIn("AInputEvent_getType", sources["sr_host_lookups.S"])
         self.assertNotIn("AInputEvent_getType", sources["sr_host_lookup_calls.c"])
         self.assertEqual(render_lookup_sources(set(), "owner.so", ()), {})
+        self.compile(sources)
+        missing = render_lookup_sources(set(), "owner.so", (), ManagedImports(
+            frozenset({("advapi32.dll", "RegOpenKey"), ("libc", "kqueue")}), (0x1000, 0x2001, 0x3000)))
+        self.assertIn('{"RegOpenKey", "kqueue", 0}', missing["sr_host_lookups.c"])
+        self.compile(missing)
+
+    def compile(self, sources: dict[str, str]) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             for name, source in sources.items():

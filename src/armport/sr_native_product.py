@@ -23,11 +23,12 @@ from .apk_libraries import armv7_library
 from .errors import InputError, ToolchainError
 from .locks import acquire_lock
 from .io import read_json, write_json
-from .cil_imports import system_functions
+from .cil_imports import game_imports, system_functions
 from .sr_boundary import load_boundary_ledger
 from .sr_exports import generate_export_kit, generate_jni_surface_kit
 from .sr_import_contracts import PROTOTYPES
-from .sr_host_lookups import game_lookups, imported_by, render_lookup_sources
+from .sr_host_lookups import (MANAGED_ERRORS, ManagedImports, game_lookups, imported_by,
+                              render_lookup_sources)
 from .sr_guest_objects import guest_definitions, resolve_guest_objects, unsupported_syscalls
 from .sr_marshal import generate_marshal_kit
 from .io import tree_identity
@@ -253,9 +254,12 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         slot, setter, getter = (images["libunity.so"] + value for value in found)
         frame_limit = slot, setter, getter
     syscalls = unsupported_syscalls(apk, images)
-    declared = system_functions(apk) if "libmono.so" in images else set()
+    imports = game_imports(apk) if "libmono.so" in images else set()
+    declared = system_functions(imports)
+    errors = tuple(definitions.get("libmono.so", {}).get(name, (0, 0))[0] for name in MANAGED_ERRORS)
+    managed = ManagedImports(frozenset(imports), errors) if imports and all(errors) else None
     lookups = render_lookup_sources(game_lookups(apk, images) | (declared & PROTOTYPES.keys()), profile["runtime_owner"],
-                                    imported_by(plan, profile["runtime_owner"]),
+                                    imported_by(plan, profile["runtime_owner"]), managed,
                                     error_strings=True, file_views=True)
     if lookups:
         owner["android_libraries"] = sorted({*owner["android_libraries"], "android"})

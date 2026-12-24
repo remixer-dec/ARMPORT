@@ -38,6 +38,7 @@ OBJECT_FAMILIES: Final[dict[str, frozenset[str]]] = {
     "inflate stream": frozenset("""inflateInit_ inflateInit2_ inflate inflateEnd inflateReset inflateReset2
         inflateCopy inflateSync inflateSetDictionary inflateGetHeader inflatePrime""".split()),
     "addrinfo": frozenset({"getaddrinfo", "freeaddrinfo"}),
+    "ifaddrs": frozenset({"getifaddrs", "freeifaddrs"}),
     "pthread_mutex_t": frozenset("""pthread_mutex_init pthread_mutex_lock pthread_mutex_trylock
         pthread_mutex_unlock pthread_mutex_destroy pthread_cond_wait pthread_cond_timedwait""".split()),
     "pthread_cond_t": frozenset("""pthread_cond_init pthread_cond_wait pthread_cond_timedwait pthread_cond_signal

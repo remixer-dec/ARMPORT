@@ -7,18 +7,24 @@ so the import ledger cannot know them. The names are in the library's data;
 every one with an import contract gets the bridge an import would get, and
 the runtime's dlsym returns it. Prelinked images and translated code do not
 depend on these bridges.
+
+C# declares its system functions by name too, also ones Android does not have.
+Those get a function that raises the exception Mono would raise.
 """
 
 from __future__ import annotations
 
 import io
+import json
 import re
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 from elftools.elf.elffile import ELFFile
 
+from .cil_imports import dlopen_name
 from .sr_boundary import _boundary_class, _import_entry
 from .sr_exports import _original_libraries
 from .sr_import_contracts import PROTOTYPES
@@ -54,10 +60,71 @@ def game_lookups(apk: Path, images: Collection[str]) -> set[str]:
             for name in looked_up_symbols(raw)}
 
 
+MANAGED_ERRORS: Final = ("mono_get_corlib", "mono_exception_from_name_msg", "mono_raise_exception")
+# Enters sr_rt_hle_missing_import like an import, then continues at Mono's raise
+# function as if C# had called that one; Mono unwinds from there.
+_MISSING_IMPORT: Final = """
+    .macro SR_MISSING_IMPORT name, library
+    .global \\name
+    .hidden \\name
+    .type \\name, %function
+\\name:
+    sub sp, sp, #160
+    stp x29, x30, [sp, #64]
+    stp x15, x10, [sp, #80]
+    stp q4, q5, [sp, #96]
+    stp q6, q7, [sp, #128]
+    mov x29, sp
+    stp xzr, xzr, [sp]
+    str w27, [sp, #16]
+    stp wzr, wzr, [sp, #20]
+    str wzr, [sp, #28]
+    stp x15, x28, [sp, #32]
+    str w27, [x15, #SR_CTX_GUEST_SP]
+    mov x0, sp
+    mov w1, #\\library
+    bl sr_rt_hle_missing_import
+    ldp w0, w16, [sp, #20]
+    ldr w17, [sp, #28]
+    ldp q4, q5, [sp, #96]
+    ldp q6, q7, [sp, #128]
+    ldp x15, x10, [sp, #80]
+    ldp x29, x30, [sp, #64]
+    add sp, sp, #160
+    cbz w17, 1f
+    brk #SR_TRAP_IMPORT_UNIMPLEMENTED
+1:  b sr_rt_dispatch_jump
+    .size \\name, .-\\name
+    .endm
+
+    SR_MISSING_IMPORT sr_missing_library, 1
+    SR_MISSING_IMPORT sr_missing_function, 0
+"""
+
+
+@dataclass(frozen=True)
+class ManagedImports:
+    """What C# declares, and the addresses of MANAGED_ERRORS in the game's Mono."""
+    declared: frozenset[tuple[str, str]]
+    errors: tuple[int, ...]
+
+
+def _managed_c(managed: ManagedImports) -> list[str]:
+    def names(label: str, values: set[str]) -> str:
+        return f"static const char *const {label}[] = {{{', '.join(json.dumps(v) for v in sorted(values))}, 0}};"
+    return [names("sr_libraries", {dlopen_name(library) for library, _ in managed.declared}),
+            names("sr_functions", {function for _, function in managed.declared}),
+            'extern void sr_missing_library(void) __attribute__((visibility("hidden")));',
+            'extern void sr_missing_function(void) __attribute__((visibility("hidden")));',
+            "const struct sr_hle_managed_code sr_hle_managed_code = {sr_libraries, sr_functions, "
+            + ", ".join(f"0x{address:08x}U" for address in managed.errors)
+            + ", sr_missing_library, sr_missing_function};", ""]
+
+
 def render_lookup_sources(names: Collection[str], owner: str, imported: Collection[str],
-                          **options: bool) -> dict[str, str]:
+                          managed: ManagedImports | None = None, **options: bool) -> dict[str, str]:
     """Return the runtime owner's sources; ``imported`` names already have a bridge there."""
-    if not names:
+    if not names and managed is None:
         return {}
     entries = [_import_entry(name, [owner], _boundary_class(name, PROTOTYPES[name]), PROTOTYPES[name])
                for name in sorted(set(names) - set(imported))]
@@ -70,11 +137,14 @@ def render_lookup_sources(names: Collection[str], owner: str, imported: Collecti
     table += ["", "const struct sr_hle_host_lookup sr_hle_host_lookups[] = {"]
     table += [f'  {{"{name}", sr_thunk_{name}}},' for name in sorted(names)]
     table += ["  {0, 0},", "};", ""]
+    if managed is not None:
+        table += _managed_c(managed)
     calls = _marshal_calls_c(owner, marshal, **options).replace("sr_marshal_importer_name", "sr_lookup_importer_name")
     plain = "/* Generated: no bridge without conversions. */\n"
     if direct:
         plain = _direct_c(owner, direct).replace("sr_thunk_importer_name", "sr_lookup_direct_name")
-    return dict(zip(LOOKUP_SOURCES, (marshal_overlay_assembly(entries, sorted(marshalled)),
+    assembly = marshal_overlay_assembly(entries, sorted(marshalled)) + (_MISSING_IMPORT if managed is not None else "")
+    return dict(zip(LOOKUP_SOURCES, (assembly,
                                      "\n".join(table), calls, plain), strict=True))
 
 
