@@ -167,6 +167,12 @@ class SrProductProfileTests(unittest.TestCase):
         engine = render_product_version_script(single, "libengine.so")
         self.assertNotIn("sr_f_", engine)
         self.assertIn("sr_rt_*;", engine)
+        # Libraries that only load after middle (compiled C#) need none of its entries.
+        profile["libraries"][1]["order_only"] = True
+        validate_product_profile(profile)
+        self.assertNotIn("sr_f_", render_product_version_script(profile, "libmiddle.so"))
+        profile["mod_support"] = True
+        self.assertIn("sr_f_*;", render_product_version_script(profile, "libmiddle.so"))
 
     def test_malformed_and_ambiguous_profiles_fail_closed(self) -> None:
         mutations = [
@@ -180,6 +186,7 @@ class SrProductProfileTests(unittest.TestCase):
             (lambda p: p["libraries"][0].update(dependencies=[]), "link to the runtime"),
             (lambda p: p["gl_uploads"].update({"libunknown.so": []}), "GL importer"),
             (lambda p: p.update(mod_support="no"), "mod_support"),
+            (lambda p: p["libraries"][1].update(order_only="yes"), "order_only"),
             (lambda p: p.update(gl_hidden_extensions=["GL_EXT_one; touch injected"]), "hidden GL"),
             (lambda p: p.update(gl_hidden_vendors=["a\"b"]), "hidden GL vendors"),
             (lambda p: p.update(arm32_cpu_identity=0), "arm32_cpu_identity"),

@@ -428,8 +428,11 @@ def product_profile(proposal: dict[str, Any]) -> dict[str, Any]:
         "boundary_owner": runtime,
         "boundary_base": 65536,
         "lookup_owners": list(proposal.get("lookup_owners") or []),
+        # Libraries depend on the compiled C# only to load after it; none imports from it.
         "libraries": [{"name": item["name"], "tag": item["tag"], "dependencies": list(item["dependencies"]),
-                       "android_libraries": list(item["android_libraries"])} for item in libraries],
+                       "android_libraries": list(item["android_libraries"]),
+                       **({"order_only": True} if item.get("build", {}).get("mono") else {})}
+                      for item in libraries],
         "images": [{"name": item["name"], "owner": item["name"], "guest_base": int(item["guest_base"])}
                    for item in libraries]
                   + ([{"name": ANDROID_CXX, "owner": runtime, "guest_base": int(proposal["android_cxx_base"])}]

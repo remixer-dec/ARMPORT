@@ -164,10 +164,14 @@ class SrPipelineCreateTests(unittest.TestCase):
         next(item for item in forged["libraries"] if item.get("build"))["build"]["mono"] = "libother.so"
         with self.assertRaisesRegex(InputError, "cannot build libcsharp.so"):
             sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), forged)
-        sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), proposal)
+        sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), {**proposal, "csharp_strip": True})
         pipeline = sr_pipeline.Pipeline(self.pipelines / "game-sr")
         self.assertIn("mono-aot.csharp", pipeline.by_id["funnel.csharp"]["after"])
         self.assertNotIn("funnel.csharp", pipeline.by_id["mono-aot.csharp"]["after"])
+        self.assertIn("{CSHARP_STRIP}", pipeline.by_id["mono-aot.csharp"]["command"])
+        self.assertEqual(json.loads((self.pipelines / "game-sr" / "pipeline.json").read_text())["vars"]["CSHARP_STRIP"], "on")
+        profile = json.loads(next((self.pipelines.parent / "projects" / "game" / "configs").glob("*-product.json")).read_text())
+        self.assertEqual([item["name"] for item in profile["libraries"] if item.get("order_only")], ["libcsharp.so"])
 
     def test_an_apk_with_64_bit_libraries_needs_no_translation(self) -> None:
         note, = self.unity_report(b"2022.3.10f1", {"libil2cpp.so": b""}, ("armeabi-v7a", "arm64-v8a"))["game_notes"]

@@ -54,9 +54,14 @@ def exports_translated_entries(profile: Mapping[str, Any], name: str) -> bool:
     """Whether ``name`` exports its ``sr_f_*`` entries dynamically.
 
     Mods bind translated entries by name. Without mod support only libraries
-    that another product library links against export them.
+    that another product library links against export them, unless the
+    others only load after it (``order_only``, the compiled C#).
     """
-    return mod_support(profile) or any(name in item["dependencies"] for item in profile["libraries"])
+    if mod_support(profile):
+        return True
+    if any(item["name"] == name and item.get("order_only") for item in profile["libraries"]):
+        return False
+    return any(name in item["dependencies"] for item in profile["libraries"])
 
 
 def _start_screen_error(screen: Any, images: set[str]) -> str | None:
@@ -176,6 +181,8 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
                 fail(f"invalid {field}")
         if any(not _HOST_LIBRARY.fullmatch(v) for v in item["android_libraries"]):
             fail("invalid Android dependency")
+        if not isinstance(item.get("order_only", False), bool):
+            fail("order_only must be true or false")
         legacy_map = item.get("legacy_version_script")
         if legacy_map is not None and (not isinstance(legacy_map, str) or not _HOST_LIBRARY.fullmatch(legacy_map)):
             fail("invalid legacy version script")
